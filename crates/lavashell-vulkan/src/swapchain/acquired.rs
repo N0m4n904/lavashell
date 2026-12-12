@@ -76,11 +76,12 @@ impl AcquiredImage {
 
 impl Drop for AcquiredImage {
     fn drop(&mut self) {
-        if !self.drop_waits {
+        let device = self.owner.device();
+        if !self.drop_waits || device.is_lost() {
             return;
         }
-        let device = self.owner.device();
         if let Err(signal_error) = device.signal().and_then(|signal| signal.wait())
+            && !signal_error.is_device_lost()
             && let Err(idle_error) = device.wait_idle()
             && !idle_error.is_device_lost()
         {

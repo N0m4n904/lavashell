@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{Device, DeviceRequest};
-use crate::{Error, Features, Instance, InstanceRequest};
+use crate::sync::Fence;
+use crate::{Error, Features, Instance, InstanceRequest, Submission};
 use ash::vk;
 use lavashell_test_ash::SoleDeviceError;
 use std::sync::Arc;
@@ -83,5 +84,43 @@ fn note_status_marks_the_device_lost_only_on_device_lost() -> Result<(), DeviceT
     assert!(device.is_lost());
     device.note_status(vk::Result::SUCCESS);
     assert!(device.is_lost());
+    Ok(())
+}
+
+#[test]
+fn wait_idle_returns_device_lost_without_waiting_once_the_device_is_lost()
+-> Result<(), DeviceTestError> {
+    let device = open_device()?;
+    assert_eq!(
+        device.observe_result(Err::<(), vk::Result>(vk::Result::ERROR_DEVICE_LOST)),
+        Err(vk::Result::ERROR_DEVICE_LOST)
+    );
+    assert!(matches!(
+        device.wait_idle(),
+        Err(Error::WaitIdle(vk::Result::ERROR_DEVICE_LOST))
+    ));
+    Ok(())
+}
+
+#[test]
+fn waiting_or_dropping_an_unsignaled_fence_returns_immediately_once_the_device_is_lost()
+-> Result<(), DeviceTestError> {
+    let device = open_device()?;
+    let fence = Fence::new(&device)?;
+    let submission = Submission::new(Fence::new(&device)?);
+    assert_eq!(
+        device.observe_result(Err::<(), vk::Result>(vk::Result::ERROR_DEVICE_LOST)),
+        Err(vk::Result::ERROR_DEVICE_LOST)
+    );
+    assert!(matches!(
+        fence.wait(),
+        Err(Error::WaitFence(vk::Result::ERROR_DEVICE_LOST))
+    ));
+    assert!(matches!(
+        submission.wait(),
+        Err(Error::WaitFence(vk::Result::ERROR_DEVICE_LOST))
+    ));
+    drop(submission);
+    drop(fence);
     Ok(())
 }

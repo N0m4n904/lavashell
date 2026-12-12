@@ -219,8 +219,8 @@ impl ProbeWorker {
         }
     }
 
-    fn is_cancelled(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire)
+    fn should_stop(&self) -> bool {
+        self.cancelled.load(Ordering::Acquire) || self.backend.resources.device.is_lost()
     }
 
     fn ensure_session(&mut self) -> Result<(), ProbeFailure> {
@@ -232,7 +232,7 @@ impl ProbeWorker {
     }
 
     fn probe_once(&mut self, gpu_headroom: Option<Duration>) -> Result<Flow, ProbeFailure> {
-        if self.is_cancelled() {
+        if self.should_stop() {
             return Ok(Flow::Stop);
         }
         self.ensure_session()?;
@@ -262,7 +262,7 @@ impl ProbeWorker {
         keys: Vec<PipelineKey>,
     ) -> Result<Flow, ProbeFailure> {
         for &key in &keys {
-            if self.is_cancelled() {
+            if self.should_stop() {
                 return Ok(Flow::Stop);
             }
             self.backend.pipelines_mut().prepare([key])?;

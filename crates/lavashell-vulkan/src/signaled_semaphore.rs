@@ -44,6 +44,9 @@ impl Drop for SignaledSemaphore {
         // reason given in `into_waited`. `ManuallyDrop::take` requires that the field is not used again: it runs once,
         // here in `drop`, and nothing reads `self.semaphore` after it.
         let semaphore = unsafe { ManuallyDrop::take(&mut self.semaphore) };
+        if semaphore.device().is_lost() {
+            return;
+        }
         if let Err(error) = wait_unused_signal(semaphore)
             && !error.is_device_lost()
         {

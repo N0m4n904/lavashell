@@ -49,9 +49,13 @@ impl Fence {
     }
 
     pub(crate) fn wait(&self) -> Result<(), Error> {
+        if self.device.is_lost() {
+            return Err(Error::WaitFence(vk::Result::ERROR_DEVICE_LOST));
+        }
         // SAFETY: ash 0.38 offers vkWaitForFences only as an unsafe function. The fence was created on the device, of
         // which this fence has an `Arc`. `u64::MAX` nanoseconds is the longest timeout Vulkan can express, so the wait
-        // ends only when the fence signals or the device is lost.
+        // ends only when the fence signals or the device is lost. Once the device was observed lost, waits on it return
+        // `ERROR_DEVICE_LOST` and the lost device runs no more work.
         let waited = unsafe {
             self.device
                 .ash()
@@ -66,7 +70,8 @@ impl Drop for Fence {
         // SAFETY: ash 0.38 offers vkDestroyFence only as an unsafe function. The fence was created on the live device.
         // A fence is signaled only by a `Submission` or by a swapchain acquisition or presentation. A `Submission`
         // waits for its fence before the fence drops, and a swapchain drops a fence after it signaled or after the call
-        // that took it failed.
+        // that took it failed. Once the device was observed lost, waits on it return `ERROR_DEVICE_LOST` and the lost
+        // device runs no more work.
         unsafe { self.device.ash().destroy_fence(self.handle, None) };
     }
 }

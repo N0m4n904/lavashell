@@ -202,6 +202,9 @@ impl Device {
     }
 
     pub fn wait_idle(&self) -> Result<(), Error> {
+        if self.is_lost() {
+            return Err(Error::WaitIdle(vk::Result::ERROR_DEVICE_LOST));
+        }
         // SAFETY: ash 0.38 offers vkDeviceWaitIdle only as an unsafe function. The call needs every queue of the device
         // synchronized externally. The device has one queue, and the lock in `with_queue` synchronizes it.
         self.with_queue(|_| unsafe { self.ash().device_wait_idle() })
