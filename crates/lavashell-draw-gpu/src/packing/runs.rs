@@ -7,14 +7,13 @@ use crate::glyph_pages::AtlasPage;
 use crate::steps::{DrawRun, GeometryRun, ImageTexture, Shading};
 use crate::workload::WorkloadTracker;
 use coalesce::{AxisShapeRunState, AxisShapeRuns, RunState};
-use drawn_pixels::{DrawnPixels, common_pixels, finest_cell_side};
+use drawn_pixels::{CellSide, DrawnPixels, common_pixels, finest_cell_side};
 use lavashell_draw::{BlendMode, PixelExtent, PixelRange, PixelRect, ProgramId};
 use lavashell_draw_shaders::{
     BlendRoute, Brushing, Coverage, DualSource, ExternalBrushing, Partition, ProgramBrushing,
     ShaderFeatures, ShaderGroup,
 };
 use std::collections::HashMap;
-use std::num::NonZeroU32;
 use std::ops::Range;
 use workload::{AdjacentWorkload, WorkloadPiece, record_run_workload};
 
@@ -110,7 +109,7 @@ struct RunPlanner<'pass, Sampling> {
     partition: &'pass Partition,
     workload: AdjacentWorkload<'pass, Sampling>,
     drawn_in_the_pass: &'pass [PixelRect],
-    finest_cell_side: Option<NonZeroU32>,
+    finest_cell_side: Option<CellSide>,
     dual_source: DualSource,
     runs: &'pass mut Vec<PlannedRun<Sampling>>,
     runs_by_key: &'pass mut HashMap<RunKey<Sampling>, Vec<usize>>,

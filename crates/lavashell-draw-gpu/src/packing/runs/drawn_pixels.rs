@@ -4,6 +4,15 @@ use lavashell_draw::{PixelExtent, PixelRange, PixelRect};
 use std::num::NonZeroU32;
 use std::ops::Range;
 
+const WORD_SHIFT: u32 = u64::BITS.trailing_zeros();
+const WORD_BITS: usize = 1_usize << WORD_SHIFT;
+const WORD_MASK: usize = WORD_BITS - 1;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct CellSide {
+    shift: u32,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct DrawnPixels {
     drawn: Vec<(PixelRect, usize)>,
@@ -15,17 +24,19 @@ struct CellGrid {
     extent: PixelExtent,
     levels: Vec<GridLevel>,
     links: Vec<CellLink>,
-    indexed: Vec<(PixelRange, usize)>,
+    indexed: Vec<PixelRange>,
     added: usize,
 }
 
 #[derive(Debug)]
 struct GridLevel {
-    cell_side: NonZeroU32,
+    cell_side: CellSide,
     columns: usize,
     words_per_row: usize,
+    max_run: Option<usize>,
     occupied: Vec<u64>,
     heads: Vec<Option<LinkId>>,
+    cell_max_run: Vec<usize>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -33,14 +44,16 @@ struct LinkId(NonZeroU32);
 
 #[derive(Clone, Copy, Debug)]
 struct CellLink {
-    indexed: usize,
+    indexed: u32,
     next: Option<LinkId>,
+    run: usize,
 }
 
 #[derive(Clone, Copy, Debug)]
-struct CellAt {
-    row: usize,
-    column: u32,
+struct CellSlot {
+    cell: usize,
+    word: usize,
+    bit: u64,
 }
 
 pub(super) fn common_pixels(one: &PixelRange, other: &PixelRange) -> Option<PixelRange> {
@@ -74,10 +87,39 @@ fn too_many() -> GpuDrawError {
     }
 }
 
+impl CellSide {
+    fn from_power_of_two(side: NonZeroU32) -> Option<Self> {
+        side.is_power_of_two().then_some(Self {
+            shift: side.trailing_zeros(),
+        })
+    }
+
+    fn get(self) -> u32 {
+        1_u32 << self.shift
+    }
+
+    fn mask(self) -> u32 {
+        self.get() - 1
+    }
+
+    fn doubled(self) -> Option<Self> {
+        let next = self.shift + 1;
+        (next < u32::BITS).then_some(Self { shift: next })
+    }
+
+    fn div_floor(self, value: u32) -> u32 {
+        value >> self.shift
+    }
+
+    fn div_ceil(self, value: u32) -> u32 {
+        (value >> self.shift) + u32::from(value & self.mask() != 0)
+    }
+}
+
 pub(super) fn finest_cell_side(
     drawn_in_the_pass: &[PixelRect],
     extent: PixelExtent,
-) -> Result<NonZeroU32, GpuDrawError> {
+) -> Result<CellSide, GpuDrawError> {
     let mut sides = Vec::new();
     let mut pixels_drawn = 0_u64;
     for pixels in (drawn_in_the_pass.iter()).filter_map(|rect| rect.pixel_range(extent)) {
@@ -92,16 +134,16 @@ pub(super) fn finest_cell_side(
     } else {
         *sides.select_nth_unstable(middle).1
     };
-    let cells = |side: NonZeroU32| {
-        u64::from(extent.width().div_ceil(side.get()))
-            * u64::from(extent.height().div_ceil(side.get()))
+    let cells = |side: CellSide| {
+        u64::from(side.div_ceil(extent.width())) * u64::from(side.div_ceil(extent.height()))
     };
     let longest = extent.width().max(extent.height());
-    std::iter::successors(median_side.checked_next_power_of_two(), |side| {
-        side.checked_add(side.get())
-    })
-    .find(|&side| side.get() >= longest || cells(side) <= pixels_drawn)
-    .ok_or_else(too_many)
+    let first_side = median_side
+        .checked_next_power_of_two()
+        .and_then(CellSide::from_power_of_two);
+    std::iter::successors(first_side, |side| side.doubled())
+        .find(|&side| side.get() >= longest || cells(side) <= pixels_drawn)
+        .ok_or_else(too_many)
 }
 
 fn level_holding(levels: &[GridLevel], pixels: &PixelRange) -> usize {
@@ -111,8 +153,12 @@ fn level_holding(levels: &[GridLevel], pixels: &PixelRange) -> usize {
         .unwrap_or(levels.len() - 1)
 }
 
-fn bits_below(bit: u32) -> u64 {
-    1_u64.checked_shl(bit).map_or(u64::MAX, |above| above - 1)
+fn bits_below(bit: usize) -> u64 {
+    if bit < WORD_BITS {
+        (1_u64 << bit) - 1
+    } else {
+        u64::MAX
+    }
 }
 
 impl LinkId {
@@ -137,8 +183,11 @@ impl DrawnPixels {
         &mut self,
         rect: PixelRect,
         extent: PixelExtent,
-        finest_cell_side: NonZeroU32,
+        finest_cell_side: CellSide,
     ) -> Result<Option<usize>, GpuDrawError> {
+        if self.drawn.is_empty() {
+            return Ok(None);
+        }
         let Some(pixels) = rect.pixel_range(extent) else {
             return Ok(None);
         };
@@ -162,10 +211,10 @@ impl DrawnPixels {
 }
 
 impl CellGrid {
-    fn new(extent: PixelExtent, finest_cell_side: NonZeroU32) -> Result<Self, GpuDrawError> {
+    fn new(extent: PixelExtent, finest_cell_side: CellSide) -> Result<Self, GpuDrawError> {
         let longest = extent.width().max(extent.height());
         let levels = std::iter::successors(Some(finest_cell_side), |side| {
-            (side.get() < longest).then(|| side.checked_add(side.get()))?
+            (side.get() < longest).then(|| side.doubled())?
         })
         .map(|cell_side| GridLevel::new(extent, cell_side))
         .collect::<Result<_, _>>()?;
@@ -178,7 +227,7 @@ impl CellGrid {
         })
     }
 
-    fn covers(&self, extent: PixelExtent, finest_cell_side: NonZeroU32) -> bool {
+    fn covers(&self, extent: PixelExtent, finest_cell_side: CellSide) -> bool {
         let finest = self.levels.first().map(|level| level.cell_side);
         self.extent == extent && finest == Some(finest_cell_side)
     }
@@ -186,38 +235,73 @@ impl CellGrid {
     fn insert(&mut self, pixels: PixelRange, run: usize) -> Result<(), GpuDrawError> {
         let holding = level_holding(&self.levels, &pixels);
         let level = &mut self.levels[holding];
-        let indexed = self.indexed.len();
+        let indexed = u32::try_from(self.indexed.len())
+            .ok()
+            .ok_or_else(too_many)?;
         let (rows, columns) = level.cells_of(&pixels)?;
+        level.max_run = level.max_run.max(Some(run));
         for row in rows {
+            let row_cell = row * level.columns;
+            let row_word = row * level.words_per_row;
             for column in columns.clone() {
                 let link = LinkId::of(self.links.len())?;
-                let next = level.link_cell(CellAt { row, column }, link)?;
-                self.links.push(CellLink { indexed, next });
+                let slot = CellSlot {
+                    cell: row_cell + column,
+                    word: row_word + (column >> WORD_SHIFT),
+                    bit: 1_u64 << (column & WORD_MASK),
+                };
+                let next = level.link_cell(slot, link, run);
+                self.links.push(CellLink { indexed, next, run });
             }
         }
-        self.indexed.push((pixels, run));
+        self.indexed.push(pixels);
         Ok(())
     }
 
     fn last_run_over(&self, pixels: &PixelRange) -> Result<Option<usize>, GpuDrawError> {
         let mut last = None;
-        for level in &self.levels {
+        for level in self.levels.iter().rev() {
+            if level.max_run <= last {
+                continue;
+            }
             let (rows, columns) = level.cells_of(pixels)?;
-            for row in rows {
-                for word_at in columns.start / u64::BITS..columns.end.div_ceil(u64::BITS) {
-                    let mut word = level.occupied_within(row, word_at, &columns)?;
+            let words = (columns.start >> WORD_SHIFT)..columns.end.div_ceil(WORD_BITS);
+            'level: for row in rows {
+                let row_word = row * level.words_per_row;
+                let row_cell = row * level.columns;
+                for word_at in words.clone() {
+                    let first = word_at << WORD_SHIFT;
+                    let within = bits_below(columns.end - first)
+                        & !bits_below(columns.start.saturating_sub(first));
+                    let mut word = level.occupied[row_word + word_at] & within;
+                    if word == 0 {
+                        continue;
+                    }
+                    let word_cell = row_cell + first;
                     while word != 0 {
-                        let column = word_at * u64::BITS + word.trailing_zeros();
-                        let mut link = level.heads[level.cell(CellAt { row, column })?];
-                        while let Some(id) = link {
-                            let CellLink { indexed, next } = self.links[id.link()?];
-                            let (drawn, run) = &self.indexed[indexed];
-                            if share_a_pixel(drawn, pixels) {
-                                last = last.max(Some(*run));
-                            }
-                            link = next;
-                        }
+                        let cell = word_cell + index(word.trailing_zeros())?;
                         word &= word - 1;
+                        let cell_max = level.cell_max_run[cell];
+                        if last.is_some_and(|best| cell_max <= best) {
+                            continue;
+                        }
+                        let mut link = level.heads[cell];
+                        while let Some(id) = link {
+                            let CellLink { indexed, next, run } = self.links[id.link()?];
+                            link = next;
+                            if last.is_some_and(|best| run <= best) {
+                                continue;
+                            }
+                            if share_a_pixel(&self.indexed[index(indexed)?], pixels) {
+                                last = Some(run);
+                                if level.max_run <= last {
+                                    break 'level;
+                                }
+                                if run == cell_max {
+                                    break;
+                                }
+                            }
+                        }
                     }
                 }
             }
@@ -226,9 +310,25 @@ impl CellGrid {
     }
 
     fn clear(&mut self) -> Result<(), GpuDrawError> {
-        for (pixels, _) in self.indexed.drain(..) {
-            let holding = level_holding(&self.levels, &pixels);
-            self.levels[holding].clear_cells_of(&pixels)?;
+        let occupied_words: usize = (self.levels.iter())
+            .filter(|level| level.max_run.is_some())
+            .map(|level| level.occupied.len())
+            .sum();
+        if self.links.len() >= occupied_words {
+            for level in &mut self.levels {
+                if level.max_run.take().is_some() {
+                    level.occupied.fill(0);
+                }
+            }
+            self.indexed.clear();
+        } else {
+            for pixels in self.indexed.drain(..) {
+                let holding = level_holding(&self.levels, &pixels);
+                self.levels[holding].clear_cells_of(&pixels)?;
+            }
+            for level in &mut self.levels {
+                level.max_run = None;
+            }
         }
         self.links.clear();
         self.added = 0;
@@ -237,69 +337,53 @@ impl CellGrid {
 }
 
 impl GridLevel {
-    fn new(extent: PixelExtent, cell_side: NonZeroU32) -> Result<Self, GpuDrawError> {
-        let side = cell_side.get();
-        let columns = extent.width().div_ceil(side);
-        let rows = index(extent.height().div_ceil(side))?;
+    fn new(extent: PixelExtent, cell_side: CellSide) -> Result<Self, GpuDrawError> {
+        let columns = cell_side.div_ceil(extent.width());
+        let rows = index(cell_side.div_ceil(extent.height()))?;
         let words_per_row = index(columns.div_ceil(u64::BITS))?;
         let columns = index(columns)?;
+        let cell_count = columns.checked_mul(rows).ok_or_else(too_many)?;
+        let word_count = words_per_row.checked_mul(rows).ok_or_else(too_many)?;
         Ok(Self {
             cell_side,
             columns,
             words_per_row,
-            occupied: vec![0; words_per_row.checked_mul(rows).ok_or_else(too_many)?],
-            heads: vec![None; columns.checked_mul(rows).ok_or_else(too_many)?],
+            max_run: None,
+            occupied: vec![0; word_count],
+            heads: vec![None; cell_count],
+            cell_max_run: vec![0; cell_count],
         })
     }
 
-    fn cells_of(&self, pixels: &PixelRange) -> Result<(Range<usize>, Range<u32>), GpuDrawError> {
-        let side = self.cell_side.get();
-        let rows = index(pixels.rows.start / side)?..index(pixels.rows.end.div_ceil(side))?;
-        Ok((
-            rows,
-            pixels.columns.start / side..pixels.columns.end.div_ceil(side),
-        ))
+    fn cells_of(&self, pixels: &PixelRange) -> Result<(Range<usize>, Range<usize>), GpuDrawError> {
+        let rows = index(self.cell_side.div_floor(pixels.rows.start))?
+            ..index(self.cell_side.div_ceil(pixels.rows.end))?;
+        let columns = index(self.cell_side.div_floor(pixels.columns.start))?
+            ..index(self.cell_side.div_ceil(pixels.columns.end))?;
+        Ok((rows, columns))
     }
 
-    fn word_of(&self, row: usize, word: u32) -> Result<usize, GpuDrawError> {
-        Ok(row * self.words_per_row + index(word)?)
-    }
-
-    fn cell(&self, CellAt { row, column }: CellAt) -> Result<usize, GpuDrawError> {
-        Ok(row * self.columns + index(column)?)
-    }
-
-    fn link_cell(&mut self, at: CellAt, link: LinkId) -> Result<Option<LinkId>, GpuDrawError> {
-        let (cell, word) = (self.cell(at)?, self.word_of(at.row, at.column / u64::BITS)?);
-        let bit = 1_u64 << (at.column % u64::BITS);
-        let earlier = (self.occupied[word] & bit != 0)
-            .then_some(self.heads[cell])
-            .flatten();
-        self.occupied[word] |= bit;
-        self.heads[cell] = Some(link);
-        Ok(earlier)
+    fn link_cell(&mut self, slot: CellSlot, link: LinkId, run: usize) -> Option<LinkId> {
+        let earlier = if self.occupied[slot.word] & slot.bit == 0 {
+            self.occupied[slot.word] |= slot.bit;
+            self.cell_max_run[slot.cell] = run;
+            None
+        } else {
+            self.cell_max_run[slot.cell] = self.cell_max_run[slot.cell].max(run);
+            self.heads[slot.cell]
+        };
+        self.heads[slot.cell] = Some(link);
+        earlier
     }
 
     fn clear_cells_of(&mut self, pixels: &PixelRange) -> Result<(), GpuDrawError> {
         let (rows, columns) = self.cells_of(pixels)?;
-        let words = columns.start / u64::BITS..columns.end.div_ceil(u64::BITS);
+        let words = (columns.start >> WORD_SHIFT)..columns.end.div_ceil(WORD_BITS);
         for row in rows {
-            let cleared = self.word_of(row, words.start)?..self.word_of(row, words.end)?;
-            self.occupied[cleared].fill(0);
+            let row_word = row * self.words_per_row;
+            self.occupied[row_word + words.start..row_word + words.end].fill(0);
         }
         Ok(())
-    }
-
-    fn occupied_within(
-        &self,
-        row: usize,
-        word_at: u32,
-        columns: &Range<u32>,
-    ) -> Result<u64, GpuDrawError> {
-        let first = word_at * u64::BITS;
-        let within =
-            bits_below(columns.end - first) & !bits_below(columns.start.saturating_sub(first));
-        Ok(self.occupied[self.word_of(row, word_at)?] & within)
     }
 }
 
