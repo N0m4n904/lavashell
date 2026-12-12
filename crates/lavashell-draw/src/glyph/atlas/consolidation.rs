@@ -1,22 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{AtlasFormat, FormatPages, GlyphAtlas, SIDE_HOLDING_MANY_GLYPHS};
-
-pub(super) fn page_bytes(side: u32, format: AtlasFormat) -> u64 {
-    let side = u64::from(side);
-    side.saturating_mul(side)
-        .saturating_mul(format.bytes_per_pixel())
-}
-
-pub(super) fn unclamped_side_for_area(area: u64, smallest: u32, minimum_side: u32) -> Option<u32> {
-    let root = area.isqrt();
-    let side_holding_the_area = root + u64::from(root * root < area);
-    let side = u32::try_from(side_holding_the_area)
-        .ok()?
-        .checked_next_power_of_two()?
-        .max(minimum_side)
-        .max(smallest);
-    Some(side)
-}
+use super::sizing::{page_bytes, unclamped_side_for_area};
+use super::{AtlasFormat, FormatPages, GlyphAtlas, SIDE_HOLDING_MANY_GLYPHS, UseOrder};
 
 fn fits_on_one_page(side: u32, rooms: &[[u32; 2]]) -> bool {
     let Some((&[first_width, first_height], rest)) = rooms.split_first() else {
@@ -34,25 +18,13 @@ fn fits_on_one_page(side: u32, rooms: &[[u32; 2]]) -> bool {
 }
 
 impl GlyphAtlas {
-    pub(super) fn working_set_rooms(
-        &self,
-        format: AtlasFormat,
-    ) -> impl Iterator<Item = [u32; 2]> + '_ {
-        self.by_last_use
-            .get(&format)
-            .into_iter()
-            .flat_map(|by_use| {
-                by_use
-                    .iter()
-                    .filter(|(order, _)| self.in_the_working_set_at(order.last_used))
-                    .map(|(_, cell)| cell.room)
-            })
-    }
-
-    pub(super) fn working_set_area(&self, format: AtlasFormat) -> u64 {
-        self.working_set_rooms(format)
-            .map(|room| room.map(u64::from).iter().product::<u64>())
-            .fold(0_u64, u64::saturating_add)
+    fn working_set_rooms(&self, format: AtlasFormat) -> Vec<[u32; 2]> {
+        let mut ordered: Vec<(UseOrder, [u32; 2])> = self
+            .working_set_residents(format)
+            .map(|resident| (resident.use_order(), resident.room))
+            .collect();
+        ordered.sort_unstable_by_key(|&(order, _)| order);
+        ordered.into_iter().map(|(_, room)| room).collect()
     }
 
     pub(super) fn consolidate_fragmented_pages(&mut self) {
@@ -83,7 +55,7 @@ impl GlyphAtlas {
         if live_pages <= 1 {
             return None;
         }
-        let rooms: Vec<[u32; 2]> = self.working_set_rooms(format).collect();
+        let rooms = self.working_set_rooms(format);
         if rooms.is_empty() {
             return None;
         }

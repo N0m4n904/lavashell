@@ -155,10 +155,15 @@ impl FormatPages {
     }
 
     pub(super) fn keep_only(&mut self, kept: impl Fn(usize) -> bool) {
+        let mut dropped = false;
         for (index, page) in self.pages.iter_mut().enumerate() {
-            if !kept(index) {
+            if page.is_some() && !kept(index) {
                 *page = None;
+                dropped = true;
             }
+        }
+        if !dropped {
+            return;
         }
         while self.pages.last().is_some_and(Option::is_none) {
             drop(self.pages.pop());

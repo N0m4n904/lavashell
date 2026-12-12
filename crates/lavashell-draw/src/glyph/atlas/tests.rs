@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod consolidation;
+mod lazy_eviction;
 mod optional_masks;
 
 use super::*;
