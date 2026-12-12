@@ -204,16 +204,7 @@ fn display_frame_timing_after_a_render_cpu_spike_keeps_the_median_render_cost() 
             .is_empty()
     );
 
-    let after_spike = script.compose_at(
-        5_141,
-        SchedulerInput::Timing(TimingEvent::DisplayReadyAt {
-            surface: window()?,
-            timing: lavashell_platform::DisplayFrameTiming {
-                frame_time: ms(5_140),
-                expected_presentation: Some(ms(5_162)),
-            },
-        }),
-    )?;
+    let after_spike = script.compose_at(5_141, display_ready_at(ms(5_140), Some(ms(5_162)))?)?;
     assert_eq!(after_spike.presentation, ms(5_160));
     assert_eq!(after_spike.delta, ms(5_020));
     Ok(())
@@ -253,20 +244,17 @@ fn presentation_delay_ignores_outliers_and_resets_on_untimed_presentation() -> T
     assert_eq!(untimed.presentation_time, None);
     assert!(script.at(600, display_ready()?).is_empty());
 
-    let first_after_untimed = script.drawn_at(600, wants(ViewState::Changed, None)?)?;
-    assert_eq!(first_after_untimed.presentation, ms(600));
-    assert!(
-        script
-            .at(602, shown(first_after_untimed, ms(2))?)
-            .is_empty()
-    );
-    let refreshed_report =
-        script.report_at(608, presented(first_after_untimed, Some(ms(608)), None)?)?;
-    assert_eq!(refreshed_report.stage, FrameStage::Presented);
-    assert!(script.at(620, display_ready()?).is_empty());
+    for start in [600, 620] {
+        let frame = script.drawn_at(start, wants(ViewState::Changed, None)?)?;
+        assert_eq!(frame.presentation, ms(start));
+        assert!(script.at(start + 2, shown(frame, ms(2))?).is_empty());
+        let report = script.report_at(start + 8, presented(frame, Some(ms(start + 8)), None)?)?;
+        assert_eq!(report.stage, FrameStage::Presented);
+        assert!(script.at(start + 20, display_ready()?).is_empty());
+    }
 
-    let second_after_untimed = script.compose_at(620, wants(ViewState::Changed, None)?)?;
-    assert_eq!(second_after_untimed.presentation, ms(628));
+    let corroborated = script.compose_at(640, wants(ViewState::Changed, None)?)?;
+    assert_eq!(corroborated.presentation, ms(648));
     Ok(())
 }
 
@@ -292,15 +280,17 @@ fn presentation_delay_resets_when_a_window_is_lost() -> TestResult {
             .is_empty()
     );
 
-    let first_after_loss = script.drawn_at(100, wants(ViewState::Changed, None)?)?;
-    assert_eq!(first_after_loss.presentation, ms(100));
-    assert!(script.at(102, shown(first_after_loss, ms(2))?).is_empty());
-    let report = script.report_at(106, presented(first_after_loss, Some(ms(106)), None)?)?;
-    assert_eq!(report.stage, FrameStage::Presented);
-    assert!(script.at(120, display_ready()?).is_empty());
+    for start in [100, 120] {
+        let frame = script.drawn_at(start, wants(ViewState::Changed, None)?)?;
+        assert_eq!(frame.presentation, ms(start));
+        assert!(script.at(start + 2, shown(frame, ms(2))?).is_empty());
+        let report = script.report_at(start + 6, presented(frame, Some(ms(start + 6)), None)?)?;
+        assert_eq!(report.stage, FrameStage::Presented);
+        assert!(script.at(start + 20, display_ready()?).is_empty());
+    }
 
-    let second_after_loss = script.compose_at(120, wants(ViewState::Changed, None)?)?;
-    assert_eq!(second_after_loss.presentation, ms(126));
+    let corroborated = script.compose_at(140, wants(ViewState::Changed, None)?)?;
+    assert_eq!(corroborated.presentation, ms(146));
     Ok(())
 }
 
@@ -323,15 +313,167 @@ fn presentation_delay_resets_when_output_refresh_changes() -> TestResult {
     }
     assert!(script.at(60, output_refresh(None)?).is_empty());
 
-    let first_after_change = script.drawn_at(100, wants(ViewState::Changed, None)?)?;
-    assert_eq!(first_after_change.presentation, ms(100));
-    assert_eq!(first_after_change.refresh, None);
-    assert!(script.at(102, shown(first_after_change, ms(2))?).is_empty());
-    let report = script.report_at(106, presented(first_after_change, Some(ms(106)), None)?)?;
-    assert_eq!(report.stage, FrameStage::Presented);
-    assert!(script.at(120, display_ready()?).is_empty());
+    for start in [100, 120] {
+        let frame = script.drawn_at(start, wants(ViewState::Changed, None)?)?;
+        assert_eq!(frame.presentation, ms(start));
+        assert_eq!(frame.refresh, None);
+        assert!(script.at(start + 2, shown(frame, ms(2))?).is_empty());
+        let report = script.report_at(start + 6, presented(frame, Some(ms(start + 6)), None)?)?;
+        assert_eq!(report.stage, FrameStage::Presented);
+        assert!(script.at(start + 20, display_ready()?).is_empty());
+    }
 
-    let second_after_change = script.compose_at(120, wants(ViewState::Changed, None)?)?;
-    assert_eq!(second_after_change.presentation, ms(126));
+    let corroborated = script.compose_at(140, wants(ViewState::Changed, None)?)?;
+    assert_eq!(corroborated.presentation, ms(146));
+    Ok(())
+}
+
+#[test]
+fn a_single_cold_start_compile_and_delay_spike_followed_by_steady_frames_never_overshoots()
+-> TestResult {
+    let mut script = Script::opened(Redraw::OnChange)?;
+    let refresh = Some(ms(11));
+    assert!(script.at(0, output_refresh(refresh)?).is_empty());
+
+    let first = script.drawn_at(0, wants(ViewState::Changed, None)?)?;
+    assert!(script.at(1_744, shown(first, ms(1_744))?).is_empty());
+    let first_report = script.report_at(2_036, presented(first, Some(ms(2_036)), refresh)?)?;
+    assert_eq!(first_report.stage, FrameStage::Presented);
+    assert!(
+        script
+            .at(2_037, display_ready_at(ms(2_036), Some(ms(2_058)))?)
+            .is_empty()
+    );
+
+    let second = script.drawn_at(2_037, wants(ViewState::Changed, None)?)?;
+    assert_eq!(second.presentation, ms(2_058));
+    assert!(script.at(2_045, shown(second, ms(8))?).is_empty());
+    let second_report = script.report_at(2_058, presented(second, Some(ms(2_058)), refresh)?)?;
+    assert_eq!(second_report.stage, FrameStage::Presented);
+    assert!(
+        script
+            .at(2_059, display_ready_at(ms(2_058), Some(ms(2_080)))?)
+            .is_empty()
+    );
+
+    let third = script.drawn_at(2_059, wants(ViewState::Changed, None)?)?;
+    assert_eq!(third.presentation, ms(2_080));
+    assert_eq!(third.delta, ms(22));
+    assert!(script.at(2_067, shown(third, ms(8))?).is_empty());
+    let third_report = script.report_at(2_080, presented(third, Some(ms(2_080)), refresh)?)?;
+    assert_eq!(third_report.stage, FrameStage::Presented);
+    assert!(
+        script
+            .at(2_081, display_ready_at(ms(2_080), Some(ms(2_102)))?)
+            .is_empty()
+    );
+
+    let fourth = script.compose_at(2_081, wants(ViewState::Changed, None)?)?;
+    assert_eq!(fourth.presentation, ms(2_102));
+    assert_eq!(fourth.delta, ms(22));
+    Ok(())
+}
+
+#[test]
+fn a_single_cold_start_compile_spike_is_ignored_before_corroboration_and_recovers_on_steady_frames()
+-> TestResult {
+    let mut script = Script::opened(Redraw::OnChange)?;
+    let refresh = Some(ms(11));
+    assert!(script.at(0, output_refresh(refresh)?).is_empty());
+
+    let first = script.drawn_at(0, wants(ViewState::Changed, None)?)?;
+    assert!(script.at(1_744, shown(first, ms(1_744))?).is_empty());
+    let first_report = script.report_at(2_036, presented(first, Some(ms(2_036)), refresh)?)?;
+    assert_eq!(first_report.stage, FrameStage::Presented);
+    assert!(
+        script
+            .at(2_037, display_ready_at(ms(2_036), Some(ms(2_058)))?)
+            .is_empty()
+    );
+
+    let second = script.drawn_at(2_037, wants(ViewState::Changed, None)?)?;
+    assert_eq!(second.presentation, ms(2_058));
+    assert!(
+        script
+            .at(2_038, wants(ViewState::Changed, None)?)
+            .is_empty()
+    );
+
+    let third = script.compose_at(2_048, display_ready_at(ms(2_047), Some(ms(2_069)))?)?;
+    assert_eq!(third.presentation, ms(2_069));
+    assert_eq!(third.delta, ms(11));
+
+    assert!(script.at(2_049, built(third.sequence)?).is_empty());
+    let rendered_third = script.render_at(2_237, shown(second, ms(200))?)?;
+    assert_eq!(rendered_third.sequence, third.sequence);
+    let second_report = script.report_at(2_245, presented(second, Some(ms(2_245)), refresh)?)?;
+    assert_eq!(second_report.stage, FrameStage::Presented);
+    assert!(script.at(2_245, shown(third, ms(8))?).is_empty());
+    let third_report = script.report_at(2_256, presented(third, Some(ms(2_256)), refresh)?)?;
+    assert_eq!(third_report.stage, FrameStage::Presented);
+    assert!(script.at(2_257, display_ready()?).is_empty());
+
+    let fourth = script.drawn_at(2_257, wants(ViewState::Changed, None)?)?;
+    assert_eq!(fourth.presentation, ms(2_465));
+    assert!(script.at(2_265, shown(fourth, ms(8))?).is_empty());
+    let fourth_report = script.report_at(2_267, presented(fourth, Some(ms(2_267)), refresh)?)?;
+    assert_eq!(fourth_report.stage, FrameStage::Presented);
+    assert!(script.at(2_466, display_ready()?).is_empty());
+
+    let fifth = script.compose_at(2_466, wants(ViewState::Changed, None)?)?;
+    assert_eq!(fifth.presentation, ms(2_487));
+    assert_eq!(fifth.delta, ms(22));
+    Ok(())
+}
+
+#[test]
+fn a_cold_start_delay_spike_without_refresh_is_ignored_before_corroboration_and_recovers_on_steady_frames()
+-> TestResult {
+    let mut script = Script::opened(Redraw::OnChange)?;
+
+    let first = script.drawn_at(0, wants(ViewState::Changed, None)?)?;
+    assert!(script.at(1_744, shown(first, ms(1_744))?).is_empty());
+    let first_report = script.report_at(2_036, presented(first, Some(ms(2_036)), None)?)?;
+    assert_eq!(first_report.stage, FrameStage::Presented);
+    assert!(script.at(2_037, display_ready()?).is_empty());
+
+    let second = script.drawn_at(2_037, wants(ViewState::Changed, None)?)?;
+    assert_eq!(second.presentation, ms(2_037));
+    assert!(
+        script
+            .at(2_038, wants(ViewState::Changed, None)?)
+            .is_empty()
+    );
+
+    let third = script.compose_at(2_048, display_ready()?)?;
+    assert_eq!(third.presentation, ms(2_048));
+    assert_eq!(third.delta, ms(11));
+
+    assert!(script.at(2_049, built(third.sequence)?).is_empty());
+    let rendered_third = script.render_at(2_237, shown(second, ms(200))?)?;
+    assert_eq!(rendered_third.sequence, third.sequence);
+    let second_report = script.report_at(2_245, presented(second, Some(ms(2_245)), None)?)?;
+    assert_eq!(second_report.stage, FrameStage::Presented);
+    assert!(script.at(2_245, shown(third, ms(8))?).is_empty());
+    let third_report = script.report_at(2_256, presented(third, Some(ms(2_256)), None)?)?;
+    assert_eq!(third_report.stage, FrameStage::Presented);
+    assert!(script.at(2_257, display_ready()?).is_empty());
+
+    let fourth = script.drawn_at(2_257, wants(ViewState::Changed, None)?)?;
+    assert_eq!(fourth.presentation, ms(2_465));
+    assert!(script.at(2_265, shown(fourth, ms(8))?).is_empty());
+    let fourth_report = script.report_at(2_271, presented(fourth, Some(ms(2_271)), None)?)?;
+    assert_eq!(fourth_report.stage, FrameStage::Presented);
+    assert!(script.at(2_466, display_ready()?).is_empty());
+
+    let fifth = script.drawn_at(2_466, wants(ViewState::Changed, None)?)?;
+    assert_eq!(fifth.presentation, ms(2_674));
+    assert!(script.at(2_474, shown(fifth, ms(8))?).is_empty());
+    let fifth_report = script.report_at(2_480, presented(fifth, Some(ms(2_480)), None)?)?;
+    assert_eq!(fifth_report.stage, FrameStage::Presented);
+    assert!(script.at(2_680, display_ready()?).is_empty());
+
+    let sixth = script.compose_at(2_680, wants(ViewState::Changed, None)?)?;
+    assert_eq!(sixth.presentation, ms(2_694));
     Ok(())
 }

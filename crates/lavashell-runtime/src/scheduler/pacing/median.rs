@@ -23,8 +23,7 @@ impl RollingMedian {
 
     pub(super) fn estimate(&self) -> Option<Duration> {
         match *self {
-            Self::Empty => None,
-            Self::One(first) => Some(first),
+            Self::Empty | Self::One(_) => None,
             Self::Two(first, second) => Some(first.min(second)),
             Self::Three(first, second, third) => Some(median_of_three(first, second, third)),
         }

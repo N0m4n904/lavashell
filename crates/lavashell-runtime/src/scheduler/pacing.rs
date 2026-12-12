@@ -432,14 +432,14 @@ impl Pacing {
 
     fn start(&mut self, kind: FrameKind, now: Duration) -> (FrameKind, FrameTime) {
         self.wanted = None;
-        let effective_cost = self.effective_render_cost();
+        let active_render_cost = self.render_cpu_cost();
         if let Stage::Drawing {
             started_at, next, ..
         } = &mut self.stage
         {
             let mut frame = match self.clock.timer() {
                 FrameTimer::Display => {
-                    let earliest_render = now.max(started_at.saturating_add(effective_cost));
+                    let earliest_render = now.max(started_at.saturating_add(active_render_cost));
                     self.clock.sample(earliest_render)
                 }
                 FrameTimer::App(_) => self.clock.sample(now),
@@ -471,11 +471,12 @@ impl Pacing {
         (FrameKind::Render, frame)
     }
 
+    fn render_cpu_cost(&self) -> Duration {
+        self.render_cpu_cost.estimate().unwrap_or(Duration::ZERO)
+    }
+
     fn effective_render_cost(&self) -> Duration {
-        self.render_cpu_cost
-            .estimate()
-            .unwrap_or(Duration::ZERO)
-            .max(self.display_lead)
+        self.render_cpu_cost().max(self.display_lead)
     }
 
     fn clear_presentation_delay(&mut self) {

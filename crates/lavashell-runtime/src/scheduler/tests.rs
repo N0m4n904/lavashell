@@ -105,6 +105,12 @@ impl Script {
         }
     }
 
+    fn present_at(&mut self, at: u64, frame: FrameTime, refresh: Option<Duration>) -> TestResult {
+        let report = self.report_at(at, presented(frame, Some(ms(at)), refresh)?)?;
+        assert_eq!(report.stage, FrameStage::Presented);
+        Ok(())
+    }
+
     fn next_wake_at(&self, millis: u64) -> Option<Duration> {
         self.scheduler.next_wake(ms(millis))
     }
@@ -164,6 +170,19 @@ fn display_ready() -> Result<SchedulerInput, IdsExhausted> {
     Ok(SchedulerInput::Timing(TimingEvent::DisplayReady(window()?)))
 }
 
+fn display_ready_at(
+    frame_time: Duration,
+    expected_presentation: Option<Duration>,
+) -> Result<SchedulerInput, IdsExhausted> {
+    Ok(SchedulerInput::Timing(TimingEvent::DisplayReadyAt {
+        surface: window()?,
+        timing: lavashell_platform::DisplayFrameTiming {
+            frame_time,
+            expected_presentation,
+        },
+    }))
+}
+
 fn presented(
     frame: FrameTime,
     time: Option<Duration>,
@@ -189,8 +208,11 @@ fn presented_after_16_ms() -> TestResult<Script> {
     let mut script = Script::opened(Redraw::OnChange)?;
     let first = script.drawn_at(0, wants(ViewState::Changed, None)?)?;
     assert!(script.at(1, shown(first, ms(1))?).is_empty());
-    let _presented_report_is_not_checked =
-        script.report_at(16, presented(first, Some(ms(16)), None)?)?;
+    assert!(script.at(2, display_ready()?).is_empty());
+    let second = script.drawn_at(2, wants(ViewState::Changed, None)?)?;
+    assert!(script.at(3, shown(second, ms(1))?).is_empty());
+    script.present_at(16, first, None)?;
+    script.present_at(18, second, None)?;
     Ok(script)
 }
 
@@ -198,8 +220,11 @@ fn presented_on_a_10_ms_refresh() -> TestResult<Script> {
     let mut script = Script::opened(Redraw::OnChange)?;
     let first = script.drawn_at(0, wants(ViewState::Changed, None)?)?;
     assert!(script.at(1, shown(first, ms(1))?).is_empty());
-    let _presented_report_is_not_checked =
-        script.report_at(16, presented(first, Some(ms(16)), Some(ms(10)))?)?;
+    script.present_at(6, first, Some(ms(10)))?;
+    assert!(script.at(7, display_ready()?).is_empty());
+    let second = script.drawn_at(7, wants(ViewState::Changed, None)?)?;
+    assert!(script.at(8, shown(second, ms(1))?).is_empty());
+    script.present_at(16, second, Some(ms(10)))?;
     Ok(script)
 }
 
@@ -208,7 +233,8 @@ fn a_view_composes_again_only_once_the_display_is_ready() -> TestResult {
     let mut script = Script::opened(Redraw::OnChange)?;
     let first = script.compose_at(0, wants(ViewState::Changed, None)?)?;
     assert!(script.at(1, wants(ViewState::Changed, None)?).is_empty());
-    let _drawn_frame_is_not_checked = script.render_at(2, built(first.sequence)?)?;
+    let drawn = script.render_at(2, built(first.sequence)?)?;
+    assert_eq!(drawn.sequence, first.sequence);
     assert!(script.at(3, wants(ViewState::Changed, None)?).is_empty());
     assert!(script.at(4, shown(first, ms(4))?).is_empty());
     assert!(script.at(5, wants(ViewState::Changed, None)?).is_empty());
@@ -222,7 +248,8 @@ fn a_continuous_redraw_composes_when_the_display_is_ready() -> TestResult {
     let mut script = Script::opened(Redraw::Continuous)?;
     let first = script.compose_at(0, wants(ViewState::Unchanged, None)?)?;
     assert!(script.at(1, wants(ViewState::Unchanged, None)?).is_empty());
-    let _drawn_frame_is_not_checked = script.render_at(2, built(first.sequence)?)?;
+    let drawn = script.render_at(2, built(first.sequence)?)?;
+    assert_eq!(drawn.sequence, first.sequence);
     assert!(script.at(3, shown(first, ms(1))?).is_empty());
     let second = script.compose_at(16, display_ready()?)?;
     assert_eq!(second.sequence, first.sequence + 1);
@@ -242,8 +269,8 @@ fn a_view_that_needs_nothing_composes_nothing_when_the_display_is_ready() -> Tes
 #[test]
 fn a_continuous_redraw_composes_an_unchanged_view() -> TestResult {
     let mut script = Script::opened(Redraw::Continuous)?;
-    let _composed_frame_is_not_checked =
-        script.compose_at(0, wants(ViewState::Unchanged, None)?)?;
+    let first = script.compose_at(0, wants(ViewState::Unchanged, None)?)?;
+    assert_eq!(first.sequence, 1);
     Ok(())
 }
 
@@ -262,52 +289,57 @@ fn an_unconfigured_surface_starts_no_frame() -> TestResult {
 #[test]
 fn with_a_refresh_a_frame_targets_the_first_refresh_after_its_render_cost() -> TestResult {
     let mut script = Script::opened(Redraw::OnChange)?;
-    let first = script.drawn_at(100, wants(ViewState::Changed, None)?)?;
-    assert!(script.at(104, shown(first, ms(4))?).is_empty());
-    let report = script.report_at(111, presented(first, Some(ms(110)), Some(ms(10)))?)?;
+    let first = script.drawn_at(90, wants(ViewState::Changed, None)?)?;
+    assert!(script.at(94, shown(first, ms(4))?).is_empty());
+    script.present_at(100, first, Some(ms(10)))?;
+    assert!(script.at(100, display_ready()?).is_empty());
+    let second = script.drawn_at(100, wants(ViewState::Changed, None)?)?;
+    assert!(script.at(104, shown(second, ms(4))?).is_empty());
+    let report = script.report_at(111, presented(second, Some(ms(110)), Some(ms(10)))?)?;
     assert_eq!(report.stage, FrameStage::Presented);
     assert_eq!(report.observed, ms(110));
     assert!(script.at(117, display_ready()?).is_empty());
-    let second = script.compose_at(117, wants(ViewState::Changed, None)?)?;
-    assert_eq!(second.presentation, ms(130));
-    assert_eq!(second.refresh, Some(ms(10)));
+    let third = script.compose_at(117, wants(ViewState::Changed, None)?)?;
+    assert_eq!(third.presentation, ms(130));
+    assert_eq!(third.refresh, Some(ms(10)));
     Ok(())
 }
 
 #[test]
 fn the_render_cost_is_the_reported_cost() -> TestResult {
     let mut script = Script::opened(Redraw::OnChange)?;
-    let first = script.drawn_at(100, wants(ViewState::Changed, None)?)?;
-    assert!(script.at(150, shown(first, ms(4))?).is_empty());
-    let _presented_report_is_not_checked =
-        script.report_at(160, presented(first, Some(ms(160)), Some(ms(10)))?)?;
-    assert!(script.at(165, display_ready()?).is_empty());
-    let second = script.compose_at(165, wants(ViewState::Changed, None)?)?;
-    assert_eq!(second.presentation, ms(170));
+    for start in [40, 100] {
+        let frame = script.drawn_at(start, wants(ViewState::Changed, None)?)?;
+        assert!(script.at(start + 50, shown(frame, ms(4))?).is_empty());
+        script.present_at(start + 60, frame, Some(ms(10)))?;
+        assert!(script.at(start + 60, display_ready()?).is_empty());
+    }
+    let next = script.compose_at(165, wants(ViewState::Changed, None)?)?;
+    assert_eq!(next.presentation, ms(170));
     Ok(())
 }
 
 #[test]
 fn a_frame_whose_cpu_clock_failed_keeps_the_render_cost_measured_before_it() -> TestResult {
     let mut script = Script::opened(Redraw::OnChange)?;
-    let first = script.drawn_at(100, wants(ViewState::Changed, None)?)?;
-    assert!(script.at(104, shown(first, ms(23))?).is_empty());
-    let _first_report_is_not_checked =
-        script.report_at(110, presented(first, Some(ms(110)), Some(ms(10)))?)?;
-    assert!(script.at(117, display_ready()?).is_empty());
-    let second = script.drawn_at(117, wants(ViewState::Changed, None)?)?;
+    for start in [70, 100] {
+        let frame = script.drawn_at(start, wants(ViewState::Changed, None)?)?;
+        assert!(script.at(start + 4, shown(frame, ms(23))?).is_empty());
+        script.present_at(start + 10, frame, Some(ms(10)))?;
+        assert!(script.at(start + 17, display_ready()?).is_empty());
+    }
+    let failed = script.drawn_at(117, wants(ViewState::Changed, None)?)?;
     let unread = SchedulerInput::Rendered {
         surface: script.window,
-        frame: second,
+        frame: failed,
         outcome: FrameOutcome::Shown,
         cost: Err(negative_cpu_time()?),
     };
     assert!(script.at(120, unread).is_empty());
-    let _second_report_is_not_checked =
-        script.report_at(140, presented(second, Some(ms(140)), Some(ms(10)))?)?;
+    script.present_at(140, failed, Some(ms(10)))?;
     assert!(script.at(141, display_ready()?).is_empty());
-    let third = script.compose_at(141, wants(ViewState::Changed, None)?)?;
-    assert_eq!(third.presentation, ms(170));
+    let next = script.compose_at(141, wants(ViewState::Changed, None)?)?;
+    assert_eq!(next.presentation, ms(170));
     Ok(())
 }
 

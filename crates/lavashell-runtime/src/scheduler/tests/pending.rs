@@ -83,16 +83,21 @@ fn without_a_refresh_a_pending_continuous_frame_draws_again_at_its_presentation(
     let mut script = Script::opened(Redraw::Continuous)?;
     let first = script.drawn_at(0, wants(ViewState::Unchanged, None)?)?;
     assert!(script.at(1, shown(first, ms(1))?).is_empty());
-    let _presented_report_is_not_checked =
-        script.report_at(4, presented(first, Some(ms(4)), None)?)?;
+    let first_report = script.report_at(4, presented(first, Some(ms(4)), None)?)?;
+    assert_eq!(first_report.stage, FrameStage::Presented);
     assert!(script.at(5, wants(ViewState::Unchanged, None)?).is_empty());
     let second = script.drawn_at(5, display_ready()?)?;
-    assert_eq!(second.presentation, ms(9));
-    assert!(script.at(6, pending(second)?).is_empty());
-    assert_eq!(script.next_wake_at(6), Some(ms(9)));
-    assert!(script.at(7, wants(ViewState::Unchanged, None)?).is_empty());
-    let third = script.drawn_at(9, wants(ViewState::Unchanged, None)?)?;
-    assert_eq!(third.sequence, second.sequence + 1);
+    assert!(script.at(6, shown(second, ms(1))?).is_empty());
+    let second_report = script.report_at(9, presented(second, Some(ms(9)), None)?)?;
+    assert_eq!(second_report.stage, FrameStage::Presented);
+    assert!(script.at(10, wants(ViewState::Unchanged, None)?).is_empty());
+    let third = script.drawn_at(10, display_ready()?)?;
+    assert_eq!(third.presentation, ms(14));
+    assert!(script.at(11, pending(third)?).is_empty());
+    assert_eq!(script.next_wake_at(11), Some(ms(14)));
+    assert!(script.at(12, wants(ViewState::Unchanged, None)?).is_empty());
+    let fourth = script.drawn_at(14, wants(ViewState::Unchanged, None)?)?;
+    assert_eq!(fourth.sequence, third.sequence + 1);
     Ok(())
 }
 
@@ -131,7 +136,8 @@ fn a_pending_frame_without_a_state_change_starts_no_commit() -> TestResult {
             .at(4, SchedulerInput::Committed(script.window))
             .is_empty()
     );
-    let _again_is_not_checked = script.render_at(10, wants(ViewState::Unchanged, None)?)?;
+    let again = script.render_at(10, wants(ViewState::Unchanged, None)?)?;
+    assert_eq!(again.sequence, first.sequence + 1);
     Ok(())
 }
 
@@ -147,6 +153,7 @@ fn a_pending_frame_keeps_the_state_change_it_carried_for_a_commit() -> TestResul
     );
     let drawn = script.render_at(1, built(composed.sequence)?)?;
     assert!(starts_commit(&script.at(3, pending(drawn)?), window()?));
-    let _again_is_not_checked = script.render_at(10, wants(ViewState::Unchanged, None)?)?;
+    let again = script.render_at(10, wants(ViewState::Unchanged, None)?)?;
+    assert_eq!(again.sequence, drawn.sequence + 1);
     Ok(())
 }

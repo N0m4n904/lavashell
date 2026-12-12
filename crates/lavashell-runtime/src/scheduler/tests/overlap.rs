@@ -59,7 +59,40 @@ fn an_overlapped_compose_predicts_presentation_after_active_draw_finishes() -> T
         });
         out
     };
-    let warmup = match handle(us(0), wants(ViewState::Changed, None)?).as_slice() {
+    for start in [0, 22_200] {
+        let warmup = match handle(us(start), wants(ViewState::Changed, None)?).as_slice() {
+            [
+                SchedulerOutput::Frame {
+                    kind: FrameKind::Compose,
+                    time,
+                    ..
+                },
+            ] => *time,
+            _ => return Err(MissingOutput.into()),
+        };
+        let warmup = match handle(us(start), built(warmup.sequence)?).as_slice() {
+            [
+                SchedulerOutput::Frame {
+                    kind: FrameKind::Render,
+                    time,
+                    ..
+                },
+            ] => *time,
+            _ => return Err(MissingOutput.into()),
+        };
+        assert!(handle(us(start + 20_000), shown(warmup, render_cost)?).is_empty());
+        assert_eq!(
+            handle(
+                us(start + 22_200),
+                presented(warmup, Some(us(start + 22_200)), Some(refresh))?
+            )
+            .len(),
+            1
+        );
+        assert!(handle(us(start + 22_200), display_ready()?).is_empty());
+    }
+
+    let active = match handle(us(44_400), wants(ViewState::Changed, None)?).as_slice() {
         [
             SchedulerOutput::Frame {
                 kind: FrameKind::Compose,
@@ -69,7 +102,7 @@ fn an_overlapped_compose_predicts_presentation_after_active_draw_finishes() -> T
         ] => *time,
         _ => return Err(MissingOutput.into()),
     };
-    let warmup = match handle(us(0), built(warmup.sequence)?).as_slice() {
+    let active = match handle(us(44_400), built(active.sequence)?).as_slice() {
         [
             SchedulerOutput::Frame {
                 kind: FrameKind::Render,
@@ -79,52 +112,48 @@ fn an_overlapped_compose_predicts_presentation_after_active_draw_finishes() -> T
         ] => *time,
         _ => return Err(MissingOutput.into()),
     };
-    assert!(handle(us(20_000), shown(warmup, render_cost)?).is_empty());
-    assert_eq!(
-        handle(
-            us(22_200),
-            presented(warmup, Some(us(22_200)), Some(refresh))?
-        )
-        .len(),
-        1
+    assert_eq!(active.presentation, us(66_600));
+    assert!(handle(us(44_500), wants(ViewState::Changed, None)?).is_empty());
+
+    let overlapped = match handle(us(55_500), display_ready()?).as_slice() {
+        [
+            SchedulerOutput::Frame {
+                kind: FrameKind::Compose,
+                time,
+                ..
+            },
+        ] => *time,
+        _ => return Err(MissingOutput.into()),
+    };
+    assert_eq!(overlapped.now, us(55_500));
+    assert_eq!(overlapped.presentation, us(88_800));
+    Ok(())
+}
+
+#[test]
+fn an_overlapped_compose_does_not_double_count_display_lead() -> TestResult {
+    let mut script = Script::opened(Redraw::OnChange)?;
+    let refresh = Some(ms(10));
+    assert!(script.at(0, output_refresh(refresh)?).is_empty());
+    for base in [90, 100] {
+        let warmup = script.drawn_at(base + 1, wants(ViewState::Changed, None)?)?;
+        assert!(script.at(base + 5, shown(warmup, ms(4))?).is_empty());
+        let report =
+            script.report_at(base + 10, presented(warmup, Some(ms(base + 10)), refresh)?)?;
+        assert_eq!(report.stage, FrameStage::Presented);
+        assert!(script.at(base + 10, display_ready()?).is_empty());
+    }
+    assert!(
+        script
+            .at(110, display_ready_at(ms(110), Some(ms(140)))?)
+            .is_empty()
     );
-    assert!(handle(us(22_200), display_ready()?).is_empty());
-
-    let active = match handle(us(22_200), wants(ViewState::Changed, None)?).as_slice() {
-        [
-            SchedulerOutput::Frame {
-                kind: FrameKind::Compose,
-                time,
-                ..
-            },
-        ] => *time,
-        _ => return Err(MissingOutput.into()),
-    };
-    let active = match handle(us(22_200), built(active.sequence)?).as_slice() {
-        [
-            SchedulerOutput::Frame {
-                kind: FrameKind::Render,
-                time,
-                ..
-            },
-        ] => *time,
-        _ => return Err(MissingOutput.into()),
-    };
-    assert_eq!(active.presentation, us(44_400));
-    assert!(handle(us(22_300), wants(ViewState::Changed, None)?).is_empty());
-
-    let overlapped = match handle(us(33_300), display_ready()?).as_slice() {
-        [
-            SchedulerOutput::Frame {
-                kind: FrameKind::Compose,
-                time,
-                ..
-            },
-        ] => *time,
-        _ => return Err(MissingOutput.into()),
-    };
-    assert_eq!(overlapped.now, us(33_300));
-    assert_eq!(overlapped.presentation, us(66_600));
+    let active = script.drawn_at(118, wants(ViewState::Changed, None)?)?;
+    assert_eq!(active.presentation, ms(140));
+    assert!(script.at(119, wants(ViewState::Changed, None)?).is_empty());
+    let overlapped = script.compose_at(120, display_ready_at(ms(120), Some(ms(150)))?)?;
+    assert_eq!(overlapped.now, ms(120));
+    assert_eq!(overlapped.presentation, ms(150));
     Ok(())
 }
 
