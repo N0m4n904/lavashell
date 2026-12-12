@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{PipelineKey, Pipelines, TargetFormat};
+use super::{PipelineKey, Pipelines, ProgramWords, TargetFormat};
 use crate::VulkanDrawBackend;
 use crate::output_encode::OutputTexels;
 use crate::test_device::{
@@ -16,6 +16,7 @@ use lavashell_draw_shaders::{
 use lavashell_enum_values::FlagSet;
 use lavashell_vulkan::{DeviceFeature, Features, PipelineCache, ShaderPrecision};
 use std::collections::HashSet;
+use std::sync::Arc;
 
 fn new_pipelines(features: Features) -> Result<Pipelines, DeviceTestFailure> {
     let device = open_test_device_with(features)?;
@@ -275,6 +276,58 @@ fn relaxed_fragment_precision_applies_only_to_eight_bit_draw_and_blur_pipelines(
         PipelineKey::PlaceLevel.fragment_precision(),
         ShaderPrecision::Full
     );
+}
+
+#[test]
+fn sharing_shapes_reuses_already_parsed_programs_without_reparsing() -> Result<(), DeviceTestFailure>
+{
+    let mut main = new_pipelines(Features::new([DeviceFeature::RobustBufferAccess]))?;
+    let source_over = BlendRoute::SingleSource(BlendMode::SrcOver);
+    let rects = MenuGroup::Rects.group();
+    let program = ShaderProgram::Draw(rects);
+    main.prepare([PipelineKey::Draw(
+        Brushing::Shape,
+        source_over,
+        rects,
+        TargetFormat::Rgba16F,
+    )])?;
+    let worker_cache = PipelineCache::new(main.device(), None)?;
+    let mut shared = main.sharing_shapes(&worker_cache);
+    assert!(shared.built.is_empty());
+    assert_eq!(
+        shared.modules.keys().copied().collect::<HashSet<_>>(),
+        HashSet::from([program])
+    );
+    let main_words = main
+        .modules
+        .get(&program)
+        .ok_or(DeviceTestFailure::Missing("main parsed shader program"))?
+        .words();
+    let shared_words = shared
+        .modules
+        .get(&program)
+        .ok_or(DeviceTestFailure::Missing("shared parsed shader program"))?
+        .words();
+    assert!(matches!(
+        (main_words, shared_words),
+        (ProgramWords::Separate(main_program), ProgramWords::Separate(shared_program))
+            if Arc::ptr_eq(main_program, shared_program)
+    ));
+    let worker_key =
+        PipelineKey::Draw(Brushing::Shape, source_over, rects, TargetFormat::Rgba8Srgb);
+    shared.prepare([worker_key])?;
+    assert!(shared.is_built(worker_key));
+    let shared_words_after = shared
+        .modules
+        .get(&program)
+        .ok_or(DeviceTestFailure::Missing("shared parsed shader program"))?
+        .words();
+    assert!(matches!(
+        (main_words, shared_words_after),
+        (ProgramWords::Separate(main_program), ProgramWords::Separate(shared_program))
+            if Arc::ptr_eq(main_program, shared_program)
+    ));
+    Ok(())
 }
 
 mod convolve_2d;

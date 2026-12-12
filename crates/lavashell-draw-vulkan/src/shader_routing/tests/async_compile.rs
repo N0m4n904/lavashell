@@ -7,6 +7,7 @@ use super::{
     without_a_stored_calibration, working,
 };
 use crate::VulkanDrawBackend;
+use crate::output_encode::OutputTexels;
 use crate::pipelines::{PipelineKey, Pipelines, TargetFormat};
 use crate::test_device::{DeviceTestFailure, open_test_device};
 use ash::vk;
@@ -132,13 +133,19 @@ fn unbuilt_specialized_pipeline_falls_back_to_full_and_adopts_from_real_worker()
             .as_ref()
             .is_some_and(|compiler| compiler.is_in_flight(rects_key))
     );
-    let built_after_frame_one = renderer_cache.pipelines_built();
 
     drive_until_compiled(&mut backend, &[rects_key], |backend| {
         drawn(backend, &rect_plan)
     })?;
     assert!(backend.resources.pipelines.is_built(rects_key));
-    assert!(renderer_cache.pipelines_built() > built_after_frame_one);
+    let built_on_render_thread = u64::from(backend.resources.pipelines.is_built(full_key))
+        + u64::from(
+            backend
+                .resources
+                .pipelines
+                .is_built(PipelineKey::Encode(OutputTexels::Rgba16F)),
+        );
+    assert_eq!(renderer_cache.pipelines_built(), built_on_render_thread + 1);
     assert!(
         backend
             .resources
@@ -151,7 +158,6 @@ fn unbuilt_specialized_pipeline_falls_back_to_full_and_adopts_from_real_worker()
 
     assert_eq!(working(&mut backend, &clipped_plan)?, expected_clipped);
     assert!(!backend.resources.pipelines.is_built(clipped_key));
-    assert_eq!(renderer_cache.pipelines_built(), built_before_clipped);
     assert!(
         backend
             .resources
@@ -165,7 +171,7 @@ fn unbuilt_specialized_pipeline_falls_back_to_full_and_adopts_from_real_worker()
         drawn(backend, &rect_plan)
     })?;
     assert!(backend.resources.pipelines.is_built(clipped_key));
-    assert!(renderer_cache.pipelines_built() > built_before_clipped);
+    assert_eq!(renderer_cache.pipelines_built(), built_before_clipped + 1);
     assert!(
         backend
             .resources
@@ -203,18 +209,25 @@ fn srgb_direct_target_falls_back_to_full_and_compiles_specialized_srgb_pipeline_
             .as_ref()
             .is_some_and(|compiler| compiler.is_in_flight(rects_srgb))
     );
-    let built_by_renderer = cache.pipelines_built();
 
     drive_until_compiled(&mut backend, &[rects_srgb], |backend| {
         awaited(backend, &mut target, &rect_plan)
     })?;
     assert!(backend.resources.pipelines.is_built(rects_srgb));
-    assert!(cache.pipelines_built() > built_by_renderer);
+    let built_on_render_thread = u64::from(backend.resources.pipelines.is_built(full_srgb));
+    assert_eq!(cache.pipelines_built(), built_on_render_thread + 1);
+    assert!(
+        backend
+            .resources
+            .routing
+            .compiler
+            .as_ref()
+            .is_some_and(|compiler| !compiler.has_in_flight())
+    );
     let built_before_clipped = cache.pipelines_built();
 
     awaited(&mut backend, &mut target, &clipped_plan)?;
     assert!(!backend.resources.pipelines.is_built(clipped_srgb));
-    assert_eq!(cache.pipelines_built(), built_before_clipped);
     assert!(
         backend
             .resources
@@ -229,7 +242,7 @@ fn srgb_direct_target_falls_back_to_full_and_compiles_specialized_srgb_pipeline_
     })?;
     backend.retire_surface(target.key());
     assert!(backend.resources.pipelines.is_built(clipped_srgb));
-    assert!(cache.pipelines_built() > built_before_clipped);
+    assert_eq!(cache.pipelines_built(), built_before_clipped + 1);
     assert!(
         backend
             .resources
@@ -267,26 +280,39 @@ fn forbidden_probes_and_new_backend_compile_asynchronously_without_probing()
         assert!(backend.resources.pipelines.is_built(full_key));
         assert!(!backend.resources.pipelines.is_built(rects_key));
         assert!(calibration_of(&mut backend).is_none());
-        let built_by_renderer = renderer_cache.pipelines_built();
 
         drive_until_compiled(&mut backend, &[rects_key], |backend| {
             drawn(backend, &rect_plan)
         })?;
         assert_eq!(working(&mut backend, &rect_plan)?, frame_one);
         assert!(backend.resources.pipelines.is_built(rects_key));
-        assert!(renderer_cache.pipelines_built() > built_by_renderer);
+        let built_on_render_thread = u64::from(backend.resources.pipelines.is_built(full_key))
+            + u64::from(
+                backend
+                    .resources
+                    .pipelines
+                    .is_built(PipelineKey::Encode(OutputTexels::Rgba16F)),
+            );
+        assert_eq!(renderer_cache.pipelines_built(), built_on_render_thread + 1);
+        assert!(
+            backend
+                .resources
+                .routing
+                .compiler
+                .as_ref()
+                .is_some_and(|compiler| !compiler.has_in_flight())
+        );
 
         let built_before_clipped = renderer_cache.pipelines_built();
         let clipped_fallback = working(&mut backend, &clipped_plan)?;
         assert!(!backend.resources.pipelines.is_built(clipped_key));
-        assert_eq!(renderer_cache.pipelines_built(), built_before_clipped);
 
         drive_until_compiled(&mut backend, &[clipped_key], |backend| {
             drawn(backend, &rect_plan)
         })?;
         assert_eq!(working(&mut backend, &clipped_plan)?, clipped_fallback);
         assert!(backend.resources.pipelines.is_built(clipped_key));
-        assert!(renderer_cache.pipelines_built() > built_before_clipped);
+        assert_eq!(renderer_cache.pipelines_built(), built_before_clipped + 1);
         assert!(calibration_of(&mut backend).is_none());
     }
     Ok(())

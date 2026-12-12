@@ -17,9 +17,10 @@ pub(crate) struct ValidatedProgram {
     fragments: HashMap<&'static str, ValidatedShaderWords>,
 }
 
+#[derive(Clone)]
 pub(crate) enum ProgramWords {
-    Separate(Program),
-    Combining(Program, ImageSamplerPair),
+    Separate(Arc<Program>),
+    Combining(Arc<Program>, ImageSamplerPair),
     Validated(Arc<ValidatedProgram>),
 }
 
@@ -131,6 +132,10 @@ impl ProgramModules {
             vertices: HashMap::new(),
             fragments: HashMap::new(),
         }
+    }
+
+    pub(crate) const fn words(&self) -> &ProgramWords {
+        &self.words
     }
 
     pub(crate) fn build(

@@ -11,6 +11,7 @@ use std::sync::Arc;
 
 enum CompileRequest {
     Build(PipelineKey),
+    BuildAndMerge(PipelineKey),
 }
 
 enum CompileReply {
@@ -25,6 +26,7 @@ enum CompileFailure {
 
 struct PipelineCompiler {
     pipelines: Pipelines,
+    built_pipelines: CopiedPipelineCache,
     replies: Sender<CompileReply>,
 }
 
@@ -41,7 +43,6 @@ struct CompilerLink {
 
 struct CompilerThread {
     handle: Option<Handle<PipelineCompiler>>,
-    built_pipelines: CopiedPipelineCache,
 }
 
 impl Merge for CompileRequest {
@@ -61,8 +62,16 @@ impl Merge for CompileReply {
 }
 
 impl PipelineCompiler {
-    const fn new(pipelines: Pipelines, replies: Sender<CompileReply>) -> Self {
-        Self { pipelines, replies }
+    const fn new(
+        pipelines: Pipelines,
+        built_pipelines: CopiedPipelineCache,
+        replies: Sender<CompileReply>,
+    ) -> Self {
+        Self {
+            pipelines,
+            built_pipelines,
+            replies,
+        }
     }
 }
 
@@ -71,13 +80,25 @@ impl Actor for PipelineCompiler {
     type Error = CompileFailure;
 
     fn handle(&mut self, input: CompileRequest) -> Result<Flow, CompileFailure> {
-        let CompileRequest::Build(key) = input;
+        let (key, merge) = match input {
+            CompileRequest::Build(key) => (key, false),
+            CompileRequest::BuildAndMerge(key) => (key, true),
+        };
         self.pipelines.prepare([key])?;
         let pipeline = Arc::clone(self.pipelines.pipeline(key).map_err(DrawError::from)?);
+        if merge {
+            merge_built_pipelines(&mut self.built_pipelines);
+        }
         match self.replies.push(CompileReply::Built(key, pipeline)) {
             Ok(()) => Ok(Flow::Continue),
             Err(Closed) => Ok(Flow::Stop),
         }
+    }
+}
+
+impl Drop for PipelineCompiler {
+    fn drop(&mut self) {
+        merge_built_pipelines(&mut self.built_pipelines);
     }
 }
 
@@ -115,9 +136,6 @@ impl AsyncCompiler {
         self.in_flight
             .retain(|pending| !adopted.iter().any(|(key, _)| key == pending));
         pipelines.adopt(adopted);
-        if self.in_flight.is_empty() {
-            merge_built_pipelines(&mut link.thread.built_pipelines);
-        }
         Some(self)
     }
 
@@ -133,9 +151,15 @@ impl AsyncCompiler {
             Some(link) => link,
             None => self.worker.insert(CompilerLink::start(pipelines)?),
         };
-        let delivered = queued
-            .into_iter()
-            .all(|key| link.requests.push(CompileRequest::Build(key)).is_ok());
+        let last = queued.len() - 1;
+        let delivered = queued.into_iter().enumerate().all(|(index, key)| {
+            let request = if index == last {
+                CompileRequest::BuildAndMerge(key)
+            } else {
+                CompileRequest::Build(key)
+            };
+            link.requests.push(request).is_ok()
+        });
         if delivered {
             Some(self)
         } else {
@@ -146,11 +170,24 @@ impl AsyncCompiler {
 
     fn stop(&mut self) {
         self.in_flight.clear();
-        drop(self.worker.take());
+        if let Some(link) = self.worker.take() {
+            link.stop();
+        }
     }
 }
 
 impl CompilerLink {
+    fn stop(self) {
+        let Self {
+            replies,
+            requests,
+            thread,
+        } = self;
+        drop(replies);
+        drop(requests);
+        drop(thread);
+    }
+
     fn start(pipelines: &Pipelines) -> Option<Self> {
         let (requests, inbox) = mailbox();
         let (replies_to, replies) = mailbox();
@@ -168,7 +205,7 @@ impl CompilerLink {
         };
         let shared = pipelines.sharing_shapes(built_pipelines.cache());
         let started = spawn("lavashell-pipeline-compiler", inbox, move || {
-            Ok(PipelineCompiler::new(shared, replies_to))
+            Ok(PipelineCompiler::new(shared, built_pipelines, replies_to))
         });
         match started {
             Ok(handle) => Some(Self {
@@ -176,7 +213,6 @@ impl CompilerLink {
                 requests,
                 thread: CompilerThread {
                     handle: Some(handle),
-                    built_pipelines,
                 },
             }),
             Err(failure) => {
@@ -215,7 +251,6 @@ impl Drop for CompilerThread {
                 message_chain(&failure)
             );
         }
-        merge_built_pipelines(&mut self.built_pipelines);
     }
 }
 

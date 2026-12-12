@@ -118,7 +118,8 @@ fn words_of(
     registered: &HashMap<ProgramId, Arc<ValidatedProgram>>,
 ) -> Result<ProgramWords, DrawError> {
     let target = ShaderTarget::VULKAN;
-    let parsed = |program: Result<Program, _>| program.map_err(VulkanDrawError::Shaders);
+    let parsed =
+        |program: Result<Program, _>| program.map(Arc::new).map_err(VulkanDrawError::Shaders);
     Ok(match program {
         ShaderProgram::Draw(group) => {
             ProgramWords::Separate(parsed(Program::parse_draw(group, target))?)
@@ -199,11 +200,19 @@ impl Pipelines {
                 Ok((id, Arc::new(validated)))
             })
             .collect::<Result<_, VulkanDrawError>>()?;
-        Ok(Self::with_shapes(cache, Arc::new(shapes), registered))
+        Ok(Self::with_shapes(
+            cache,
+            Arc::new(shapes),
+            registered,
+            HashMap::new(),
+        ))
     }
 
     pub(crate) fn sharing_shapes(&self, cache: &Arc<PipelineCache>) -> Self {
-        Self::with_shapes(cache, Arc::clone(&self.shapes), HashMap::new())
+        let modules = (self.modules.iter())
+            .map(|(&program, existing)| (program, ProgramModules::new(existing.words().clone())))
+            .collect();
+        Self::with_shapes(cache, Arc::clone(&self.shapes), HashMap::new(), modules)
     }
 
     pub(crate) const fn cache(&self) -> &Arc<PipelineCache> {
@@ -214,13 +223,14 @@ impl Pipelines {
         cache: &Arc<PipelineCache>,
         shapes: Arc<PipelineShapes>,
         registered: HashMap<ProgramId, Arc<ValidatedProgram>>,
+        modules: HashMap<ShaderProgram, ProgramModules>,
     ) -> Self {
         Self {
             cache: Arc::clone(cache),
             shapes,
             external: ExternalLayouts::default(),
             registered,
-            modules: HashMap::new(),
+            modules,
             built: HashMap::new(),
         }
     }
