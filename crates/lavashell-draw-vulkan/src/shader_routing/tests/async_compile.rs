@@ -88,6 +88,14 @@ fn drive_until_compiled(
         .any(|&key| !backend.resources.pipelines.is_built(key))
     {
         assert!(backend.resources.routing.compiles_asynchronously());
+        assert!(
+            backend
+                .resources
+                .routing
+                .compiler
+                .as_ref()
+                .is_some_and(AsyncCompiler::has_in_flight)
+        );
         draw_once(backend)?;
     }
     Ok(())
@@ -114,22 +122,22 @@ fn unbuilt_specialized_pipeline_falls_back_to_full_and_adopts_from_real_worker()
     let clipped_key = shape_key(MenuGroup::Clipped.group(), TargetFormat::Rgba16F);
 
     assert_eq!(working(&mut backend, &rect_plan)?, expected_rect);
-    assert!(backend.resources.pipelines.is_built(rects_key));
-    assert!(!backend.resources.pipelines.is_built(full_key));
+    assert!(backend.resources.pipelines.is_built(full_key));
+    assert!(!backend.resources.pipelines.is_built(rects_key));
     assert!(
         backend
             .resources
             .routing
             .compiler
             .as_ref()
-            .is_some_and(|compiler| compiler.is_in_flight(full_key))
+            .is_some_and(|compiler| compiler.is_in_flight(rects_key))
     );
     let built_after_frame_one = renderer_cache.pipelines_built();
 
-    drive_until_compiled(&mut backend, &[full_key], |backend| {
+    drive_until_compiled(&mut backend, &[rects_key], |backend| {
         drawn(backend, &rect_plan)
     })?;
-    assert!(backend.resources.pipelines.is_built(full_key));
+    assert!(backend.resources.pipelines.is_built(rects_key));
     assert!(renderer_cache.pipelines_built() > built_after_frame_one);
     assert!(
         backend
@@ -185,22 +193,22 @@ fn srgb_direct_target_falls_back_to_full_and_compiles_specialized_srgb_pipeline_
     let clipped_srgb = shape_key(MenuGroup::Clipped.group(), TargetFormat::Rgba8Srgb);
 
     awaited(&mut backend, &mut target, &rect_plan)?;
-    assert!(backend.resources.pipelines.is_built(rects_srgb));
-    assert!(!backend.resources.pipelines.is_built(full_srgb));
+    assert!(backend.resources.pipelines.is_built(full_srgb));
+    assert!(!backend.resources.pipelines.is_built(rects_srgb));
     assert!(
         backend
             .resources
             .routing
             .compiler
             .as_ref()
-            .is_some_and(|compiler| compiler.is_in_flight(full_srgb))
+            .is_some_and(|compiler| compiler.is_in_flight(rects_srgb))
     );
     let built_by_renderer = cache.pipelines_built();
 
-    drive_until_compiled(&mut backend, &[full_srgb], |backend| {
+    drive_until_compiled(&mut backend, &[rects_srgb], |backend| {
         awaited(backend, &mut target, &rect_plan)
     })?;
-    assert!(backend.resources.pipelines.is_built(full_srgb));
+    assert!(backend.resources.pipelines.is_built(rects_srgb));
     assert!(cache.pipelines_built() > built_by_renderer);
     let built_before_clipped = cache.pipelines_built();
 
@@ -256,16 +264,16 @@ fn forbidden_probes_and_new_backend_compile_asynchronously_without_probing()
         let renderer_cache = Arc::clone(backend.resources.pipelines.cache());
 
         let frame_one = working(&mut backend, &rect_plan)?;
-        assert!(backend.resources.pipelines.is_built(rects_key));
-        assert!(!backend.resources.pipelines.is_built(full_key));
+        assert!(backend.resources.pipelines.is_built(full_key));
+        assert!(!backend.resources.pipelines.is_built(rects_key));
         assert!(calibration_of(&mut backend).is_none());
         let built_by_renderer = renderer_cache.pipelines_built();
 
-        drive_until_compiled(&mut backend, &[full_key], |backend| {
+        drive_until_compiled(&mut backend, &[rects_key], |backend| {
             drawn(backend, &rect_plan)
         })?;
         assert_eq!(working(&mut backend, &rect_plan)?, frame_one);
-        assert!(backend.resources.pipelines.is_built(full_key));
+        assert!(backend.resources.pipelines.is_built(rects_key));
         assert!(renderer_cache.pipelines_built() > built_by_renderer);
 
         let built_before_clipped = renderer_cache.pipelines_built();

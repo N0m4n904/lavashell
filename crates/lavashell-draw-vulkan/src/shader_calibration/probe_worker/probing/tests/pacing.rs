@@ -2,12 +2,12 @@
 use super::*;
 
 #[test]
-fn slow_full_shader_stays_within_app_frame_budget_and_recovers_exact_cost_ratio()
+fn slow_full_shader_stays_within_gpu_headroom_and_recovers_exact_cost_ratio()
 -> Result<(), ProbingTestFailure> {
-    let app_frame_gpu = Duration::from_millis(4);
+    let gpu_headroom = Duration::from_millis(4);
     let clear_time = Duration::from_micros(100);
     let mut probing = Probing::new(Duration::from_micros(2));
-    probing.observe_app_frame_gpu(Some(app_frame_gpu));
+    probing.observe_gpu_headroom(Some(gpu_headroom));
 
     let mut max_submitted_gpu = Duration::ZERO;
     let mut full_rects_sizes = HashSet::new();
@@ -51,8 +51,8 @@ fn slow_full_shader_stays_within_app_frame_budget_and_recovers_exact_cost_ratio(
     })?;
 
     assert!(
-        max_submitted_gpu <= app_frame_gpu,
-        "exceeded app frame budget: {max_submitted_gpu:?} > {app_frame_gpu:?}"
+        max_submitted_gpu <= gpu_headroom,
+        "exceeded gpu headroom budget: {max_submitted_gpu:?} > {gpu_headroom:?}"
     );
     assert_eq!(full_rects_sizes, HashSet::from([ProbeSize::INITIAL]));
     assert_eq!(
@@ -135,10 +135,10 @@ fn contended_initial_clears_do_not_inflate_target_time_or_probe_sizes()
 #[test]
 fn sizing_stops_before_predicted_budget_overshoot_and_backs_off_on_spike()
 -> Result<(), ProbingTestFailure> {
-    let app_frame_gpu = Duration::from_millis(2);
+    let gpu_headroom = Duration::from_millis(2);
     let clear_time = Duration::from_millis(1);
     let mut probing = Probing::new(Duration::from_micros(2));
-    probing.observe_app_frame_gpu(Some(app_frame_gpu));
+    probing.observe_gpu_headroom(Some(gpu_headroom));
 
     let rects_pair = ProbePair::Drawing {
         group: MenuGroup::Rects,
@@ -176,7 +176,7 @@ fn sizing_stops_before_predicted_budget_overshoot_and_backs_off_on_spike()
             }
             return gpu_only(Duration::from_micros(300));
         }
-        gpu_only(app_frame_gpu)
+        gpu_only(gpu_headroom)
     })?;
 
     assert!(table.prices_every_served_class());
@@ -283,11 +283,11 @@ fn independent_side_sizing_normalizes_both_drawing_and_staircase_costs_accuratel
 #[test]
 fn tightening_budget_during_sizing_shrinks_oversized_peak_and_finalized_sizes()
 -> Result<(), ProbingTestFailure> {
-    let clear_time = Duration::from_millis(5);
+    let clear_time = Duration::from_micros(500);
     let initial_budget = Duration::from_millis(20);
-    let tightened_budget = Duration::from_micros(600);
+    let tightened_budget = Duration::from_micros(500);
     let mut probing = Probing::new(Duration::from_micros(2));
-    probing.observe_app_frame_gpu(Some(initial_budget));
+    probing.observe_gpu_headroom(Some(initial_budget));
 
     let rects_pair = ProbePair::Drawing {
         group: MenuGroup::Rects,
@@ -308,7 +308,7 @@ fn tightening_budget_during_sizing_shrinks_oversized_peak_and_finalized_sizes()
                 side,
             }) => {
                 let ns_per_pixel = match (side, group) {
-                    (Side::Split, MenuGroup::Rects) => 30_u64,
+                    (Side::Split, MenuGroup::Rects) => 15_u64,
                     _ => 10_u64,
                 };
                 Duration::from_nanos(frame.size().class_pixels() * ns_per_pixel)
@@ -318,9 +318,12 @@ fn tightening_budget_during_sizing_shrinks_oversized_peak_and_finalized_sizes()
                 ..
             }) => Duration::from_micros(400) * frame.size().layers,
         };
-        if measuring && let FrameKind::Pair(PairFrame { pair, side }) = frame.kind {
+        if measuring {
             max_measured_gpu = max_measured_gpu.max(gpu);
-            if pair == rects_pair && side == Side::Split {
+            if let FrameKind::Pair(PairFrame { pair, side }) = frame.kind
+                && pair == rects_pair
+                && side == Side::Split
+            {
                 rects_measured.extend([frame.size()]);
             }
         }
@@ -333,7 +336,7 @@ fn tightening_budget_during_sizing_shrinks_oversized_peak_and_finalized_sizes()
                     && active.representative.side == Side::Split
                     && active.peak_size.class_side == PROBE_SIDE)
         {
-            probing.observe_app_frame_gpu(Some(tightened_budget));
+            probing.observe_gpu_headroom(Some(tightened_budget));
             tightened = true;
         }
     };
@@ -397,7 +400,7 @@ fn tightening_budget_after_measuring_starts_shrinks_workloads_and_preserves_accu
             break table;
         }
         if measuring && !tightened && rects_split_sizes_before.len() == 1 {
-            probing.observe_app_frame_gpu(Some(tightened_budget));
+            probing.observe_gpu_headroom(Some(tightened_budget));
             tightened = true;
         }
     };
@@ -433,5 +436,63 @@ fn tightening_budget_after_measuring_starts_shrinks_workloads_and_preserves_accu
             .map(|time| time.as_nanos()),
         Some(probe_pixels * 12)
     );
+    Ok(())
+}
+
+#[test]
+fn insufficient_gpu_headroom_pauses_in_clearing_warming_and_measuring_until_headroom_returns()
+-> Result<(), ProbingTestFailure> {
+    let clock_floor = Duration::from_micros(20);
+    let clear_time = Duration::from_micros(100);
+    let pair_gpu = Duration::from_micros(400);
+    let mut probing = Probing::new(clock_floor);
+    probing.observe_gpu_headroom(Some(Duration::from_micros(10)));
+    assert_eq!(probing.next_frame(), None);
+
+    probing.observe_gpu_headroom(Some(Duration::from_millis(1)));
+    while matches!(probing.phase, Phase::Clearing(_)) {
+        assert!(probing.next_frame().is_some());
+        assert!(probing.record(gpu_only(clear_time))?.is_none());
+    }
+    assert!(matches!(probing.phase, Phase::Warming { .. }));
+
+    probing.observe_gpu_headroom(Some(Duration::from_micros(50)));
+    assert_eq!(probing.next_frame(), None);
+    probing.observe_gpu_headroom(Some(Duration::from_millis(1)));
+    while !matches!(probing.phase, Phase::Measuring(_)) {
+        let Some(frame) = probing.next_frame() else {
+            return Err(ProbingTestFailure::NoTable);
+        };
+        let gpu = match frame.kind {
+            FrameKind::Clear => clear_time,
+            FrameKind::Pair(_) => pair_gpu,
+        };
+        assert!(probing.record(gpu_only(gpu))?.is_none());
+    }
+
+    probing.observe_gpu_headroom(Some(Duration::from_micros(50)));
+    assert_eq!(probing.next_frame(), None);
+    probing.observe_gpu_headroom(Some(Duration::from_micros(200)));
+    assert_eq!(
+        probing.next_frame().map(ProbeFrame::scene),
+        Some(ProbeScene::Clear)
+    );
+    assert!(probing.record(gpu_only(clear_time))?.is_none());
+    assert_eq!(probing.next_frame(), None);
+
+    probing.observe_gpu_headroom(Some(Duration::from_millis(1)));
+    assert!(probing.next_frame().is_some());
+    assert!(
+        probing
+            .record(gpu_only(Duration::from_millis(5)))?
+            .is_none()
+    );
+    assert!(probing.next_frame().is_some());
+
+    let table = fed(&mut probing, |frame, _measuring| match frame.kind {
+        FrameKind::Clear => gpu_only(clear_time),
+        FrameKind::Pair(_) => gpu_only(pair_gpu),
+    })?;
+    assert!(table.prices_every_served_class());
     Ok(())
 }

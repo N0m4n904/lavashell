@@ -24,7 +24,7 @@ use std::time::Duration;
 
 pub(crate) enum ProbeRequest {
     Tick {
-        app_frame_gpu: Option<Duration>,
+        gpu_headroom: Option<Duration>,
     },
     Prebuild {
         partition: Arc<Partition>,
@@ -231,7 +231,7 @@ impl ProbeWorker {
         Ok(())
     }
 
-    fn probe_once(&mut self, app_frame_gpu: Option<Duration>) -> Result<Flow, ProbeFailure> {
+    fn probe_once(&mut self, gpu_headroom: Option<Duration>) -> Result<Flow, ProbeFailure> {
         if self.is_cancelled() {
             return Ok(Flow::Stop);
         }
@@ -239,7 +239,7 @@ impl ProbeWorker {
         let ProbeSessionState::Active(session) = &mut self.session else {
             return Ok(Flow::Continue);
         };
-        session.probing.observe_app_frame_gpu(app_frame_gpu);
+        session.probing.observe_gpu_headroom(gpu_headroom);
         let Some(frame) = session.probing.next_frame() else {
             return Ok(Flow::Continue);
         };
@@ -282,7 +282,7 @@ impl Actor for ProbeWorker {
 
     fn handle(&mut self, input: ProbeRequest) -> Result<Flow, ProbeFailure> {
         match input {
-            ProbeRequest::Tick { app_frame_gpu } => self.probe_once(app_frame_gpu),
+            ProbeRequest::Tick { gpu_headroom } => self.probe_once(gpu_headroom),
             ProbeRequest::Prebuild { partition, keys } => self.prebuild(partition, keys),
         }
     }

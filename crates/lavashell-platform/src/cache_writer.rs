@@ -6,6 +6,7 @@ use lavashell_actor::{
 use std::convert::Infallible;
 
 type FailedWriteReport = Box<dyn FnMut(CacheError) + Send>;
+type DeferredCacheBody = Box<dyn FnOnce() -> Option<Vec<u8>> + Send>;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 #[error("the thread that writes the cache entry has stopped")]
@@ -22,9 +23,23 @@ pub struct CacheWriter {
     actor: Option<Handle<CachePersister>>,
 }
 
+enum CacheBody {
+    Bytes(Vec<u8>),
+    Deferred(DeferredCacheBody),
+}
+
 enum CacheWrite {
-    Replace(Vec<u8>),
-    Stop { last: Option<Vec<u8>> },
+    Replace(CacheBody),
+    Stop { last: Option<CacheBody> },
+}
+
+impl CacheBody {
+    fn resolve(self) -> Option<Vec<u8>> {
+        match self {
+            Self::Bytes(bytes) => Some(bytes),
+            Self::Deferred(produce) => produce(),
+        }
+    }
 }
 
 #[derive(PartialEq, Eq, Hash)]
@@ -73,9 +88,16 @@ impl Actor for CachePersister {
 
     fn handle(&mut self, write: CacheWrite) -> Result<Flow, Infallible> {
         match write {
-            CacheWrite::Replace(bytes) => self.persist(bytes),
+            CacheWrite::Replace(body) => {
+                if let Some(bytes) = body.resolve() {
+                    self.persist(bytes);
+                }
+            }
             CacheWrite::Stop { last } => {
-                if let Some(bytes) = last.or_else(|| self.unwritten.take()) {
+                let bytes = last
+                    .and_then(CacheBody::resolve)
+                    .or_else(|| self.unwritten.take());
+                if let Some(bytes) = bytes {
                     self.persist(bytes);
                 }
                 return Ok(Flow::Stop);
@@ -108,7 +130,17 @@ impl CacheWriter {
     }
 
     pub fn replace(&self, bytes: Vec<u8>) -> Result<(), CacheWriterStopped> {
-        Ok(self.writes.push(CacheWrite::Replace(bytes))?)
+        Ok(self
+            .writes
+            .push(CacheWrite::Replace(CacheBody::Bytes(bytes)))?)
+    }
+
+    pub fn replace_from(
+        &self,
+        produce: impl FnOnce() -> Option<Vec<u8>> + Send + 'static,
+    ) -> Result<(), CacheWriterStopped> {
+        let body = CacheBody::Deferred(Box::new(produce));
+        Ok(self.writes.push(CacheWrite::Replace(body))?)
     }
 
     pub fn stop(&mut self) -> Result<(), JoinError<Infallible>> {
@@ -116,14 +148,23 @@ impl CacheWriter {
     }
 
     pub fn replace_and_stop(&mut self, bytes: Vec<u8>) -> Result<(), JoinError<Infallible>> {
-        self.stop_after(Some(bytes))
+        self.stop_after(Some(CacheBody::Bytes(bytes)))
     }
 
-    fn stop_after(&mut self, last: Option<Vec<u8>>) -> Result<(), JoinError<Infallible>> {
+    pub fn replace_from_and_stop(
+        &mut self,
+        produce: impl FnOnce() -> Option<Vec<u8>> + Send + 'static,
+    ) -> Result<(), JoinError<Infallible>> {
+        self.stop_after(Some(CacheBody::Deferred(Box::new(produce))))
+    }
+
+    fn stop_after(&mut self, last: Option<CacheBody>) -> Result<(), JoinError<Infallible>> {
         let Some(actor) = self.actor.take() else {
             return Ok(());
         };
-        let _stopped_writer_needs_no_stop = self.writes.push(CacheWrite::Stop { last });
+        match self.writes.push(CacheWrite::Stop { last }) {
+            Ok(()) | Err(Closed) => {}
+        }
         actor.join()
     }
 }

@@ -78,7 +78,7 @@ fn workloads_stay_partitioned_by_target_format_and_prebuild_per_format()
         vec![rec2020_piece]
     );
 
-    routing.frame_submitted(&pipelines, true, &[]);
+    routing.frame_submitted(&pipelines, true, &[], None, true);
 
     let calibration = (routing.calibration.as_ref())
         .ok_or(DeviceTestFailure::Missing("calibrating shader routing"))?;

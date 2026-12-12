@@ -124,9 +124,7 @@ fn real_device_calibration_completes_and_prices_every_served_class()
     let (mut worker, replies) = started_worker(false)?;
     while !matches!(worker.session, ProbeSessionState::Finished) {
         assert_eq!(
-            worker.handle(ProbeRequest::Tick {
-                app_frame_gpu: None
-            })?,
+            worker.handle(ProbeRequest::Tick { gpu_headroom: None })?,
             Flow::Continue
         );
     }
@@ -144,9 +142,7 @@ fn real_device_calibration_completes_and_prices_every_served_class()
 fn a_cancelled_worker_stops_before_it_draws_a_probe_frame() -> Result<(), CalibrationTestFailure> {
     let (mut worker, replies) = started_worker(true)?;
     assert_eq!(
-        worker.handle(ProbeRequest::Tick {
-            app_frame_gpu: None
-        })?,
+        worker.handle(ProbeRequest::Tick { gpu_headroom: None })?,
         Flow::Stop
     );
     assert!(matches!(worker.session, ProbeSessionState::Unstarted));

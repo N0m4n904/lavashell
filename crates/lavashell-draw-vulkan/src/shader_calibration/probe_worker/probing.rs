@@ -76,6 +76,7 @@ enum Phase {
         warmed: Vec<(PairFrame, Duration)>,
     },
     Sizing {
+        clear_time: Duration,
         raw_target: Duration,
         sizes: HashMap<SizingKey, (ProbeSize, Duration)>,
         queue: VecDeque<SizingWorkload>,
@@ -87,7 +88,7 @@ enum Phase {
 
 pub(super) struct Probing {
     clock_floor: Duration,
-    app_frame_gpu: Option<Duration>,
+    gpu_headroom: Option<Duration>,
     phase: Phase,
 }
 
@@ -171,10 +172,11 @@ fn warm_up() -> Vec<PairFrame> {
 }
 
 fn start_measuring(
+    clear_time: Duration,
     target_time: Duration,
     sized: HashMap<SizingKey, (ProbeSize, Duration)>,
 ) -> Phase {
-    Phase::Measuring(MeasuringState::new(target_time, sized))
+    Phase::Measuring(MeasuringState::new(clear_time, target_time, sized))
 }
 
 impl Probing {
@@ -185,21 +187,22 @@ impl Probing {
     pub(super) fn new(clock_floor: Duration) -> Self {
         Self {
             clock_floor: clock_floor.max(Duration::from_nanos(1)),
-            app_frame_gpu: None,
+            gpu_headroom: None,
             phase: Phase::Clearing(ClearingState::Warming),
         }
     }
 
-    pub(super) fn observe_app_frame_gpu(&mut self, app_frame_gpu: Option<Duration>) {
-        let Some(gpu) = app_frame_gpu.filter(|duration| !duration.is_zero()) else {
+    pub(super) fn observe_gpu_headroom(&mut self, gpu_headroom: Option<Duration>) {
+        let Some(headroom) = gpu_headroom else {
             return;
         };
-        self.app_frame_gpu = Some(gpu);
+        self.gpu_headroom = Some(headroom);
         self.enforce_budget();
     }
 
     fn submission_budget(&self) -> Option<Duration> {
-        self.app_frame_gpu.map(|gpu| gpu.max(self.clock_floor))
+        self.gpu_headroom
+            .filter(|&headroom| headroom >= self.clock_floor)
     }
 
     fn enforce_budget(&mut self) {
@@ -208,6 +211,7 @@ impl Probing {
         };
         match &mut self.phase {
             Phase::Sizing {
+                clear_time,
                 raw_target,
                 sizes,
                 queue,
@@ -245,8 +249,9 @@ impl Probing {
                 if let Some(next_workload) = pop_next_sizing(queue, *raw_target, budget) {
                     *active = next_workload;
                 } else {
+                    let clear_time = *clear_time;
                     let sizes = mem::take(sizes);
-                    self.phase = start_measuring(target, sizes);
+                    self.phase = start_measuring(clear_time, target, sizes);
                 }
             }
             Phase::Measuring(measuring) => measuring.enforce_budget(limit),
@@ -255,16 +260,44 @@ impl Probing {
     }
 
     pub(super) fn next_frame(&self) -> Option<ProbeFrame> {
+        if self
+            .gpu_headroom
+            .is_some_and(|limit| limit < self.clock_floor)
+        {
+            return None;
+        }
+        let budget = self.submission_budget();
         match &self.phase {
             Phase::Clearing(_) => Some(ProbeFrame::clear()),
-            Phase::Warming { schedule, next, .. } => schedule
-                .get(*next)
-                .copied()
-                .map(|frame| ProbeFrame::pair(frame, ProbeSize::initial_for(frame.pair.scene()))),
+            Phase::Warming {
+                clear_time,
+                schedule,
+                next,
+                ..
+            } => {
+                if budget.is_some_and(|limit| limit < (*clear_time).max(self.clock_floor)) {
+                    return None;
+                }
+                schedule.get(*next).copied().map(|frame| {
+                    ProbeFrame::pair(frame, ProbeSize::initial_for(frame.pair.scene()))
+                })
+            }
             Phase::Sizing { active, .. } => {
+                if budget.is_some_and(|limit| {
+                    active.peak_time > limit
+                        || !within_budget(
+                            active.scene,
+                            active.peak_size,
+                            active.current_size,
+                            active.peak_time,
+                            Some(limit),
+                        )
+                }) {
+                    return None;
+                }
                 Some(ProbeFrame::pair(active.representative, active.current_size))
             }
-            Phase::Measuring(measuring) => measuring.next_frame(),
+            Phase::Measuring(measuring) => measuring.next_frame(budget),
             Phase::Done => None,
         }
     }
@@ -319,6 +352,7 @@ impl Probing {
                 Ok(None)
             }
             Phase::Sizing {
+                clear_time,
                 raw_target,
                 sizes,
                 queue,
@@ -331,9 +365,10 @@ impl Probing {
                     if let Some(next_workload) = pop_next_sizing(queue, *raw_target, budget) {
                         *active = next_workload;
                     } else {
+                        let clear_time = *clear_time;
                         let target = effective_target(*raw_target, budget);
                         let sizes = mem::take(sizes);
-                        self.phase = start_measuring(target, sizes);
+                        self.phase = start_measuring(clear_time, target, sizes);
                     }
                 }
                 Ok(None)
@@ -377,12 +412,13 @@ impl Probing {
         }
         self.phase = match queue.pop_front() {
             Some(active) => Phase::Sizing {
+                clear_time,
                 raw_target,
                 sizes,
                 queue,
                 active,
             },
-            None => start_measuring(target_time, sizes),
+            None => start_measuring(clear_time, target_time, sizes),
         };
     }
 }

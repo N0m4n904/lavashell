@@ -13,6 +13,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 const FRAMES_BETWEEN_EVALUATIONS: u32 = 120;
+const PACE_SAMPLES: usize = 3;
 
 pub(crate) struct ShaderRouting {
     partition: Arc<Partition>,
@@ -33,10 +34,24 @@ struct Calibration {
     frames_since_evaluation: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProbeHeadroom {
+    Untimed,
+    Waiting,
+    Available(Duration),
+    Saturated,
+}
+
+#[derive(Default)]
+struct RecentDurations {
+    samples: [Option<Duration>; PACE_SAMPLES],
+    next: usize,
+}
+
 #[derive(Default)]
 struct AppFramePace {
-    since_last_tick: Option<Duration>,
-    last_sent: Option<Duration>,
+    recent_gpu: RecentDurations,
+    recent_intervals: RecentDurations,
 }
 
 enum CalibrationState {
@@ -53,31 +68,69 @@ enum CalibrationState {
 struct FrameProgress {
     evaluates: bool,
     finished_a_frame: bool,
+    has_timestamps: bool,
 }
 
-impl AppFramePace {
-    fn record(&mut self, samples: &[Duration]) {
-        for &duration in samples {
-            if duration.is_zero() {
-                continue;
-            }
-            self.since_last_tick = Some(match self.since_last_tick {
-                Some(best) => best.min(duration),
-                None => duration,
-            });
+#[derive(Clone, Copy)]
+struct SubmittedFrame<'a> {
+    finished_a_frame: bool,
+    app_frame_gpu: &'a [Duration],
+    frame_interval: Option<Duration>,
+    has_timestamps: bool,
+}
+
+impl RecentDurations {
+    fn push(&mut self, duration: Duration) {
+        if duration.is_zero() {
+            return;
         }
+        self.samples[self.next] = Some(duration);
+        self.next = (self.next + 1) % self.samples.len();
     }
 
-    const fn take_for_tick(&mut self) -> Option<Duration> {
-        if let Some(fresh) = self.since_last_tick.take() {
-            self.last_sent = Some(fresh);
-        }
-        self.last_sent
+    fn min(&self) -> Option<Duration> {
+        self.samples.into_iter().flatten().min()
+    }
+
+    fn max(&self) -> Option<Duration> {
+        self.samples.into_iter().flatten().max()
     }
 
     const fn clear(&mut self) {
-        self.since_last_tick = None;
-        self.last_sent = None;
+        self.samples = [None; PACE_SAMPLES];
+        self.next = 0;
+    }
+}
+
+impl AppFramePace {
+    fn record(&mut self, samples: &[Duration], frame_interval: Option<Duration>) {
+        for &duration in samples {
+            self.recent_gpu.push(duration);
+        }
+        if let Some(interval) = frame_interval {
+            self.recent_intervals.push(interval);
+        }
+    }
+
+    fn headroom(&self, has_timestamps: bool) -> ProbeHeadroom {
+        if !has_timestamps {
+            return ProbeHeadroom::Untimed;
+        }
+        let (Some(gpu), Some(interval)) = (self.recent_gpu.max(), self.recent_intervals.min())
+        else {
+            return ProbeHeadroom::Waiting;
+        };
+        let headroom = interval.saturating_sub(gpu) / 2;
+        if headroom.is_zero() {
+            ProbeHeadroom::Saturated
+        } else {
+            ProbeHeadroom::Available(headroom)
+        }
+    }
+
+    const fn clear(&mut self) {
+        self.recent_gpu.clear();
+        self.recent_intervals.clear();
     }
 }
 
@@ -217,16 +270,18 @@ impl ShaderRouting {
         pipelines: &Pipelines,
         finished_a_frame: bool,
         app_frame_gpu: &[Duration],
+        frame_interval: Option<Duration>,
+        has_timestamps: bool,
     ) {
         let compiler = self.compiler.as_ref();
+        let submitted = SubmittedFrame {
+            finished_a_frame,
+            app_frame_gpu,
+            frame_interval,
+            has_timestamps,
+        };
         self.calibration = (self.calibration.take()).and_then(|calibration| {
-            calibration.request(
-                pipelines,
-                &self.partition,
-                compiler,
-                finished_a_frame,
-                app_frame_gpu,
-            )
+            calibration.request(pipelines, &self.partition, compiler, submitted)
         });
     }
 }
@@ -261,20 +316,21 @@ impl Calibration {
         pipelines: &Pipelines,
         partition: &Partition,
         compiler: Option<&AsyncCompiler>,
-        finished_a_frame: bool,
-        app_frame_gpu: &[Duration],
+        submitted: SubmittedFrame<'_>,
     ) -> Option<Self> {
         if matches!(
             self.state,
             CalibrationState::BeforeAFinishedFrame | CalibrationState::Probing(_)
         ) {
-            self.app_frame_pace.record(app_frame_gpu);
+            self.app_frame_pace
+                .record(submitted.app_frame_gpu, submitted.frame_interval);
         }
         self.frames_since_evaluation += 1;
         let evaluates = self.frames_since_evaluation >= FRAMES_BETWEEN_EVALUATIONS;
         let progress = FrameProgress {
             evaluates,
-            finished_a_frame,
+            finished_a_frame: submitted.finished_a_frame,
+            has_timestamps: submitted.has_timestamps,
         };
         let state = (self.state).request(
             pipelines,
@@ -282,7 +338,7 @@ impl Calibration {
             &self.workloads,
             compiler,
             progress,
-            &mut self.app_frame_pace,
+            &self.app_frame_pace,
         )?;
         if evaluates {
             self.frames_since_evaluation = 0;
@@ -344,6 +400,23 @@ impl CalibrationState {
         Some((state, changed))
     }
 
+    fn tick_or_wait(
+        link: ProbeLink,
+        compiling: bool,
+        app_frame_pace: &AppFramePace,
+        has_timestamps: bool,
+    ) -> Option<Self> {
+        if compiling {
+            return Some(Self::Probing(link));
+        }
+        let gpu_headroom = match app_frame_pace.headroom(has_timestamps) {
+            ProbeHeadroom::Untimed => None,
+            ProbeHeadroom::Available(headroom) => Some(headroom),
+            ProbeHeadroom::Waiting | ProbeHeadroom::Saturated => return Some(Self::Probing(link)),
+        };
+        link.send(ProbeRequest::Tick { gpu_headroom }, Self::Probing)
+    }
+
     fn request(
         self,
         pipelines: &Pipelines,
@@ -351,34 +424,16 @@ impl CalibrationState {
         workloads: &HashMap<TargetFormat, WorkloadTracker>,
         compiler: Option<&AsyncCompiler>,
         progress: FrameProgress,
-        app_frame_pace: &mut AppFramePace,
+        app_frame_pace: &AppFramePace,
     ) -> Option<Self> {
         let compiling = compiler.is_some_and(AsyncCompiler::has_in_flight);
         match self {
             Self::BeforeAFinishedFrame if progress.finished_a_frame => {
                 let link = ProbeLink::start(pipelines)?;
-                if compiling {
-                    Some(Self::Probing(link))
-                } else {
-                    link.send(
-                        ProbeRequest::Tick {
-                            app_frame_gpu: app_frame_pace.take_for_tick(),
-                        },
-                        Self::Probing,
-                    )
-                }
+                Self::tick_or_wait(link, compiling, app_frame_pace, progress.has_timestamps)
             }
             Self::Probing(link) => {
-                if compiling {
-                    Some(Self::Probing(link))
-                } else {
-                    link.send(
-                        ProbeRequest::Tick {
-                            app_frame_gpu: app_frame_pace.take_for_tick(),
-                        },
-                        Self::Probing,
-                    )
-                }
+                Self::tick_or_wait(link, compiling, app_frame_pace, progress.has_timestamps)
             }
             Self::Calibrated {
                 link,

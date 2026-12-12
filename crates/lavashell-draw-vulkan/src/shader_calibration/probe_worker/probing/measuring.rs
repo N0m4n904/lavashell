@@ -15,6 +15,7 @@ pub(super) enum MeasureStep {
 }
 
 pub(super) struct MeasuringState {
+    clear_time: Duration,
     target_time: Duration,
     sizes: HashMap<SizingKey, ProbeSize>,
     last_gpu: HashMap<SizingKey, Duration>,
@@ -44,6 +45,7 @@ fn pair_uses_key(pair: ProbePair, key: SizingKey) -> bool {
 
 impl MeasuringState {
     pub(super) fn new(
+        clear_time: Duration,
         target_time: Duration,
         measured: HashMap<SizingKey, (ProbeSize, Duration)>,
     ) -> Self {
@@ -54,6 +56,7 @@ impl MeasuringState {
             last_gpu.extend([(key, gpu)]);
         }
         Self {
+            clear_time,
             target_time,
             sizes,
             last_gpu,
@@ -64,11 +67,24 @@ impl MeasuringState {
         }
     }
 
-    pub(super) fn next_frame(&self) -> Option<ProbeFrame> {
+    pub(super) fn next_frame(&self, budget: Option<Duration>) -> Option<ProbeFrame> {
         match self.schedule.get(self.next).copied()? {
-            MeasureStep::Clear => Some(ProbeFrame::clear()),
+            MeasureStep::Clear => {
+                if budget.is_some_and(|limit| self.clear_time > limit) {
+                    return None;
+                }
+                Some(ProbeFrame::clear())
+            }
             MeasureStep::Pair(frame) => {
-                let size = self.sizes.get(&SizingKey::of(frame)).copied()?;
+                let key = SizingKey::of(frame);
+                if budget.is_some_and(|limit| {
+                    self.last_gpu
+                        .get(&key)
+                        .is_some_and(|&expected| expected > limit)
+                }) {
+                    return None;
+                }
+                let size = self.sizes.get(&key).copied()?;
                 Some(ProbeFrame::pair(frame, size))
             }
         }
@@ -188,7 +204,12 @@ impl MeasuringState {
                     let scaled_gpu = scaled_duration(scene, current_size, new_size, timing.gpu);
                     self.shrink_key(key, new_size, scaled_gpu, Some(frame.pair));
                 } else {
-                    self.last_gpu.extend([(key, timing.gpu)]);
+                    if current_size.shrunk(scene).is_none() {
+                        let expected = self.last_gpu.entry(key).or_insert(timing.gpu);
+                        *expected = (*expected).min(timing.gpu);
+                    } else {
+                        self.last_gpu.extend([(key, timing.gpu)]);
+                    }
                     self.stats
                         .entry(frame.pair)
                         .or_default()

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::super::super::*;
 use super::super::{
-    SIDE, SIDE_EXTENT, drawn, smaller_groups_much_faster, solid, without_a_stored_calibration,
+    SIDE, SIDE_EXTENT, awaited, smaller_groups_much_faster, solid, without_a_stored_calibration,
 };
 use super::{clipped_scene, drive_until_compiled, rect_scene, shape_key};
 use crate::frame_slots::FrameCompletion;
@@ -72,20 +72,21 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
     let full_key = shape_key(ShaderGroup::full(), TargetFormat::Rgba16F);
     let rects_key = shape_key(MenuGroup::Rects.group(), TargetFormat::Rgba16F);
     let clipped_key = shape_key(MenuGroup::Clipped.group(), TargetFormat::Rgba16F);
-    drawn(&mut backend, &rect_plan)?;
-    assert!(backend.resources.pipelines.is_built(rects_key));
+    let mut target = create_render_target(&device, SIDE_EXTENT)?;
+    awaited(&mut backend, &mut target, &rect_plan)?;
+    assert!(backend.resources.pipelines.is_built(full_key));
     assert!(
         backend
             .resources
             .routing
             .compiler
             .as_ref()
-            .is_some_and(|compiler| compiler.is_in_flight(full_key))
+            .is_some_and(|compiler| compiler.is_in_flight(rects_key))
     );
     assert!(take_probe_requests(&probe_rx)?.is_empty());
 
-    drive_until_compiled(&mut backend, &[full_key], |backend| {
-        drawn(backend, &rect_plan)
+    drive_until_compiled(&mut backend, &[rects_key], |backend| {
+        awaited(backend, &mut target, &rect_plan)
     })?;
     assert!(
         backend
@@ -95,10 +96,17 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
             .as_ref()
             .is_some_and(|compiler| !compiler.has_in_flight())
     );
-    let resumed = take_probe_requests(&probe_rx)?;
+    let mut resumed = take_probe_requests(&probe_rx)?;
+    for _ in 0..PACE_SAMPLES {
+        if !resumed.is_empty() {
+            break;
+        }
+        awaited(&mut backend, &mut target, &rect_plan)?;
+        resumed = take_probe_requests(&probe_rx)?;
+    }
     assert!(matches!(resumed.as_slice(), [ProbeRequest::Tick { .. }]));
 
-    drawn(&mut backend, &clipped_plan)?;
+    awaited(&mut backend, &mut target, &clipped_plan)?;
     assert!(!backend.resources.pipelines.is_built(clipped_key));
     assert!(
         backend
@@ -111,7 +119,7 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
     assert!(take_probe_requests(&probe_rx)?.is_empty());
 
     drive_until_compiled(&mut backend, &[clipped_key], |backend| {
-        drawn(backend, &rect_plan)
+        awaited(backend, &mut target, &rect_plan)
     })?;
     assert!(
         backend
@@ -122,12 +130,20 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
             .is_some_and(|compiler| !compiler.has_in_flight())
     );
 
-    let resumed = take_probe_requests(&probe_rx)?;
+    let mut resumed = take_probe_requests(&probe_rx)?;
+    for _ in 0..PACE_SAMPLES {
+        if !resumed.is_empty() {
+            break;
+        }
+        awaited(&mut backend, &mut target, &rect_plan)?;
+        resumed = take_probe_requests(&probe_rx)?;
+    }
+    backend.retire_surface(target.key());
     let has_timestamps = device.timestamp_clock().is_ok();
     assert!(matches!(
         resumed.as_slice(),
-        [ProbeRequest::Tick { app_frame_gpu }]
-            if !has_timestamps || app_frame_gpu.is_some_and(|gpu| !gpu.is_zero())
+        [ProbeRequest::Tick { gpu_headroom }]
+            if !has_timestamps || gpu_headroom.is_some_and(|headroom| !headroom.is_zero())
     ));
     drop(probe_replies);
     Ok(())
@@ -247,7 +263,7 @@ fn prebuild_and_request_compile_exclude_each_others_pending_keys() -> Result<(),
         workload.count_drawn(curves_piece, Some(&range));
     }
 
-    routing.frame_submitted(&pipelines, true, &[]);
+    routing.frame_submitted(&pipelines, true, &[], None, true);
     let arrived = take_probe_requests(&probe_rx)?;
     let Some(ProbeRequest::Prebuild { partition, keys }) = arrived.into_iter().next() else {
         return Err(DeviceTestFailure::Missing("a prebuild probe request"));
@@ -322,7 +338,6 @@ fn caller_whole_frame_timings_exclude_internal_calibration_span() -> Result<(), 
 
     let mut target = create_render_target(&device, SIDE_EXTENT)?;
     let drawn_frame = backend.draw_frame(&mut target, &timed_plan, FrameCompletion::Awaited)?;
-    backend.retire_surface(target.key());
 
     if let Ok(pass_timings) = drawn_frame.completed.timings {
         assert_eq!(pass_timings.finished.len(), 1);
@@ -331,39 +346,79 @@ fn caller_whole_frame_timings_exclude_internal_calibration_span() -> Result<(), 
         assert_eq!(passes[0].label, caller_label);
     }
 
-    let full_key = shape_key(ShaderGroup::full(), TargetFormat::Rgba16F);
-    drive_until_compiled(&mut backend, &[full_key], |backend| {
-        drawn(backend, &timed_plan)
+    let rects_key = shape_key(MenuGroup::Rects.group(), TargetFormat::Rgba16F);
+    drive_until_compiled(&mut backend, &[rects_key], |backend| {
+        awaited(backend, &mut target, &timed_plan)
     })?;
-    let ticks = take_probe_requests(&probe_rx)?;
+    let mut ticks = take_probe_requests(&probe_rx)?;
+    for _ in 0..PACE_SAMPLES {
+        if !ticks.is_empty() {
+            break;
+        }
+        awaited(&mut backend, &mut target, &timed_plan)?;
+        ticks = take_probe_requests(&probe_rx)?;
+    }
+    backend.retire_surface(target.key());
     let has_timestamps = device.timestamp_clock().is_ok();
     assert!(matches!(
         ticks.as_slice(),
-        [ProbeRequest::Tick { app_frame_gpu }]
-            if !has_timestamps || app_frame_gpu.is_some_and(|gpu| !gpu.is_zero())
+        [ProbeRequest::Tick { gpu_headroom }]
+            if !has_timestamps || gpu_headroom.is_some_and(|headroom| !headroom.is_zero())
     ));
     drop(probe_replies);
     Ok(())
 }
 
 #[test]
-fn app_frame_pace_tracks_latest_tick_minimum_and_clears_once_calibrated()
+fn app_frame_pace_waits_for_both_samples_rejects_missed_vsync_spikes_and_clears_once_calibrated()
 -> Result<(), DeviceTestFailure> {
     let mut pace = AppFramePace::default();
-    assert_eq!(pace.take_for_tick(), None);
+    assert_eq!(pace.headroom(false), ProbeHeadroom::Untimed);
+    assert_eq!(pace.headroom(true), ProbeHeadroom::Waiting);
 
-    pace.record(&[Duration::ZERO]);
-    assert_eq!(pace.take_for_tick(), None);
+    pace.record(&[Duration::ZERO], None);
+    assert_eq!(pace.headroom(true), ProbeHeadroom::Waiting);
 
-    pace.record(&[Duration::from_millis(12), Duration::from_millis(5)]);
-    assert_eq!(pace.take_for_tick(), Some(Duration::from_millis(5)));
-    assert_eq!(pace.take_for_tick(), Some(Duration::from_millis(5)));
+    pace.record(&[Duration::from_millis(4)], None);
+    assert_eq!(pace.headroom(true), ProbeHeadroom::Waiting);
 
-    pace.record(&[Duration::from_millis(3)]);
-    assert_eq!(pace.take_for_tick(), Some(Duration::from_millis(3)));
+    pace.record(&[], Some(Duration::from_millis(12)));
+    assert_eq!(
+        pace.headroom(true),
+        ProbeHeadroom::Available(Duration::from_millis(4))
+    );
 
-    pace.record(&[Duration::from_millis(8)]);
-    assert_eq!(pace.take_for_tick(), Some(Duration::from_millis(8)));
+    pace.record(&[Duration::from_millis(4)], Some(Duration::from_millis(24)));
+    assert_eq!(
+        pace.headroom(true),
+        ProbeHeadroom::Available(Duration::from_millis(4))
+    );
+
+    pace.record(&[Duration::from_millis(4)], Some(Duration::from_millis(24)));
+    assert_eq!(
+        pace.headroom(true),
+        ProbeHeadroom::Available(Duration::from_millis(4))
+    );
+
+    pace.record(&[Duration::from_millis(4)], Some(Duration::from_millis(24)));
+    assert_eq!(
+        pace.headroom(true),
+        ProbeHeadroom::Available(Duration::from_millis(10))
+    );
+
+    pace.record(
+        &[Duration::from_millis(11)],
+        Some(Duration::from_millis(11)),
+    );
+    assert_eq!(pace.headroom(true), ProbeHeadroom::Saturated);
+
+    for _ in 0..PACE_SAMPLES {
+        pace.record(&[Duration::from_millis(3)], Some(Duration::from_millis(11)));
+    }
+    assert_eq!(
+        pace.headroom(true),
+        ProbeHeadroom::Available(Duration::from_millis(4))
+    );
 
     let device = open_test_device()?;
     let cache = PipelineCache::new(&device, None)?;
@@ -381,11 +436,31 @@ fn app_frame_pace_tracks_latest_tick_minimum_and_clears_once_calibrated()
     calibration.state = CalibrationState::Probing(probe_link);
     assert!(routing.observes_app_frame_gpu());
 
-    routing.frame_submitted(&pipelines, true, &[Duration::from_millis(4)]);
+    routing.frame_submitted(&pipelines, true, &[Duration::from_millis(4)], None, true);
+    assert!(take_probe_requests(&probe_rx)?.is_empty());
+
+    routing.frame_submitted(
+        &pipelines,
+        true,
+        &[Duration::from_millis(11)],
+        Some(Duration::from_millis(11)),
+        true,
+    );
+    assert!(take_probe_requests(&probe_rx)?.is_empty());
+
+    for _ in 0..PACE_SAMPLES {
+        routing.frame_submitted(
+            &pipelines,
+            true,
+            &[Duration::from_millis(4)],
+            Some(Duration::from_millis(16)),
+            true,
+        );
+    }
     let ticks = take_probe_requests(&probe_rx)?;
     assert!(matches!(
         ticks.as_slice(),
-        [ProbeRequest::Tick { app_frame_gpu }] if *app_frame_gpu == Some(Duration::from_millis(4))
+        [ProbeRequest::Tick { gpu_headroom }] if *gpu_headroom == Some(Duration::from_millis(6))
     ));
     let Ok(()) = probe_replies.push(ProbeReply::Calibrated(smaller_groups_much_faster()?)) else {
         return Err(DeviceTestFailure::Missing("open probe reply mailbox"));
@@ -394,6 +469,9 @@ fn app_frame_pace_tracks_latest_tick_minimum_and_clears_once_calibrated()
     assert!(!routing.observes_app_frame_gpu());
     let calibration = (routing.calibration.as_mut())
         .ok_or(DeviceTestFailure::Missing("calibrated shader routing"))?;
-    assert_eq!(calibration.app_frame_pace.take_for_tick(), None);
+    assert_eq!(
+        calibration.app_frame_pace.headroom(true),
+        ProbeHeadroom::Waiting
+    );
     Ok(())
 }

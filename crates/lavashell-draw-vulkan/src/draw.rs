@@ -49,6 +49,7 @@ pub(crate) struct DrawResources {
     images: UploadedImages,
     releases: GenerationReleases,
     blank: BlankTexture,
+    last_submitted: Option<Instant>,
 }
 
 pub(crate) struct SurfaceFrame<'surface> {
@@ -130,6 +131,7 @@ impl DrawResources {
             frame_ids: IdCounter::default(),
             images: UploadedImages::default(),
             releases: GenerationReleases::default(),
+            last_submitted: None,
         })
     }
 
@@ -220,6 +222,7 @@ impl DrawResources {
         let frame = self.record(plan, surface, &mut root, inputs)?;
         let submitting = Instant::now();
         let submitted = root.submit(frame.recorded)?;
+        let prev_submitted = self.last_submitted.replace(submitting);
         *surface.resident = path.next_resident(root.target.keeps_its_pixels());
         surface.images.glyphs_mut().commit_frame();
         self.images.publish(&images);
@@ -234,6 +237,8 @@ impl DrawResources {
             &self.pipelines,
             surface.slots.finished_a_frame(),
             &finished_gpu,
+            prev_submitted.map(|prev| submitting.saturating_duration_since(prev)),
+            self.pass_clock.is_ok(),
         );
         let generated_passes =
             (generated.as_ref()).map_or_else(RecordedPasses::default, GeneratedLevels::recorded);

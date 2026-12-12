@@ -15,7 +15,6 @@ pub(super) struct PersistedPipelineCache {
     cache: Arc<PipelineCache>,
     writer: CacheWriter,
     pipelines_at_last_attempt: u64,
-    pipelines_handed_to_writer: u64,
 }
 
 impl StoredPipelineCache {
@@ -62,7 +61,6 @@ impl StoredPipelineCache {
                 cache,
                 writer,
                 pipelines_at_last_attempt: 0,
-                pipelines_handed_to_writer: 0,
             }),
             Err(failure) => {
                 log::warn!(
@@ -87,53 +85,50 @@ fn warn_of_failed_write(failure: CacheError) {
     );
 }
 
+fn read_cache_bytes(cache: &PipelineCache) -> Option<Vec<u8>> {
+    if cache.device().is_lost() {
+        return None;
+    }
+    (cache.bytes())
+        .inspect_err(|failure| {
+            log::warn!(
+                "the renderer cannot read its pipeline cache back from the GPU, so the app builds \
+                 its GPU pipelines anew at the next start; the cause: {}. {}",
+                message_chain(failure),
+                failure.next_step()
+            );
+        })
+        .ok()
+}
+
 impl PersistedPipelineCache {
     pub(super) fn flush(&mut self) {
         let built = self.cache.pipelines_built();
-        if built == self.pipelines_at_last_attempt {
+        if built == self.pipelines_at_last_attempt || self.cache.device().is_lost() {
             return;
         }
         self.pipelines_at_last_attempt = built;
-        self.hand_to_writer(built);
-    }
-
-    fn hand_to_writer(&mut self, built: u64) {
-        let Some(bytes) = self.unhanded_bytes(built) else {
-            return;
-        };
-        match self.writer.replace(bytes) {
-            Ok(()) => self.pipelines_handed_to_writer = built,
-            Err(stopped) => log::warn!(
+        let cache = Arc::clone(&self.cache);
+        if let Err(stopped) = self.writer.replace_from(move || read_cache_bytes(&cache)) {
+            log::warn!(
                 "the renderer cannot hand its pipeline cache to be written, so the app builds its \
                  GPU pipelines anew at the next start; the cause: {}. {}",
                 message_chain(stopped),
                 NextStep::ReportTheFailure
-            ),
+            );
         }
-    }
-
-    fn unhanded_bytes(&self, built: u64) -> Option<Vec<u8>> {
-        if built == self.pipelines_handed_to_writer || self.cache.device().is_lost() {
-            return None;
-        }
-        (self.cache.bytes())
-            .inspect_err(|failure| {
-                log::warn!(
-                    "the renderer cannot read its pipeline cache back from the GPU, so the app \
-                     builds its GPU pipelines anew at the next start; the cause: {}. {}",
-                    message_chain(failure),
-                    failure.next_step()
-                );
-            })
-            .ok()
     }
 }
 
 impl Drop for PersistedPipelineCache {
     fn drop(&mut self) {
-        let stopped = match self.unhanded_bytes(self.cache.pipelines_built()) {
-            Some(last) => self.writer.replace_and_stop(last),
-            None => self.writer.stop(),
+        let built = self.cache.pipelines_built();
+        let stopped = if built > 0 && !self.cache.device().is_lost() {
+            let cache = Arc::clone(&self.cache);
+            self.writer
+                .replace_from_and_stop(move || read_cache_bytes(&cache))
+        } else {
+            self.writer.stop()
         };
         if let Err(failure) = stopped {
             log::warn!(

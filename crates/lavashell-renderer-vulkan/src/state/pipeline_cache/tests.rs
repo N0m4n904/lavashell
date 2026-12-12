@@ -38,6 +38,16 @@ fn draw_one_frame(state: &mut RendererState<RecordingControl>) -> Result<(), Tes
     draw_frame_of(state, &scene()?)
 }
 
+fn draw_until_specialized_adopted(
+    state: &mut RendererState<RecordingControl>,
+) -> Result<(), TestError> {
+    let after_first = persisted_cache(state)?.cache.pipelines_built();
+    while persisted_cache(state)?.cache.pipelines_built() == after_first {
+        draw_one_frame(state)?;
+    }
+    Ok(())
+}
+
 fn image_scene() -> Result<SceneSnapshot, TestError> {
     let image = Image::from_pixels(
         [u8::MAX; 4],
@@ -81,7 +91,9 @@ fn report_failed_writes(
 ) -> Result<Receiver<CacheError>, TestError> {
     let (failed, failures) = mpsc::channel();
     persisted_cache(state)?.writer = CacheWriter::start(slot.clone(), None, move |failure| {
-        let _test_gone_needs_no_failure = failed.send(failure);
+        if let Err(unsent) = failed.send(failure) {
+            drop(unsent);
+        }
     })?;
     Ok(failures)
 }
@@ -89,7 +101,7 @@ fn report_failed_writes(
 fn pipelines_handed_to_writer(
     state: &mut RendererState<RecordingControl>,
 ) -> Result<u64, TestError> {
-    Ok(persisted_cache(state)?.pipelines_handed_to_writer)
+    Ok(persisted_cache(state)?.pipelines_at_last_attempt)
 }
 
 fn setup_with(cache: &CacheStorage) -> RendererSetup {
@@ -112,6 +124,7 @@ fn a_frame_that_builds_pipelines_writes_the_cache_entry_while_the_renderer_runs(
     let mut state = started(&setup_with(&cache))?;
     let cache_uuid = state.gpu.device().physical_device().pipeline_cache_uuid();
     draw_one_frame(&mut state)?;
+    draw_until_specialized_adopted(&mut state)?;
     finish_handed_writes(&mut state, &slot)?;
     let (written, writes_after_first) = written_cache(&store, &slot)?;
     assert_eq!(written.get(16..32), Some(cache_uuid.as_slice()));
@@ -196,7 +209,8 @@ fn after_a_failed_cache_write_only_a_frame_that_builds_a_pipeline_writes_the_cac
     let failures = report_failed_writes(&mut state, &slot)?;
     let cache_uuid = state.gpu.device().physical_device().pipeline_cache_uuid();
     draw_one_frame(&mut state)?;
-    draw_one_frame(&mut state)?;
+    assert!(matches!(failures.recv()?, CacheError::Write { .. }));
+    draw_until_specialized_adopted(&mut state)?;
     assert!(matches!(failures.recv()?, CacheError::Write { .. }));
     assert!(slot.read().is_err());
     store.set_blocked(false)?;
