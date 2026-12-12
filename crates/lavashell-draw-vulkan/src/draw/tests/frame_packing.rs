@@ -14,32 +14,35 @@ mod resident_leaves;
 
 const WARM_UP_FRAMES: usize = 20;
 const MEASURED_FRAMES: usize = 200;
-const CARDS: u16 = 50;
+const CARD_COLUMNS: u16 = 10;
+const CARD_ROWS: u16 = 5;
+const CARDS: u16 = CARD_COLUMNS * CARD_ROWS;
 const INSTANCE_BYTES: usize = 144;
 const INDEX_BYTES: usize = size_of::<u32>();
 const VEC4_BYTES: usize = 4 * size_of::<f32>();
-const OUTLINE_HEADER_BYTES: usize = 2 * VEC4_BYTES;
-const OUTLINE_PIECE_BYTES: usize = 2 * VEC4_BYTES;
-const INSCRIBED_BAND_BYTES: usize = VEC4_BYTES;
-const SHADOW_BYTES: usize = 5 * VEC4_BYTES;
+const SHADOW_MASK_BYTES: usize = 2 * VEC4_BYTES;
+const AXIS_RRECT_BYTES: usize = 3 * VEC4_BYTES;
+const BAND_STRIP_BOUNDS_BYTES: usize = VEC4_BYTES;
 const PLACEMENT_BYTES: usize = 3 * VEC4_BYTES;
-const ROUNDED_RECT_OUTLINE_PIECES: usize = 4 + 2;
-const ROUNDED_RECT_INSCRIBED_BANDS: usize = 2;
 const SHADOW_OUTLINES: usize = 1;
 const CARD_OUTLINES: usize = 1;
 const BAND_OUTLINES: usize = 2;
-const SHADOW_QUADS: usize = 4;
-const CARD_QUADS: usize = 1;
-const BAND_EDGE_QUADS: usize = 4;
+const BAND_STRIPS: usize = 4;
+const SHADOW_OUTER_QUADS: usize = 4;
+const SHADOW_RIM_QUADS: usize = 4;
+const AXIS_CARD_QUADS: usize = 3 + 4;
+const AXIS_BAND_QUADS: usize = 4 + 8;
+const OVERLAPPING_SHADOW_WAVEFRONTS: u16 = (CARD_COLUMNS / 2 - 1) + CARD_ROWS;
+const GEOMETRY_DRAW_CALLS: u16 = OVERLAPPING_SHADOW_WAVEFRONTS * 3 + 1;
 
 fn steady_frame_bytes() -> usize {
-    let instances_per_card = SHADOW_QUADS + CARD_QUADS + BAND_EDGE_QUADS;
+    let instances_per_card =
+        SHADOW_OUTER_QUADS + SHADOW_RIM_QUADS + AXIS_CARD_QUADS + AXIS_BAND_QUADS;
     let instances = usize::from(CARDS) * instances_per_card;
-    let outline = OUTLINE_HEADER_BYTES
-        + ROUNDED_RECT_OUTLINE_PIECES * OUTLINE_PIECE_BYTES
-        + ROUNDED_RECT_INSCRIBED_BANDS * INSCRIBED_BAND_BYTES;
     let outlines_per_card = SHADOW_OUTLINES + CARD_OUTLINES + BAND_OUTLINES;
-    let shapes_per_card = outlines_per_card * outline + SHADOW_BYTES;
+    let shapes_per_card = SHADOW_MASK_BYTES
+        + outlines_per_card * AXIS_RRECT_BYTES
+        + BAND_STRIPS * BAND_STRIP_BOUNDS_BYTES;
     let shape_words = usize::from(CARDS) * shapes_per_card + PLACEMENT_BYTES;
     shape_words.next_multiple_of(INSTANCE_BYTES) + instances * (INSTANCE_BYTES + INDEX_BYTES)
 }
@@ -54,8 +57,8 @@ fn plan_50_card_frame(
     let (radii, inner_radii) = (CornerRadii::uniform(12.0)?, CornerRadii::uniform(10.0)?);
     let mut cards = Vec::new();
     for index in 0..CARDS {
-        let x = 24.0 + f64::from(index % 10) * 124.0;
-        let y = 24.0 + f64::from(index / 10) * 136.0;
+        let x = 24.0 + f64::from(index % CARD_COLUMNS) * 124.0;
+        let y = 24.0 + f64::from(index / CARD_COLUMNS) * 136.0;
         let card = RoundedRect::new(PixelRect::from_origin_size(x, y, 112.0, 120.0)?, radii);
         let inner = RoundedRect::new(
             PixelRect::from_origin_size(x + 2.0, y + 2.0, 108.0, 116.0)?,
@@ -158,7 +161,7 @@ fn a_50_card_frame_takes_one_geometry_and_one_encode_pass_and_uploads_its_instan
             gpu_times,
         })
     };
-    let (passes, draw_calls) = (2, 2);
+    let (passes, draw_calls) = (2, usize::from(GEOMETRY_DRAW_CALLS) + 1);
     for _ in 0..WARM_UP_FRAMES {
         let warm_up = frame()?.metrics;
         assert_eq!(

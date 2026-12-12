@@ -49,9 +49,13 @@ fn shaped_window_view() -> Result<View, TestError> {
             .background(Color::rgb(0))
             .padding(12.dp());
         ui.layout(Axis::Vertical, window, |ui| {
-            ui.scroll(Axis::Horizontal, Modifier::new().fill_max_width(), |ui| {
-                ui.text("Scrolled", probe_modifier().color(Color::WHITE));
-            });
+            ui.scroll(
+                Axis::Horizontal,
+                Modifier::new().fill_max_width().height(20.dp()),
+                |ui| {
+                    ui.text("Scrolled", probe_modifier().color(Color::WHITE));
+                },
+            );
             let icon = IconOptions {
                 size: Some(48.dp()),
                 ..IconOptions::default()
