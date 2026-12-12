@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod median;
 mod timing;
 
 use super::{FrameKind, FrameSequence, Redraw, RedrawPolicy, ViewState};
@@ -7,8 +8,11 @@ use lavashell_core::frame::{
     PresentedFrame, ThreadCpuClockError,
 };
 use lavashell_platform::{DisplayFrameTiming, FrameOutcome};
+use median::RollingMedian;
 use std::time::Duration;
-use timing::{display_frame_anchor, display_frame_lead, next_refresh_after, pending_retry};
+use timing::{
+    DisplayAnchor, display_frame_anchor, display_frame_lead, next_refresh_after, pending_retry,
+};
 
 #[derive(Clone, Copy, Debug, Default)]
 enum NextWhileDrawing {
@@ -51,35 +55,13 @@ enum Trigger {
     ViewChange,
 }
 
-#[derive(Clone, Copy, Debug)]
-enum DisplayAnchor {
-    DisplayFrame { output_refresh: Option<Duration> },
-    Presented { refresh: Option<Duration> },
-}
-
-impl Default for DisplayAnchor {
-    fn default() -> Self {
-        Self::DisplayFrame {
-            output_refresh: None,
-        }
-    }
-}
-
-impl DisplayAnchor {
-    fn refresh(self) -> Option<Duration> {
-        match self {
-            Self::DisplayFrame { output_refresh } => output_refresh,
-            Self::Presented { refresh } => refresh,
-        }
-    }
-}
-
 #[derive(Debug, Default)]
 pub(super) struct Pacing {
     clock: FrameClock,
     telemetry: PresentationTracker,
     anchor: DisplayAnchor,
-    render_cpu_cost: Duration,
+    render_cpu_cost: RollingMedian,
+    presentation_delay: RollingMedian,
     display_lead: Duration,
     stage: Stage,
     deadline: Option<Duration>,
@@ -152,7 +134,8 @@ impl Pacing {
             output_refresh: self.anchor.refresh(),
         };
         self.display_lead = Duration::ZERO;
-        self.clock.set_render_cost(self.render_cpu_cost);
+        self.clear_presentation_delay();
+        self.clock.set_render_cost(self.effective_render_cost());
         self.stage = Stage::Windowless;
         self.wanted = None;
         self.undrawn = true;
@@ -185,6 +168,7 @@ impl Pacing {
                 self.anchor = DisplayAnchor::DisplayFrame {
                     output_refresh: normalized,
                 };
+                self.clear_presentation_delay();
             }
             DisplayAnchor::Presented { .. } => {}
         }
@@ -237,8 +221,8 @@ impl Pacing {
         match outcome {
             FrameOutcome::Shown => {
                 if let Ok(cost) = cost {
-                    self.render_cpu_cost = cost;
-                    self.clock.set_render_cost(cost.max(self.display_lead));
+                    self.render_cpu_cost.record(cost);
+                    self.clock.set_render_cost(self.effective_render_cost());
                 }
                 match next {
                     NextWhileDrawing::Ready(next_frame) => Some(self.render(next_frame, now)),
@@ -317,6 +301,7 @@ impl Pacing {
             self.anchor = DisplayAnchor::DisplayFrame {
                 output_refresh: normalized,
             };
+            self.clear_presentation_delay();
             self.clock.set_output_refresh(refresh);
             self.telemetry.reset();
             return None;
@@ -324,8 +309,11 @@ impl Pacing {
         self.anchor = DisplayAnchor::Presented {
             refresh: normalized,
         };
-        self.clock
-            .set_presentation_delay(time.saturating_sub(frame.now));
+        self.presentation_delay
+            .record(time.saturating_sub(frame.now));
+        if let Some(delay) = self.presentation_delay.estimate() {
+            self.clock.set_presentation_delay(delay);
+        }
         self.clock.record_presentation(time, refresh);
         self.telemetry.presented(PresentedFrame {
             sequence: frame.sequence,
@@ -337,8 +325,7 @@ impl Pacing {
     fn apply_display_frame_timing(&mut self, timing: DisplayFrameTiming, now: Duration) {
         let refresh = self.anchor.refresh();
         self.display_lead = display_frame_lead(timing, refresh);
-        self.clock
-            .set_render_cost(self.render_cpu_cost.max(self.display_lead));
+        self.clock.set_render_cost(self.effective_render_cost());
         if let DisplayAnchor::DisplayFrame { output_refresh } = self.anchor {
             if let Some(expected) = timing.expected_presentation {
                 self.clock
@@ -445,13 +432,13 @@ impl Pacing {
 
     fn start(&mut self, kind: FrameKind, now: Duration) -> (FrameKind, FrameTime) {
         self.wanted = None;
+        let effective_cost = self.effective_render_cost();
         if let Stage::Drawing {
             started_at, next, ..
         } = &mut self.stage
         {
             let mut frame = match self.clock.timer() {
                 FrameTimer::Display => {
-                    let effective_cost = self.render_cpu_cost.max(self.display_lead);
                     let earliest_render = now.max(started_at.saturating_add(effective_cost));
                     self.clock.sample(earliest_render)
                 }
@@ -482,6 +469,18 @@ impl Pacing {
         self.undrawn = false;
         self.uncommitted = false;
         (FrameKind::Render, frame)
+    }
+
+    fn effective_render_cost(&self) -> Duration {
+        self.render_cpu_cost
+            .estimate()
+            .unwrap_or(Duration::ZERO)
+            .max(self.display_lead)
+    }
+
+    fn clear_presentation_delay(&mut self) {
+        self.presentation_delay.clear();
+        self.clock.set_presentation_delay(Duration::ZERO);
     }
 
     fn moving(&self, now: Duration) -> bool {

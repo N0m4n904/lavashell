@@ -461,5 +461,6 @@ mod display_timing;
 mod empty_surface;
 mod overlap;
 mod pending;
+mod spike_immunity;
 mod unrendered;
 mod wakes;

@@ -5,6 +5,29 @@ use std::time::Duration;
 
 const PENDING_RETRY_WITHOUT_REFRESH: Duration = Duration::from_millis(16);
 
+#[derive(Clone, Copy, Debug)]
+pub(super) enum DisplayAnchor {
+    DisplayFrame { output_refresh: Option<Duration> },
+    Presented { refresh: Option<Duration> },
+}
+
+impl Default for DisplayAnchor {
+    fn default() -> Self {
+        Self::DisplayFrame {
+            output_refresh: None,
+        }
+    }
+}
+
+impl DisplayAnchor {
+    pub(super) fn refresh(self) -> Option<Duration> {
+        match self {
+            Self::DisplayFrame { output_refresh } => output_refresh,
+            Self::Presented { refresh } => refresh,
+        }
+    }
+}
+
 pub(super) fn display_frame_lead(
     timing: DisplayFrameTiming,
     refresh: Option<Duration>,
