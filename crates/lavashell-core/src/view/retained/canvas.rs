@@ -24,6 +24,7 @@ struct RetainedCanvas {
     draw: DrawCallback,
     draw_context: DrawContext,
     commands: Arc<[DrawCommand]>,
+    culled: bool,
 }
 
 #[derive(Default)]
@@ -45,10 +46,19 @@ impl RetainedCanvases {
         self.entries.contains_key(&id)
     }
 
-    pub fn is_dirty(&self, id: NodeId) -> bool {
+    pub fn needs_refresh(&self, id: NodeId) -> bool {
         self.entries
             .get(&id)
-            .is_some_and(|canvas| canvas.scope.dirty().contains(Phase::Paint))
+            .is_some_and(|canvas| canvas.culled || canvas.scope.dirty().contains(Phase::Paint))
+    }
+
+    pub fn cull(&mut self, id: NodeId) {
+        if let Some(canvas) = self.entries.get_mut(&id)
+            && (canvas.scope.has_read(Phase::Paint) || canvas.scope.dirty().contains(Phase::Paint))
+        {
+            canvas.scope.forget(Phase::Paint);
+            canvas.culled = true;
+        }
     }
 
     pub fn has_dirty(&self) -> bool {
@@ -117,6 +127,7 @@ impl RetainedCanvases {
         draw_context: &DrawContext,
     ) -> Arc<[DrawCommand]> {
         if let Some(cached) = self.entries.get(&id)
+            && !cached.culled
             && !cached.scope.dirty().contains(Phase::Paint)
             && cached.rect == rect
             && Rc::ptr_eq(&cached.draw, draw)
@@ -142,6 +153,7 @@ impl RetainedCanvases {
                 draw: Rc::clone(draw),
                 draw_context: draw_context.clone(),
                 commands: Arc::clone(&commands),
+                culled: false,
             },
         )]);
         commands
@@ -156,7 +168,8 @@ impl RetainedCanvases {
         let Some(entry) = self.entries.get_mut(&id) else {
             return false;
         };
-        if !entry.scope.dirty().contains(Phase::Paint)
+        if !entry.culled
+            && !entry.scope.dirty().contains(Phase::Paint)
             && Rc::ptr_eq(&entry.draw, draw)
             && entry.draw_context == *draw_context
         {
@@ -170,6 +183,7 @@ impl RetainedCanvases {
         entry.draw = Rc::clone(draw);
         entry.draw_context = draw_context.clone();
         entry.commands = commands.into();
+        entry.culled = false;
         true
     }
 }

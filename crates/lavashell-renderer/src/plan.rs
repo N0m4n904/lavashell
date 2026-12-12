@@ -13,7 +13,8 @@ use crate::text::TextPainting;
 use lavashell_core::geometry::Point;
 use lavashell_core::scene::Affine;
 use lavashell_core::scene::tree::{
-    GroupScope, GroupValues, LeafContent, NamespaceId, NodeKey, PaintVisitor, PlacedLeaf, Presented,
+    GroupScope, GroupValues, ImageLeaf, LeafContent, NamespaceId, NodeKey, Packet, PaintVisitor,
+    PlacedLeaf, Presented,
 };
 use lavashell_core::surface::SurfaceId;
 use lavashell_core::units::Dp;
@@ -180,14 +181,20 @@ impl<'a> Walk<'_, 'a> {
         std::mem::replace(&mut self.frame, inner)
     }
 
+    fn push_recorded(&mut self, content: LeafContent<'a>, placement: LeafPlacement) {
+        self.frame
+            .steps
+            .push(Planned::Recorded { content, placement });
+    }
+
     fn retain(
         &mut self,
         key: NodeKey,
-        cache_key: CacheKey<'_>,
+        cache_key: &CacheKey<'_>,
         placement: LeafPlacement,
         record: impl FnOnce(&Recording<'_>, &mut LeafDraft),
     ) -> Option<RetainedLeaf> {
-        if let Some(cached) = self.cache.leaf(key, &cache_key, placement) {
+        if let Some(cached) = self.cache.leaf(key, cache_key, placement) {
             return Some(cached);
         }
         let recording = Recording::new(self.recorder, placement);
@@ -244,45 +251,53 @@ impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
         let placement = LeafPlacement {
             pixels_per_dp: world.stretch(),
         };
-        if !cacheable(leaf.content) {
-            self.cache.stats.uncached_leaves += 1;
-            self.frame.steps.push(Planned::Recorded {
-                content: leaf.content,
-                placement,
-            });
-            return;
-        }
+        let cacheable = match leaf.content {
+            LeafContent::Packet(packet) if packet.footprint().cacheable => {
+                CacheableLeaf::Packet(packet)
+            }
+            LeafContent::Image(image) => CacheableLeaf::Image(image),
+            LeafContent::Packet(_) | LeafContent::Stream(_) => {
+                self.cache.stats.uncached_leaves += 1;
+                self.push_recorded(leaf.content, placement);
+                return;
+            }
+        };
         if !self.cache.is_enabled() {
             self.cache.stats.cache_misses += 1;
-            self.frame.steps.push(Planned::Recorded {
-                content: leaf.content,
-                placement,
-            });
+            self.push_recorded(leaf.content, placement);
             return;
         }
-        if let LeafContent::Packet(packet) = leaf.content
-            && let Some(outer) = packet.outer_rigid_transform()
-            && let Ok(TransformMapping::Shown(transform)) =
-                bridge::transform_mapping(outer.transform())
-        {
-            let cache_key = CacheKey::InnerCommands {
-                generation: packet.generation(),
-                outer,
-            };
-            if let Some(retained) =
-                self.retain(leaf.key, cache_key, placement, |recording, draft| {
-                    recording.record_commands(outer.commands(), draft);
-                })
-            {
-                self.frame.steps.push(Planned::TransformedRetained {
-                    transform,
-                    leaf: retained,
-                });
+        let cache_key = match cacheable {
+            CacheableLeaf::Packet(packet) => {
+                if let Some(outer) = packet.outer_rigid_transform()
+                    && let Ok(TransformMapping::Shown(transform)) =
+                        bridge::transform_mapping(outer.transform())
+                {
+                    let cache_key = CacheKey::InnerCommands {
+                        generation: packet.generation(),
+                        commands: packet.commands(),
+                        outer,
+                    };
+                    if let Some(retained) =
+                        self.retain(leaf.key, &cache_key, placement, |recording, draft| {
+                            recording.record_commands(outer.commands(), draft);
+                        })
+                    {
+                        self.frame.steps.push(Planned::TransformedRetained {
+                            transform,
+                            leaf: retained,
+                        });
+                    }
+                    return;
+                }
+                CacheKey::Packet {
+                    generation: packet.generation(),
+                    commands: packet.commands(),
+                }
             }
-            return;
-        }
-        let cache_key = CacheKey::WholeLeaf(leaf.content.generation());
-        if let Some(retained) = self.retain(leaf.key, cache_key, placement, |recording, draft| {
+            CacheableLeaf::Image(image) => CacheKey::Image(image),
+        };
+        if let Some(retained) = self.retain(leaf.key, &cache_key, placement, |recording, draft| {
             recording.record_content(leaf.content, draft);
         }) {
             self.frame.steps.push(Planned::Retained(retained));
@@ -322,12 +337,9 @@ fn snap_translation_to_pixels(transform: Affine, output: Affine) -> Affine {
     }
 }
 
-fn cacheable(content: LeafContent<'_>) -> bool {
-    match content {
-        LeafContent::Packet(packet) => packet.footprint().cacheable,
-        LeafContent::Image(_) => true,
-        LeafContent::Stream(_) => false,
-    }
+enum CacheableLeaf<'a> {
+    Packet(&'a Packet),
+    Image(&'a ImageLeaf),
 }
 
 #[cfg(test)]

@@ -354,7 +354,7 @@ impl View {
     fn canvases_reusable(&self, painting: &Painting) -> bool {
         painting.canvases.iter().all(|canvas| {
             self.retained.canvases.contains(canvas.id)
-                && (canvas.has_leaf || !self.retained.canvases.is_dirty(canvas.id))
+                && (canvas.has_leaf || !self.retained.canvases.needs_refresh(canvas.id))
         })
     }
 

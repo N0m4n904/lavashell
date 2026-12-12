@@ -144,10 +144,9 @@ impl View {
                     scale: transform.scale,
                     group,
                 };
-                let _geometry_of_the_previous_frame = self
-                    .painting
+                self.painting
                     .scroll_geometry
-                    .insert(self.nodes[index].id, scroll_geometry);
+                    .extend([(self.nodes[index].id, scroll_geometry)]);
             }
             if track_accessibility {
                 let defer_clips = self
@@ -180,7 +179,7 @@ impl View {
                 self.retained.forget_painting(node.id);
             }
             if matches!(node.kind, NodeKind::Canvas { .. }) {
-                self.retained.canvases.forget(node.id);
+                self.retained.canvases.cull(node.id);
             }
         }
         self.painting.culled = true;

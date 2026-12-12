@@ -10,6 +10,7 @@ use lavashell_core::scene::tree::{
     Change, Clamp, Content, Group, Node, Packet, SceneNodeId, SceneTree, Slot, SlotChange,
     TransformMotion, TranslationAlignment,
 };
+use lavashell_core::units::RadiansExt;
 use lavashell_draw::{ExecutionPlan, PixelExtent, PlannedLeaf, PrimitiveOp};
 use lavashell_store::Store;
 use std::sync::Arc;
@@ -336,5 +337,116 @@ fn repainted_packet_on_same_node_preserves_resident_id_while_updating_lowering()
     assert_ne!(updated_leaf.id(), first_leaf.id());
     assert_ne!(updated_leaf.lowering(), first_leaf.lowering());
     assert!(updated_leaf.lowering().is_some());
+    Ok(())
+}
+
+fn insert_packet(
+    tree: &mut SceneTree,
+    id: u64,
+    index: u32,
+    commands: &Arc<[DrawCommand]>,
+) -> Result<Packet, TestError> {
+    let packet = Packet::new(Arc::clone(commands))?;
+    tree.apply_change(
+        SceneTree::ROOT,
+        Change::Insert {
+            id: SceneNodeId(id),
+            parent: None,
+            index,
+            node: Node::Leaf(Content::Packet(packet.clone())),
+        },
+    )?;
+    Ok(packet)
+}
+
+#[test]
+fn scrolled_off_plain_and_transformed_packets_reuse_cached_leaves_under_new_node_keys()
+-> Result<(), TestError> {
+    let card_commands: Arc<[DrawCommand]> = Arc::from([DrawCommand::Fill {
+        shape: Rect::new(Dp::ZERO, Dp::ZERO, Dp::new(36.0), Dp::new(18.0)).into(),
+        brush: Color::WHITE.into(),
+    }]);
+    let rotated_commands: Arc<[DrawCommand]> = Arc::from([
+        DrawCommand::Save,
+        DrawCommand::Transform(Affine::rotate_about(
+            Point::new(Dp::new(16.0), Dp::new(16.0)),
+            25.deg(),
+        )),
+        DrawCommand::Fill {
+            shape: Rect::new(Dp::new(8.0), Dp::new(8.0), Dp::new(16.0), Dp::new(16.0)).into(),
+            brush: Color::rgb(0x0022_88cc).into(),
+        },
+        DrawCommand::Restore,
+    ]);
+
+    let mut tree = SceneTree::default();
+    drop(insert_packet(&mut tree, 1, 0, &card_commands)?);
+    let initial_rotated = insert_packet(&mut tree, 2, 1, &rotated_commands)?;
+    assert!(initial_rotated.outer_rigid_transform().is_some());
+
+    let mut painter = test_painter()?;
+    let surface = lavashell_test_fixtures::issued_surface_id(4)?;
+    let extent = PixelExtent::new(128, 128)?;
+
+    let first_plan = paint_plan_at(
+        &mut painter,
+        surface,
+        tree.snapshot().at(Duration::ZERO),
+        extent,
+        Affine::IDENTITY,
+        0,
+    )?;
+    let [initial_card, initial_spinner] = first_plan.leaves() else {
+        return Err(TestError::Missing("two initial planned leaves"));
+    };
+    assert_eq!(
+        (
+            painter.render_stats().cache_misses,
+            painter.render_stats().cache_hits
+        ),
+        (2, 0)
+    );
+
+    tree.apply_change(SceneTree::ROOT, Change::Remove { id: SceneNodeId(1) })?;
+    tree.apply_change(SceneTree::ROOT, Change::Remove { id: SceneNodeId(2) })?;
+    let offscreen_plan = paint_plan_at(
+        &mut painter,
+        surface,
+        tree.snapshot().at(Duration::ZERO),
+        extent,
+        Affine::IDENTITY,
+        1,
+    )?;
+    assert_eq!(offscreen_plan.leaves().len(), 0);
+
+    drop(insert_packet(&mut tree, 10, 0, &card_commands)?);
+    drop(insert_packet(&mut tree, 20, 1, &rotated_commands)?);
+    let returned_plan = paint_plan_at(
+        &mut painter,
+        surface,
+        tree.snapshot().at(Duration::ZERO),
+        extent,
+        Affine::IDENTITY,
+        2,
+    )?;
+    let [returned_card, returned_spinner] = returned_plan.leaves() else {
+        return Err(TestError::Missing("two returned planned leaves"));
+    };
+    assert_eq!(
+        (
+            painter.render_stats().cache_misses,
+            painter.render_stats().cache_hits
+        ),
+        (2, 2)
+    );
+    assert_eq!(returned_card.resident_id(), initial_card.resident_id());
+    assert_eq!(returned_card.id(), initial_card.id());
+    assert!(returned_card.lowering().is_some());
+    assert_eq!(
+        returned_spinner.resident_id(),
+        initial_spinner.resident_id()
+    );
+    assert_eq!(returned_spinner.id(), initial_spinner.id());
+    assert!(returned_spinner.lowering().is_some());
     Ok(())
 }

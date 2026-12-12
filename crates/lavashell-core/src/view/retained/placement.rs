@@ -142,7 +142,7 @@ impl View {
                 || matches!(p.hits, RetainedHits::Segmented(_))
                 || p.canvases
                     .iter()
-                    .any(|canvas| self.retained.canvases.is_dirty(canvas.id))
+                    .any(|canvas| self.retained.canvases.needs_refresh(canvas.id))
         });
         if needs_take {
             let Some(painting) = self.retained.paintings.remove(&target.id) else {
@@ -288,7 +288,7 @@ impl View {
 
     fn refresh_painting_canvases(&mut self, canvases: &[PaintedCanvas]) {
         for &canvas in canvases {
-            if self.retained.canvases.is_dirty(canvas.id)
+            if self.retained.canvases.needs_refresh(canvas.id)
                 && self.refresh_canvas_node(canvas.id, Some(canvas.index))
             {
                 self.painting.dirty_canvases.push(canvas.id);
