@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod edges;
+mod empty_compose_fastpath;
 mod isolation;
 mod scroll_culling;
 mod slot_canvas_fallbacks;

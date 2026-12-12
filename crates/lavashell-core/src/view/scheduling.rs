@@ -44,14 +44,25 @@ impl View {
     }
 
     pub(in crate::view) fn can_update_slots_and_canvases(&self) -> bool {
-        !self.followers.needs_repaint() && self.can_continue_slot_and_canvas_update()
+        self.can_update_slots_and_canvases_with(&[])
     }
 
-    pub(in crate::view) fn can_continue_slot_and_canvas_update(&self) -> bool {
+    pub(in crate::view) fn can_update_slots_and_canvases_with(
+        &self,
+        unchanged_scopes: &[ScopeKey],
+    ) -> bool {
+        !self.followers.needs_repaint()
+            && self.can_continue_slot_and_canvas_update(unchanged_scopes)
+    }
+
+    pub(in crate::view) fn can_continue_slot_and_canvas_update(
+        &self,
+        unchanged_scopes: &[ScopeKey],
+    ) -> bool {
         !self.has_non_canvas_unframed_changes()
             && !self.motion.rest_due()
             && !self.followers.shows_culled_children()
-            && !self.has_non_canvas_read_motion()
+            && !self.has_non_canvas_read_motion(unchanged_scopes)
             && self.routing.shown_tooltip().is_none()
             && self.can_update_dirty_canvases()
     }
@@ -60,12 +71,11 @@ impl View {
         self.has_pending_slot_or_canvas_changes() || self.motion.moves_read_values()
     }
 
-    fn has_non_canvas_read_motion(&self) -> bool {
+    fn has_non_canvas_read_motion(&self, unchanged_scopes: &[ScopeKey]) -> bool {
         self.motion.moves_read_values()
-            && (!self.can_refresh_canvases_in_place()
-                || self
-                    .motion
-                    .moves_values_outside(|scope| self.is_updatable_canvas_scope(scope)))
+            && self.motion.moves_values_outside(|scope| {
+                self.is_updatable_canvas_scope(scope) || unchanged_scopes.contains(&scope)
+            })
     }
 
     fn can_update_dirty_canvases(&self) -> bool {
@@ -85,12 +95,14 @@ impl View {
     }
 
     fn is_updatable_canvas_scope(&self, scope: ScopeKey) -> bool {
-        self.retained
-            .canvases
-            .node_of_scope(scope)
-            .is_some_and(|id| {
-                self.painting.shown.has_canvas(id) && self.tree_index.index_of(id).is_some()
-            })
+        self.can_refresh_canvases_in_place()
+            && self
+                .retained
+                .canvases
+                .node_of_scope(scope)
+                .is_some_and(|id| {
+                    self.painting.shown.has_canvas(id) && self.tree_index.index_of(id).is_some()
+                })
     }
 
     fn has_non_canvas_unframed_changes(&self) -> bool {

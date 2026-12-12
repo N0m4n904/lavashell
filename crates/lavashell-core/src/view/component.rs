@@ -2,13 +2,14 @@
 use super::View;
 use super::parents::ROOT;
 use super::tree_index::{NodeIndexFingerprint, TreeIndex};
-use crate::reactive::Phase;
+use crate::reactive::{Phase, ScopeKey};
 use crate::ui::{Node, NodeId};
 use lavashell_enum_values::FlagSet;
 use std::collections::{BTreeMap, BTreeSet};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(PartialEq, Eq)]
 pub(super) enum Refresh {
+    Unchanged(Vec<ScopeKey>),
     LayoutUnchanged,
     LayoutChanged,
 }
@@ -19,6 +20,8 @@ impl View {
         let mut covered = BTreeSet::new();
         let mut stale = BTreeSet::new();
         let mut failures = Vec::new();
+        let mut unchanged_scopes = Vec::new();
+        let mut refresh_shortcuts = false;
         for component_slot in 0..self.tree_index.components().len() {
             let index = self.tree_index.components()[component_slot];
             if covered.contains(&index) {
@@ -33,10 +36,16 @@ impl View {
             {
                 continue;
             }
+            let earlier_shortcuts = !component.shortcuts.borrow().is_empty();
+            let scope_key = component.scope.key();
             let lays_out_and_paints_from_its_nodes = component.lays_out_and_paints_from_its_nodes();
             let mut ui = component.build(node, self.handles());
             self.stats.component_compositions += 1;
             let node = &self.nodes[index];
+            let rebuilt_shortcuts = node
+                .component
+                .as_ref()
+                .is_some_and(|component| !component.shortcuts.borrow().is_empty());
             let empty_unchanged = ui.failures.is_empty()
                 && self.failures.layout_retries.is_empty()
                 && node.children.is_empty()
@@ -47,6 +56,8 @@ impl View {
                 && ui.nodes[0].crossings.is_empty()
                 && lays_out_and_paints_from_its_nodes;
             if empty_unchanged {
+                refresh_shortcuts |= earlier_shortcuts || rebuilt_shortcuts;
+                unchanged_scopes.push(scope_key);
                 continue;
             }
             failures.append(&mut ui.failures);
@@ -57,11 +68,15 @@ impl View {
             let _always_new_as_ids_are_unique = stale.insert(node.id);
             collect_descendants(&self.nodes, index, &mut covered);
         }
+        if replacements.is_empty() {
+            if refresh_shortcuts {
+                self.routing.shortcuts = self.shown_shortcuts();
+            }
+            return Refresh::Unchanged(unchanged_scopes);
+        }
         let had_failures = !failures.is_empty();
         self.failures.extend(failures);
-        if replacements.is_empty() {
-            return Refresh::LayoutUnchanged;
-        }
+        self.retained.record_composition();
         self.failures.drop_layout_retries(&stale);
         stale.extend(self.ids_of_changed_nodes(&covered, &replacements));
         stale.extend(self.ids_of_components_reading_values(&covered));

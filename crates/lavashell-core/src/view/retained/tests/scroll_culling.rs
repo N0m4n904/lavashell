@@ -9,14 +9,14 @@ use crate::scene::test_sink::TestSink;
 use crate::scroll::ScrollState;
 use crate::shape::Corners;
 use crate::test_error::{TestResult, WithoutFailures};
-use crate::ui::{Modifier, Ui};
+use crate::ui::{Align, Modifier, Ui};
 use crate::units::{Dp, DpExt};
 use crate::view::{InputEvent, SlotUpdate, View, frame_into_at, update_slots_into_at};
 use std::cell::Cell;
 use std::rc::Rc;
 use std::time::Duration;
 
-fn assert_vertical_viewport_covered(sink: &TestSink, ms: u64, viewport_height: Dp) {
+pub(super) fn assert_vertical_viewport_covered(sink: &TestSink, ms: u64, viewport_height: Dp) {
     let snapshot = sink.tree.snapshot();
     let mut spans: Vec<(Dp, Dp)> = snapshot
         .at(Duration::from_millis(ms))
@@ -353,5 +353,136 @@ fn culled_dirty_component_repaints_on_return_while_clean_component_with_dirty_ca
             .iter()
             .any(|(rect, color)| *color == canvas_ink && rect.width == 60.dp())
     );
+    Ok(())
+}
+
+#[test]
+fn scoped_cards_with_zero_width_spacers_reuse_paintings_across_scroll_window_crossings()
+-> TestResult {
+    let scroll = ScrollState::new(Axis::Vertical);
+    let list = scroll.clone();
+    let mut sink = TestSink::default();
+
+    let mut view = View::new(crate::platform::fixture::facts(), move |ui: &mut Ui| {
+        let viewport = Modifier::new().size(120.dp(), 100.dp());
+        ui.scroll(list.clone(), viewport, |ui| {
+            for card in 0..20_u32 {
+                let card_box = Modifier::new()
+                    .size(120.dp(), 40.dp())
+                    .background(Color::rgb(card + 1));
+                ui.scoped(("card", card), card_box, |ui| {
+                    let centered = Modifier::new()
+                        .size(120.dp(), 40.dp())
+                        .align_items(Align::Center);
+                    ui.layout(Axis::Vertical, centered, |ui| {
+                        let light = Modifier::new().background(Color::WHITE);
+                        let dark = Modifier::new().background(Color::rgb(0x0011_1111));
+                        ui.spacer(60.dp(), 12.dp(), light);
+                        ui.spacer(Dp::ZERO, Dp::ZERO, Modifier::new().weight(1.0));
+                        ui.spacer(60.dp(), 12.dp(), dark);
+                    });
+                });
+            }
+        });
+    });
+
+    frame_into_at(&mut view, WINDOW, &mut Measure, at_ms(0), &mut sink).without_failures()?;
+    assert_eq!(view.stats().painted_components, 5);
+    assert_vertical_viewport_covered(&sink, 0, 100.dp());
+
+    let before_forward = view.stats();
+    scroll.jump_to(120.dp());
+    frame_into_at(&mut view, WINDOW, &mut Measure, at_ms(16), &mut sink).without_failures()?;
+    assert_eq!(
+        view.stats().painted_components,
+        before_forward.painted_components + 3
+    );
+    assert_eq!(
+        view.stats().reused_components,
+        before_forward.reused_components + 5
+    );
+    assert_vertical_viewport_covered(&sink, 16, 100.dp());
+
+    let before_return = view.stats();
+    scroll.jump_to(Dp::ZERO);
+    frame_into_at(&mut view, WINDOW, &mut Measure, at_ms(32), &mut sink).without_failures()?;
+    assert_eq!(
+        view.stats().painted_components,
+        before_return.painted_components
+    );
+    assert_eq!(
+        view.stats().reused_components,
+        before_return.reused_components + 5
+    );
+    assert_vertical_viewport_covered(&sink, 32, 100.dp());
+    Ok(())
+}
+
+#[test]
+fn empty_unchanged_scroll_driver_uses_slot_fast_path_within_window_and_repaints_past_it()
+-> TestResult {
+    let scroll = ScrollState::new(Axis::Vertical);
+    let (drive_scroll, list_scroll) = (scroll.clone(), scroll.clone());
+    let clock = Animation::new(0.0_f64)?;
+    let read_clock = clock.clone();
+    let mut sink = TestSink::default();
+
+    let mut view = View::new(crate::platform::fixture::facts(), move |ui: &mut Ui| {
+        let (drive_scroll, list_scroll, read_clock) = (
+            drive_scroll.clone(),
+            list_scroll.clone(),
+            read_clock.clone(),
+        );
+        ui.layout(Axis::Vertical, Modifier::new(), move |ui| {
+            let (drive_scroll, read_clock) = (drive_scroll.clone(), read_clock.clone());
+            ui.scoped("scroll_driver", Modifier::new(), move |ui| {
+                if let Err(error) = ui.motion().bind(&read_clock) {
+                    ui.fail(error);
+                }
+                let target = Dp::new(read_clock.get());
+                if target > Dp::ZERO {
+                    drive_scroll.jump_to(target);
+                }
+            });
+            let viewport = Modifier::new().size(120.dp(), 100.dp());
+            ui.scroll(list_scroll.clone(), viewport, |ui| {
+                for card in 0..20_u32 {
+                    let style = Modifier::new()
+                        .size(120.dp(), 40.dp())
+                        .background(Color::rgb(card + 1));
+                    ui.scoped(("card", card), style, |ui| {
+                        ui.spacer(120.dp(), 40.dp(), Modifier::new());
+                    });
+                }
+            });
+        });
+    });
+
+    frame_into_at(&mut view, WINDOW, &mut Measure, at_ms(0), &mut sink).without_failures()?;
+    clock.animate_to(500.0, linear(1000))?;
+    frame_into_at(&mut view, WINDOW, &mut Measure, at_ms(0), &mut sink).without_failures()?;
+
+    let initial_comp = view.composition_revision();
+    let before_fast = view.stats();
+    for ms in [40_u64, 80, 120, 160] {
+        frame_into_at(&mut view, WINDOW, &mut Measure, at_ms(ms), &mut sink).without_failures()?;
+        assert_eq!(view.stats().paints, before_fast.paints);
+        assert_eq!(
+            view.stats().painted_components,
+            before_fast.painted_components
+        );
+        assert_eq!(view.composition_revision(), initial_comp);
+        assert_vertical_viewport_covered(&sink, ms, 100.dp());
+    }
+    assert_eq!(
+        view.stats().component_compositions,
+        before_fast.component_compositions + 4
+    );
+
+    frame_into_at(&mut view, WINDOW, &mut Measure, at_ms(500), &mut sink).without_failures()?;
+    assert_eq!(view.stats().paints, before_fast.paints + 1);
+    assert!(view.stats().painted_components > before_fast.painted_components);
+    assert_eq!(view.composition_revision(), initial_comp);
+    assert_vertical_viewport_covered(&sink, 500, 100.dp());
     Ok(())
 }

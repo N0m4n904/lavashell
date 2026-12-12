@@ -36,6 +36,7 @@ pub(super) struct Retained {
     paintings: BTreeMap<NodeId, Painting>,
     layouts: BTreeMap<NodeId, Measured>,
     pub(super) canvases: RetainedCanvases,
+    composition_revision: u64,
 }
 
 #[derive(Clone, Copy)]
@@ -174,6 +175,10 @@ impl Retained {
         self.paintings.retain(|kept, _| *kept != id);
     }
 
+    pub fn record_composition(&mut self) {
+        self.composition_revision += 1;
+    }
+
     fn remove_component(&mut self, id: NodeId) {
         self.paintings.retain(|kept, _| *kept != id);
         self.layouts.retain(|kept, _| *kept != id);
@@ -205,7 +210,7 @@ impl View {
     }
 
     pub(super) fn composition_revision(&self) -> u64 {
-        self.stats.root_compositions + self.stats.component_compositions
+        self.retained.composition_revision
     }
 
     pub(super) fn paint(

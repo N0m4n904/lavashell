@@ -15,7 +15,7 @@ use crate::view::scroll::ScrollGeometry;
 use crate::view::{HitClip, View, accessibility};
 use lavashell_enum_values::FlagSet;
 
-pub(super) struct Offscreen(Vec<Placed>);
+pub(super) struct Offscreen(Vec<Placed>, Rect);
 
 struct Placed {
     index: usize,
@@ -110,7 +110,7 @@ impl View {
             culling,
             &mut placed,
         ) {
-            Reach::Spans(extent) if culling.culls(extent) => Some(Offscreen(placed)),
+            Reach::Spans(extent) if culling.culls(extent) => Some(Offscreen(placed, extent)),
             Reach::Spans(_) | Reach::Paints => None,
         }
     }
@@ -182,7 +182,7 @@ impl View {
                 self.retained.canvases.cull(node.id);
             }
         }
-        self.painting.culled = true;
+        self.painting.culled |= offscreen.1.width > Dp::ZERO && offscreen.1.height > Dp::ZERO;
     }
 
     fn reach(

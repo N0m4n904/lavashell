@@ -10,7 +10,7 @@ use crate::frame::FrameTime;
 use crate::geometry::{Constraints, Point, VIEWPORT, Viewport};
 use crate::keyboard::Shortcut;
 use crate::local::{LocalReader, LocalScope};
-use crate::reactive::Phase;
+use crate::reactive::{Phase, ScopeKey};
 use crate::scene::{ChangeSink, Transform};
 use crate::ui::{Action, NodeId, Ui, ViewHandles};
 use crate::view::layout::{Layout, Visibility};
@@ -21,6 +21,12 @@ use lavashell_enum_values::FlagSet;
 pub enum SlotUpdate {
     Updated,
     NeedsCompose,
+}
+
+#[derive(Default)]
+struct EarlyRefresh {
+    frame_started: bool,
+    unchanged_scopes: Vec<ScopeKey>,
 }
 
 pub fn frame_into<S: ChangeSink>(
@@ -90,7 +96,7 @@ impl View {
         if !self.can_update_slots_and_canvases() || self.followers.has_settling(presentation) {
             return Ok(SlotUpdate::NeedsCompose);
         }
-        match self.refresh_slots_and_canvases(sink) {
+        match self.refresh_slots_and_canvases(&[], sink) {
             Ok(SlotUpdate::Updated) => {
                 self.followers.record_presentation(timing.presentation);
                 Ok(SlotUpdate::Updated)
@@ -106,6 +112,7 @@ impl View {
 
     fn refresh_slots_and_canvases<S: ChangeSink>(
         &mut self,
+        unchanged_scopes: &[ScopeKey],
         sink: &mut S,
     ) -> Result<SlotUpdate, FrameError<S::Error>> {
         let incoming_focus = self.routing.focus.node();
@@ -136,7 +143,7 @@ impl View {
                 self.redraw |= affects(incoming_focus) || affects(focus);
                 self.sync_accessibility_focus();
             }
-            if !self.can_continue_slot_and_canvas_update() {
+            if !self.can_continue_slot_and_canvas_update(unchanged_scopes) {
                 if followers_updated {
                     self.redraw = true;
                 }
@@ -190,17 +197,25 @@ impl View {
         self.retire_exits();
         let rested = self.transitions.settle_arrivals();
         self.retained.forget_paintings_around(&rested);
+        let may_use_fast_path = rested.is_empty() && self.painting.shown.is_shown_to(sink.id());
+        let early = if may_use_fast_path {
+            self.refresh_early_components()
+        } else {
+            EarlyRefresh::default()
+        };
         self.settle_followers(presentation);
-        if rested.is_empty()
-            && self.has_pending_slot_or_canvas_changes()
-            && self.painting.shown.is_shown_to(sink.id())
-            && self.can_update_slots_and_canvases()
-            && self.refresh_slots_and_canvases(sink)? == SlotUpdate::Updated
+        if may_use_fast_path
+            && (self.has_pending_slot_or_canvas_changes() || !early.unchanged_scopes.is_empty())
+            && self.can_update_slots_and_canvases_with(&early.unchanged_scopes)
+            && self.refresh_slots_and_canvases(&early.unchanged_scopes, sink)?
+                == SlotUpdate::Updated
         {
             return Ok(self.failures.take());
         }
         let incoming_focus = self.routing.focus.node();
-        self.failures.start_frame();
+        if !early.frame_started {
+            self.failures.start_frame();
+        }
         let painted_focus = loop {
             self.compose_and_lay_out(text);
             self.stats.paints += 1;
@@ -272,6 +287,43 @@ impl View {
         };
         self.painting.shown.update(frame, sink)?;
         Ok(self.failures.take())
+    }
+
+    fn refresh_early_components(&mut self) -> EarlyRefresh {
+        if self.redraw
+            || self.relayout
+            || self.scope.is_dirty()
+            || !self.failures.layout_retries.is_empty()
+            || !self.has_dirty_component_compositions()
+        {
+            return EarlyRefresh::default();
+        }
+        self.failures.start_frame();
+        let unchanged_scopes = match self.refresh_components() {
+            Refresh::Unchanged(scopes) => scopes,
+            Refresh::LayoutUnchanged => {
+                self.redraw = true;
+                Vec::new()
+            }
+            Refresh::LayoutChanged => {
+                self.relayout = true;
+                self.redraw = true;
+                Vec::new()
+            }
+        };
+        EarlyRefresh {
+            frame_started: true,
+            unchanged_scopes,
+        }
+    }
+
+    fn has_dirty_component_compositions(&self) -> bool {
+        self.tree_index.components().iter().any(|&index| {
+            self.nodes[index]
+                .component
+                .as_ref()
+                .is_some_and(|component| component.scope.dirty().contains(Phase::Composition))
+        })
     }
 
     fn refresh_dirty_canvases(&mut self) -> Vec<NodeId> {
@@ -374,6 +426,7 @@ impl View {
 
     pub(super) fn compose_root(&mut self) {
         self.stats.root_compositions += 1;
+        self.retained.record_composition();
         self.retained.clear();
         self.failures.layout_retries.clear();
         let handles = self.handles();
@@ -391,7 +444,7 @@ impl View {
         self.replace_tree(ui.nodes);
     }
 
-    fn shown_shortcuts(&self) -> Vec<(Shortcut, Action)> {
+    pub(super) fn shown_shortcuts(&self) -> Vec<(Shortcut, Action)> {
         let has_component_shortcuts = self.tree_index.components().iter().any(|&index| {
             self.nodes[index]
                 .component
