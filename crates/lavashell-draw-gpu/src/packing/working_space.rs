@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::gradient::eligible_srgb_ramp_spec;
+use super::gradient::has_eligible_ramp_geometry;
 use crate::error::GpuDrawError;
 use crate::steps::RootStart;
 use crate::word_space::narrow_to_f32;
@@ -8,7 +8,7 @@ use lavashell_draw::{
     GeometryPass, GlyphAtlas, GlyphMask, GlyphMaskKind, GradientSpec, GradientStops,
     InterpolationSpace, MaskPrecision, OutputColorSpace, OutputHeadroom, Paint, PassKind,
     PositiveScalar, PrimitiveOp, PrimitivePaint, PrimitiveShape, RampEncoding, RampMaskKey,
-    TargetStart, UnitInterval, WorkingColor, WorkingTargetId,
+    RampMaskSpec, TargetStart, UnitInterval, WorkingColor, WorkingTargetId,
 };
 use std::borrow::Borrow;
 use std::collections::HashSet;
@@ -75,8 +75,6 @@ pub(super) fn ramp_encoding_for(
 struct PreparedRampLookup {
     spec_addr: usize,
     clamped: bool,
-    paint_from_local: [u64; 6],
-    largest_page_side: u32,
 }
 
 struct PreparedRampKey {
@@ -351,12 +349,13 @@ impl SrgbEligibility<'_> {
             return Ok(SrgbSupport::RequiresRec2020);
         }
         let clamped = srgb_ramp_clamped(op, spec);
-        let largest_page_side = self.atlas.largest_page_side();
+        if !has_eligible_ramp_geometry(spec, op.paint_from_local(), self.atlas.largest_page_side())
+        {
+            return Ok(SrgbSupport::Eligible);
+        }
         let lookup = PreparedRampLookup {
             spec_addr: std::ptr::from_ref(spec.as_ref()).addr(),
             clamped,
-            paint_from_local: op.paint_from_local().matrix().map(f64::to_bits),
-            largest_page_side,
         };
         if let Some(cached) = self.prepared_ramps.cached_ramp(&lookup) {
             match cached {
@@ -378,13 +377,8 @@ impl SrgbEligibility<'_> {
                 }
             }
         }
-        let Some(ramp) = eligible_srgb_ramp_spec(
-            spec,
-            srgb_stops,
-            clamped,
-            op.paint_from_local(),
-            largest_page_side,
-        ) else {
+        let Some(ramp) = RampMaskSpec::of_validated_srgb(srgb_stops, spec.interpolation(), clamped)
+        else {
             self.prepared_ramps
                 .cache_ramp(lookup, spec, CachedRampOutcome::Ineligible);
             return Ok(SrgbSupport::Eligible);

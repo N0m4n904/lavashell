@@ -11,7 +11,7 @@ use crate::steps::ImageTexture;
 use crate::word_space::{narrow_to_f32, word_index};
 use lavashell_draw::{
     AffineTransform, GradientKind, GradientSpec, HuePath, InterpolationSpace, PrimitiveOp,
-    RAMP_SAMPLES, RampEncoding, RampMaskSpec, ValidatedSrgbStops, narrow_f64_to_f32,
+    RAMP_SAMPLES, RampEncoding, RampMaskSpec, narrow_f64_to_f32,
 };
 use lavashell_draw_shaders::records::{GradientHeader, GradientStopRecord, words_of};
 use lavashell_draw_shaders::shader_codes::{
@@ -34,18 +34,12 @@ fn eligible_ramp_geometry(
     Some((geometry, from_local))
 }
 
-pub(super) fn eligible_srgb_ramp_spec<'spec>(
-    spec: &'spec GradientSpec,
-    stops: ValidatedSrgbStops<'spec>,
-    opaque_clamped: bool,
+pub(super) fn has_eligible_ramp_geometry(
+    spec: &GradientSpec,
     paint_from_local: AffineTransform,
     largest_page_side: u32,
-) -> Option<RampMaskSpec<'spec>> {
-    if eligible_ramp_geometry(spec, paint_from_local, largest_page_side).is_some() {
-        RampMaskSpec::of_validated_srgb(stops, spec.interpolation(), opaque_clamped)
-    } else {
-        None
-    }
+) -> bool {
+    eligible_ramp_geometry(spec, paint_from_local, largest_page_side).is_some()
 }
 
 fn eligible_ramp(

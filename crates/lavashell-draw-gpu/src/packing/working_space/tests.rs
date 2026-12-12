@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod cached_ramps;
 mod oklch_and_analytical;
 
 use super::*;
@@ -37,11 +38,11 @@ impl GlyphAtlasHost for TightAtlasHost {
     }
 }
 
-fn gradient_paint(
+fn linear_gradient_spec(
     extend: GradientExtend,
     [r1, g1, b1]: [u8; 3],
     [r2, g2, b2]: [u8; 3],
-) -> Result<Paint, DrawError> {
+) -> Result<Arc<GradientSpec>, DrawError> {
     let stops = GradientStops::new(
         GradientStop::new(
             UnitInterval::ZERO,
@@ -52,7 +53,7 @@ fn gradient_paint(
             WorkingColor::from_srgb_u8(r2, g2, b2, 255),
         )],
     )?;
-    Ok(Paint::gradient(Arc::new(GradientSpec::new(
+    Ok(Arc::new(GradientSpec::new(
         GradientKind::Linear {
             start: VectorPoint::new(0.0, 0.0)?,
             end: VectorPoint::new(64.0, 0.0)?,
@@ -60,7 +61,17 @@ fn gradient_paint(
         stops,
         extend,
         InterpolationSpace::Srgb,
-    )?)))
+    )?))
+}
+
+fn gradient_paint(
+    extend: GradientExtend,
+    first: [u8; 3],
+    second: [u8; 3],
+) -> Result<Paint, DrawError> {
+    Ok(Paint::gradient(linear_gradient_spec(
+        extend, first, second,
+    )?))
 }
 
 #[test]

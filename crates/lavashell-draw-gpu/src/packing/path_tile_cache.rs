@@ -74,8 +74,9 @@ impl PathTileCache {
 
     pub(super) fn forget_unused(&mut self) {
         let mut evicted = false;
-        self.binned.retain(|_, cached| {
-            let kept = std::mem::take(&mut cached.used);
+        self.binned.retain(|key, cached| {
+            let used = std::mem::take(&mut cached.used);
+            let kept = used || Arc::strong_count(&key.segments) > 1;
             if !kept {
                 evicted = true;
             }

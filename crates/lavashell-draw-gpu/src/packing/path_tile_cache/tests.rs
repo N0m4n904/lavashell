@@ -172,37 +172,58 @@ fn an_outline_flattened_again_in_each_frame_finds_the_tiles_of_its_equal_segment
 }
 
 #[test]
-fn a_path_left_undrawn_for_a_frame_is_forgotten_with_its_segments()
+fn a_path_left_undrawn_stays_cached_while_its_segments_live_and_evicts_once_dropped()
 -> Result<(), PathTileTestFailure> {
     let mut cache = PathTileCache::default();
     let kept = flatten_outline(&trace_polygon(&STAR)?, AffineTransform::IDENTITY)?;
-    let dropped = flatten_outline(&trace_curved_drop(1.0)?, AffineTransform::IDENTITY)?;
+    let curve = trace_curved_drop(1.0)?;
+    let dropped = flatten_outline(&curve, AffineTransform::IDENTITY)?;
     let kept_tiles = cache.tiles_of(&kept)?;
     let dropped_tiles = cache.tiles_of(&dropped)?;
     cache.forget_unused();
     assert_eq!(Arc::strong_count(&dropped_tiles), 2);
     assert_eq!(Arc::strong_count(dropped.shared_segments()), 2);
+
+    assert!(Arc::ptr_eq(&cache.tiles_of(&kept)?, &kept_tiles));
+    cache.forget_unused();
+    assert_eq!(Arc::strong_count(&kept_tiles), 2);
+    assert_eq!(Arc::strong_count(&dropped_tiles), 2);
+    assert_eq!(Arc::strong_count(dropped.shared_segments()), 2);
+    assert!(Arc::ptr_eq(&cache.tiles_of(&dropped)?, &dropped_tiles));
+    cache.forget_unused();
+
+    let dropped_ptr = Arc::as_ptr(dropped.shared_segments()).addr();
+    drop(dropped);
     assert!(Arc::ptr_eq(&cache.tiles_of(&kept)?, &kept_tiles));
     cache.forget_unused();
     assert_eq!(Arc::strong_count(&kept_tiles), 2);
     assert_eq!(Arc::strong_count(&dropped_tiles), 1);
-    assert_eq!(Arc::strong_count(dropped.shared_segments()), 1);
-    let binned_again = cache.tiles_of(&dropped)?;
+    assert!(!cache.by_ptr.contains_key(&dropped_ptr));
+
+    let rebuilt = flatten_outline(&curve, AffineTransform::IDENTITY)?;
+    let binned_again = cache.tiles_of(&rebuilt)?;
     assert!(!Arc::ptr_eq(&binned_again, &dropped_tiles));
     assert_eq!(*binned_again, *dropped_tiles);
     Ok(())
 }
 
 #[test]
-fn a_frame_drawing_no_paths_empties_the_cache() -> Result<(), PathTileTestFailure> {
+fn a_frame_drawing_no_paths_evicts_only_paths_whose_external_segments_dropped()
+-> Result<(), PathTileTestFailure> {
     let mut cache = PathTileCache::default();
     let drawn = flatten_outline(&trace_polygon(&STAR)?, AffineTransform::IDENTITY)?;
     let tiles = cache.tiles_of(&drawn)?;
     cache.forget_unused();
     cache.forget_unused();
+    assert_eq!(cache.binned.len(), 1);
+    assert_eq!(Arc::strong_count(&tiles), 2);
+    assert_eq!(Arc::strong_count(drawn.shared_segments()), 2);
+
+    drop(drawn);
+    cache.forget_unused();
     assert!(cache.binned.is_empty());
+    assert!(cache.by_ptr.is_empty());
     assert_eq!(Arc::strong_count(&tiles), 1);
-    assert_eq!(Arc::strong_count(drawn.shared_segments()), 1);
     Ok(())
 }
 
