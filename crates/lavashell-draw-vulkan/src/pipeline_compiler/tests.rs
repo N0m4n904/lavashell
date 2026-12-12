@@ -132,7 +132,7 @@ fn compiler_stops_cleanly_when_reply_receiver_is_dropped() -> Result<(), Compile
 }
 
 #[test]
-fn async_compiler_merges_incrementally_as_each_pipeline_reply_arrives()
+fn async_compiler_adopts_replies_incrementally_and_merges_cache_once_batch_finishes()
 -> Result<(), CompileTestFailure> {
     let device = open_test_device()?;
     let renderer_cache = PipelineCache::new(&device, None)?;
@@ -165,7 +165,7 @@ fn async_compiler_merges_incrementally_as_each_pipeline_reply_arrives()
     assert!(pipelines.is_built(rects));
     assert!(!pipelines.is_built(curves));
     assert!(compiler.has_in_flight());
-    assert_eq!(renderer_cache.pipelines_built(), built_after_first);
+    assert_eq!(renderer_cache.pipelines_built(), 0);
 
     worker_pipelines.prepare([curves])?;
     let built_after_second = worker_cache.pipelines_built();

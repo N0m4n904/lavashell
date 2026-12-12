@@ -13,6 +13,14 @@ use lavashell_vulkan::{MeasuredShaderCalibration, PipelineCache, ShaderProbes};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
+const FINISHED_FRAME: SubmittedFrame<'static> = SubmittedFrame {
+    finished_a_frame: true,
+    app_frame_gpu: &[],
+    frame_interval: None,
+    refresh_cycle: None,
+    has_timestamps: true,
+};
+
 #[test]
 fn workloads_stay_partitioned_by_target_format_and_prebuild_per_format()
 -> Result<(), DeviceTestFailure> {
@@ -78,7 +86,7 @@ fn workloads_stay_partitioned_by_target_format_and_prebuild_per_format()
         vec![rec2020_piece]
     );
 
-    routing.frame_submitted(&pipelines, true, &[], None, true);
+    routing.frame_submitted(&pipelines, FINISHED_FRAME);
 
     let calibration = (routing.calibration.as_ref())
         .ok_or(DeviceTestFailure::Missing("calibrating shader routing"))?;

@@ -14,6 +14,7 @@ pub use error::RenderTargetError;
 use lavashell_ids::{ExternalImageId, SurfaceKey};
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::Duration;
 
 pub type ExternalBindings = HashMap<ExternalImageId, BoundExternalImage>;
 
@@ -21,6 +22,7 @@ pub struct RenderTarget {
     key: SurfaceKey,
     image: RenderTargetClaim,
     color_space: vk::ColorSpaceKHR,
+    refresh_cycle: Option<Duration>,
     sync: TargetSync,
     external: ExternalBindings,
     _lent_by: Option<LentRelease>,
@@ -70,6 +72,7 @@ impl RenderTarget {
             key,
             image: RenderTargetClaim::new(acquired.image()),
             color_space,
+            refresh_cycle: None,
             sync: TargetSync::Presenting {
                 acquired,
                 stage: PresentingStage::Acquired,
@@ -95,6 +98,7 @@ impl RenderTarget {
             key,
             image,
             color_space,
+            refresh_cycle: None,
             sync: TargetSync::Hosted {
                 entry,
                 exit,
@@ -139,6 +143,17 @@ impl RenderTarget {
     #[must_use]
     pub const fn color_space(&self) -> vk::ColorSpaceKHR {
         self.color_space
+    }
+
+    #[must_use]
+    pub const fn with_refresh_cycle(mut self, refresh_cycle: Option<Duration>) -> Self {
+        self.refresh_cycle = refresh_cycle;
+        self
+    }
+
+    #[must_use]
+    pub const fn refresh_cycle(&self) -> Option<Duration> {
+        self.refresh_cycle
     }
 
     #[must_use]
@@ -307,6 +322,7 @@ impl Recorded {
             key: SurfaceKey::unique(),
             image: claim,
             color_space,
+            refresh_cycle: None,
             sync: TargetSync::Kept { resting, ready },
             external: HashMap::new(),
             _lent_by: lent_by,

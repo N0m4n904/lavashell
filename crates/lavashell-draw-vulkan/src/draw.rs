@@ -16,7 +16,7 @@ use crate::pipelines::Pipelines;
 use crate::recorder::Recorder;
 use crate::resources::GrowingBuffer;
 use crate::sampled_state::SAMPLED;
-use crate::shader_routing::ShaderRouting;
+use crate::shader_routing::{ShaderRouting, SubmittedFrame};
 use crate::staged_uploads::{SpaceWrites, StagedUploads};
 use crate::steps::{FrameData, ImageTexture, Step};
 use crate::surface_state::{ResidentRootSpace, ResidentTarget, SurfaceImages};
@@ -192,57 +192,57 @@ impl DrawResources {
             )
             .map_err(VulkanDrawError::from)?;
         let externals = bound_externals(root.external.bindings(), &self.frame.external_uses)?;
-        let PreparedSubmission {
-            images,
-            generated,
-            staged,
-            commands,
-            mut slot,
-            bindings,
-        } = self.prepare_submission(plan, surface, &root, (path, promotion))?;
-        let uploaded_bytes = self.frame.uploaded_bytes() + images.level_staged_bytes();
+        let mut submission = self.prepare_submission(plan, surface, &root, (path, promotion))?;
+        let uploaded_bytes = self.frame.uploaded_bytes() + submission.images.level_staged_bytes();
         let drawn =
             FrameId::numbered((self.frame_ids.next_id()).map_err(VulkanDrawError::NumberFrame)?);
         let measure_whole_frame = self.routing.observes_app_frame_gpu();
         let timer = match &self.pass_clock {
-            Ok(clock) => slot.time(drawn, clock, &self.frame.timed_spans, measure_whole_frame)?,
+            Ok(clock) => {
+                submission
+                    .slot
+                    .time(drawn, clock, &self.frame.timed_spans, measure_whole_frame)?
+            }
             Err(_untimed_frames_carry_the_reason) => None,
         };
         let prepared = ThreadCpuStamp::now();
         let inputs = RecordingInputs {
-            commands,
-            bindings,
+            commands: submission.commands,
+            bindings: submission.bindings,
             externals: &externals,
             timer,
-            staged: &staged,
-            images: &images,
+            staged: &submission.staged,
+            images: &submission.images,
             path,
             promotion,
         };
         let frame = self.record(plan, surface, &mut root, inputs)?;
         let submitting = Instant::now();
         let submitted = root.submit(frame.recorded)?;
-        let prev_submitted = self.last_submitted.replace(submitting);
+        let frame_interval = (self.last_submitted.replace(submitting))
+            .map(|prev| submitting.saturating_duration_since(prev));
         *surface.resident = path.next_resident(root.target.keeps_its_pixels());
         surface.images.glyphs_mut().commit_frame();
-        self.images.publish(&images);
-        (surface.images.held_mut()).commit_frame(images.images(), progress);
+        self.images.publish(&submission.images);
+        (surface.images.held_mut()).commit_frame(submission.images.images(), progress);
         surface.space.commit_frame();
         let submitted_at = ThreadCpuStamp::now();
-        (surface.slots).finish(submitted, slot, completion)?;
+        (surface.slots).finish(submitted, submission.slot, completion)?;
         let submitted_until_finished =
             (completion == FrameCompletion::Awaited).then(|| submitting.elapsed());
-        let finished_gpu = surface.slots.take_finished_app_frame_gpu();
-        (self.routing).frame_submitted(
+        self.routing.frame_submitted(
             &self.pipelines,
-            surface.slots.finished_a_frame(),
-            &finished_gpu,
-            prev_submitted.map(|prev| submitting.saturating_duration_since(prev)),
-            self.pass_clock.is_ok(),
+            SubmittedFrame {
+                finished_a_frame: surface.slots.finished_a_frame(),
+                app_frame_gpu: &surface.slots.take_finished_app_frame_gpu(),
+                frame_interval,
+                refresh_cycle: root.target.refresh_cycle(),
+                has_timestamps: self.pass_clock.is_ok(),
+            },
         );
-        let generated_passes =
-            (generated.as_ref()).map_or_else(RecordedPasses::default, GeneratedLevels::recorded);
-        if let Some(generated) = generated {
+        let generated_passes = (submission.generated.as_ref())
+            .map_or_else(RecordedPasses::default, GeneratedLevels::recorded);
+        if let Some(generated) = submission.generated {
             self.releases.release_once_finished(generated)?;
         }
         let metrics = FrameMetrics {

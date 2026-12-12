@@ -73,7 +73,8 @@ impl SurfaceTarget {
         };
         let acquired_fit = acquired.fit();
         let color_space = chain.swapchain.request().format.color_space;
-        let mut target = RenderTarget::presenting(chain.key.clone(), acquired, color_space);
+        let mut target = RenderTarget::presenting(chain.key.clone(), acquired, color_space)
+            .with_refresh_cycle(chain.refresh_cycle);
         let painted = draw(backend, &mut target).map_err(Error::DrawFrame)?;
         let finished = target.into_presentation().map_err(Error::FinishDrawing)?;
         self.presentation = self.presentation.after_submission(presentation_time);

@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod pace;
+
 use super::super::super::*;
 use super::super::{
     SIDE, SIDE_EXTENT, awaited, smaller_groups_much_faster, solid, without_a_stored_calibration,
@@ -19,7 +21,6 @@ use lavashell_enum_values::FlagSet;
 use lavashell_vulkan::{MeasuredShaderCalibration, PipelineCache, ShaderProbes};
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 struct ControlledProbe {
     link: ProbeLink,
@@ -263,7 +264,16 @@ fn prebuild_and_request_compile_exclude_each_others_pending_keys() -> Result<(),
         workload.count_drawn(curves_piece, Some(&range));
     }
 
-    routing.frame_submitted(&pipelines, true, &[], None, true);
+    routing.frame_submitted(
+        &pipelines,
+        SubmittedFrame {
+            finished_a_frame: true,
+            app_frame_gpu: &[],
+            frame_interval: None,
+            refresh_cycle: None,
+            has_timestamps: true,
+        },
+    );
     let arrived = take_probe_requests(&probe_rx)?;
     let Some(ProbeRequest::Prebuild { partition, keys }) = arrived.into_iter().next() else {
         return Err(DeviceTestFailure::Missing("a prebuild probe request"));
@@ -366,112 +376,5 @@ fn caller_whole_frame_timings_exclude_internal_calibration_span() -> Result<(), 
             if !has_timestamps || gpu_headroom.is_some_and(|headroom| !headroom.is_zero())
     ));
     drop(probe_replies);
-    Ok(())
-}
-
-#[test]
-fn app_frame_pace_waits_for_both_samples_rejects_missed_vsync_spikes_and_clears_once_calibrated()
--> Result<(), DeviceTestFailure> {
-    let mut pace = AppFramePace::default();
-    assert_eq!(pace.headroom(false), ProbeHeadroom::Untimed);
-    assert_eq!(pace.headroom(true), ProbeHeadroom::Waiting);
-
-    pace.record(&[Duration::ZERO], None);
-    assert_eq!(pace.headroom(true), ProbeHeadroom::Waiting);
-
-    pace.record(&[Duration::from_millis(4)], None);
-    assert_eq!(pace.headroom(true), ProbeHeadroom::Waiting);
-
-    pace.record(&[], Some(Duration::from_millis(12)));
-    assert_eq!(
-        pace.headroom(true),
-        ProbeHeadroom::Available(Duration::from_millis(4))
-    );
-
-    pace.record(&[Duration::from_millis(4)], Some(Duration::from_millis(24)));
-    assert_eq!(
-        pace.headroom(true),
-        ProbeHeadroom::Available(Duration::from_millis(4))
-    );
-
-    pace.record(&[Duration::from_millis(4)], Some(Duration::from_millis(24)));
-    assert_eq!(
-        pace.headroom(true),
-        ProbeHeadroom::Available(Duration::from_millis(4))
-    );
-
-    pace.record(&[Duration::from_millis(4)], Some(Duration::from_millis(24)));
-    assert_eq!(
-        pace.headroom(true),
-        ProbeHeadroom::Available(Duration::from_millis(10))
-    );
-
-    pace.record(
-        &[Duration::from_millis(11)],
-        Some(Duration::from_millis(11)),
-    );
-    assert_eq!(pace.headroom(true), ProbeHeadroom::Saturated);
-
-    for _ in 0..PACE_SAMPLES {
-        pace.record(&[Duration::from_millis(3)], Some(Duration::from_millis(11)));
-    }
-    assert_eq!(
-        pace.headroom(true),
-        ProbeHeadroom::Available(Duration::from_millis(4))
-    );
-
-    let device = open_test_device()?;
-    let cache = PipelineCache::new(&device, None)?;
-    let mut pipelines = Pipelines::new(&cache, &ProgramLayer::default())?;
-    let key = CalibrationKey::of(&device.physical_device().properties());
-    let store = CalibrationStore::new(key, MeasuredShaderCalibration::default());
-    let mut routing = ShaderRouting::calibrating(store, None, ShaderProbes::Allowed);
-    let ControlledProbe {
-        link: probe_link,
-        requests_rx: probe_rx,
-        replies_tx: probe_replies,
-    } = controlled_probe(&cache)?;
-    let calibration = (routing.calibration.as_mut())
-        .ok_or(DeviceTestFailure::Missing("calibrating shader routing"))?;
-    calibration.state = CalibrationState::Probing(probe_link);
-    assert!(routing.observes_app_frame_gpu());
-
-    routing.frame_submitted(&pipelines, true, &[Duration::from_millis(4)], None, true);
-    assert!(take_probe_requests(&probe_rx)?.is_empty());
-
-    routing.frame_submitted(
-        &pipelines,
-        true,
-        &[Duration::from_millis(11)],
-        Some(Duration::from_millis(11)),
-        true,
-    );
-    assert!(take_probe_requests(&probe_rx)?.is_empty());
-
-    for _ in 0..PACE_SAMPLES {
-        routing.frame_submitted(
-            &pipelines,
-            true,
-            &[Duration::from_millis(4)],
-            Some(Duration::from_millis(16)),
-            true,
-        );
-    }
-    let ticks = take_probe_requests(&probe_rx)?;
-    assert!(matches!(
-        ticks.as_slice(),
-        [ProbeRequest::Tick { gpu_headroom }] if *gpu_headroom == Some(Duration::from_millis(6))
-    ));
-    let Ok(()) = probe_replies.push(ProbeReply::Calibrated(smaller_groups_much_faster()?)) else {
-        return Err(DeviceTestFailure::Missing("open probe reply mailbox"));
-    };
-    routing.start_frame(&mut pipelines);
-    assert!(!routing.observes_app_frame_gpu());
-    let calibration = (routing.calibration.as_mut())
-        .ok_or(DeviceTestFailure::Missing("calibrated shader routing"))?;
-    assert_eq!(
-        calibration.app_frame_pace.headroom(true),
-        ProbeHeadroom::Waiting
-    );
     Ok(())
 }

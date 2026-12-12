@@ -68,15 +68,17 @@ enum CalibrationState {
 struct FrameProgress {
     evaluates: bool,
     finished_a_frame: bool,
+    refresh_cycle: Option<Duration>,
     has_timestamps: bool,
 }
 
 #[derive(Clone, Copy)]
-struct SubmittedFrame<'a> {
-    finished_a_frame: bool,
-    app_frame_gpu: &'a [Duration],
-    frame_interval: Option<Duration>,
-    has_timestamps: bool,
+pub(crate) struct SubmittedFrame<'a> {
+    pub(crate) finished_a_frame: bool,
+    pub(crate) app_frame_gpu: &'a [Duration],
+    pub(crate) frame_interval: Option<Duration>,
+    pub(crate) refresh_cycle: Option<Duration>,
+    pub(crate) has_timestamps: bool,
 }
 
 impl RecentDurations {
@@ -112,13 +114,17 @@ impl AppFramePace {
         }
     }
 
-    fn headroom(&self, has_timestamps: bool) -> ProbeHeadroom {
+    fn headroom(&self, has_timestamps: bool, refresh_cycle: Option<Duration>) -> ProbeHeadroom {
         if !has_timestamps {
             return ProbeHeadroom::Untimed;
         }
-        let (Some(gpu), Some(interval)) = (self.recent_gpu.max(), self.recent_intervals.min())
+        let (Some(gpu), Some(min_interval)) = (self.recent_gpu.max(), self.recent_intervals.min())
         else {
             return ProbeHeadroom::Waiting;
+        };
+        let interval = match refresh_cycle.filter(|duration| !duration.is_zero()) {
+            Some(refresh) => min_interval.min(refresh),
+            None => min_interval,
         };
         let headroom = interval.saturating_sub(gpu) / 2;
         if headroom.is_zero() {
@@ -265,21 +271,8 @@ impl ShaderRouting {
             (self.compiler.take()).and_then(|compiler| compiler.request(pipelines, keys));
     }
 
-    pub(crate) fn frame_submitted(
-        &mut self,
-        pipelines: &Pipelines,
-        finished_a_frame: bool,
-        app_frame_gpu: &[Duration],
-        frame_interval: Option<Duration>,
-        has_timestamps: bool,
-    ) {
+    pub(crate) fn frame_submitted(&mut self, pipelines: &Pipelines, submitted: SubmittedFrame<'_>) {
         let compiler = self.compiler.as_ref();
-        let submitted = SubmittedFrame {
-            finished_a_frame,
-            app_frame_gpu,
-            frame_interval,
-            has_timestamps,
-        };
         self.calibration = (self.calibration.take()).and_then(|calibration| {
             calibration.request(pipelines, &self.partition, compiler, submitted)
         });
@@ -330,6 +323,7 @@ impl Calibration {
         let progress = FrameProgress {
             evaluates,
             finished_a_frame: submitted.finished_a_frame,
+            refresh_cycle: submitted.refresh_cycle,
             has_timestamps: submitted.has_timestamps,
         };
         let state = (self.state).request(
@@ -404,16 +398,19 @@ impl CalibrationState {
         link: ProbeLink,
         compiling: bool,
         app_frame_pace: &AppFramePace,
-        has_timestamps: bool,
+        progress: FrameProgress,
     ) -> Option<Self> {
         if compiling {
             return Some(Self::Probing(link));
         }
-        let gpu_headroom = match app_frame_pace.headroom(has_timestamps) {
-            ProbeHeadroom::Untimed => None,
-            ProbeHeadroom::Available(headroom) => Some(headroom),
-            ProbeHeadroom::Waiting | ProbeHeadroom::Saturated => return Some(Self::Probing(link)),
-        };
+        let gpu_headroom =
+            match app_frame_pace.headroom(progress.has_timestamps, progress.refresh_cycle) {
+                ProbeHeadroom::Untimed => None,
+                ProbeHeadroom::Available(headroom) => Some(headroom),
+                ProbeHeadroom::Waiting | ProbeHeadroom::Saturated => {
+                    return Some(Self::Probing(link));
+                }
+            };
         link.send(ProbeRequest::Tick { gpu_headroom }, Self::Probing)
     }
 
@@ -430,11 +427,9 @@ impl CalibrationState {
         match self {
             Self::BeforeAFinishedFrame if progress.finished_a_frame => {
                 let link = ProbeLink::start(pipelines)?;
-                Self::tick_or_wait(link, compiling, app_frame_pace, progress.has_timestamps)
+                Self::tick_or_wait(link, compiling, app_frame_pace, progress)
             }
-            Self::Probing(link) => {
-                Self::tick_or_wait(link, compiling, app_frame_pace, progress.has_timestamps)
-            }
+            Self::Probing(link) => Self::tick_or_wait(link, compiling, app_frame_pace, progress),
             Self::Calibrated {
                 link,
                 costs,

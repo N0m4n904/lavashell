@@ -115,7 +115,9 @@ impl AsyncCompiler {
         self.in_flight
             .retain(|pending| !adopted.iter().any(|(key, _)| key == pending));
         pipelines.adopt(adopted);
-        merge_built_pipelines(&mut link.thread.built_pipelines);
+        if self.in_flight.is_empty() {
+            merge_built_pipelines(&mut link.thread.built_pipelines);
+        }
         Some(self)
     }
 

@@ -74,6 +74,7 @@ enum Phase {
         schedule: Vec<PairFrame>,
         next: usize,
         warmed: Vec<(PairFrame, Duration)>,
+        last_warm_gpu: Option<Duration>,
     },
     Sizing {
         clear_time: Duration,
@@ -273,9 +274,13 @@ impl Probing {
                 clear_time,
                 schedule,
                 next,
+                last_warm_gpu,
                 ..
             } => {
-                if budget.is_some_and(|limit| limit < (*clear_time).max(self.clock_floor)) {
+                let needed = (*clear_time)
+                    .max(last_warm_gpu.unwrap_or(Duration::ZERO))
+                    .max(self.clock_floor);
+                if budget.is_some_and(|limit| limit < needed) {
                     return None;
                 }
                 schedule.get(*next).copied().map(|frame| {
@@ -324,6 +329,7 @@ impl Probing {
                                 schedule: warm_up(),
                                 next: 0,
                                 warmed: Vec::new(),
+                                last_warm_gpu: None,
                             };
                         }
                     }
@@ -335,13 +341,17 @@ impl Probing {
                 schedule,
                 next,
                 warmed,
+                last_warm_gpu,
             } => {
                 let Some(&frame) = schedule.get(*next) else {
                     return Ok(None);
                 };
                 *next += 1;
                 match warmed.last_mut() {
-                    Some((last, best)) if *last == frame => *best = (*best).min(timing.gpu),
+                    Some((last, best)) if *last == frame => {
+                        *best = (*best).min(timing.gpu);
+                        *last_warm_gpu = Some(*best);
+                    }
                     _ => warmed.push((frame, timing.gpu)),
                 }
                 if *next == schedule.len() {
