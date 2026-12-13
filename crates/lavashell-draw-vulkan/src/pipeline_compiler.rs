@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::pipelines::{PipelineKey, Pipelines};
 use lavashell_actor::{
-    Actor, Closed, Flow, Handle, Merge, MergeEffect, Receiver, Sender, mailbox, spawn,
+    Actor, Closed, Flow, Handle, Merge, MergeEffect, Receiver, Sender, mailbox, spawn_background,
 };
 use lavashell_draw::DrawError;
 use lavashell_error_chain::message_chain;
@@ -204,7 +204,7 @@ impl CompilerLink {
             }
         };
         let shared = pipelines.sharing_shapes(built_pipelines.cache());
-        let started = spawn("lavashell-pipeline-compiler", inbox, move || {
+        let started = spawn_background("lavashell-pipeline-compiler", inbox, move || {
             Ok(PipelineCompiler::new(shared, built_pipelines, replies_to))
         });
         match started {

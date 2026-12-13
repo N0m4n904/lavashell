@@ -116,3 +116,27 @@ fn join_returns_the_panic_of_an_actor_that_panics_while_it_handles() -> TestResu
     assert_eq!(sender.push(Input::Value(2)), Err(Closed));
     Ok(())
 }
+
+#[test]
+fn spawn_background_runs_an_actor_to_completion_at_lowest_normal_priority() -> TestResult {
+    let (sender, inbox) = mailbox();
+    let (seen, values) = mpsc::channel();
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    let (observed_tx, observed_rx) = mpsc::sync_channel(1);
+    let actor = spawn_background("background-echo", inbox, move || {
+        #[cfg(any(target_os = "linux", target_os = "android"))]
+        {
+            let priority = rustix::process::getpriority_process(Some(rustix::thread::gettid()));
+            send_unless_abandoned(&observed_tx, priority);
+        }
+        Ok(Echo { seen })
+    })?;
+    for input in [Input::Value(7), Input::Stop] {
+        sender.push(input)?;
+    }
+    actor.join()?;
+    assert_eq!(values.iter().collect::<Vec<_>>(), [7]);
+    #[cfg(any(target_os = "linux", target_os = "android"))]
+    assert_eq!(observed_rx.recv(), Ok(Ok(19)));
+    Ok(())
+}

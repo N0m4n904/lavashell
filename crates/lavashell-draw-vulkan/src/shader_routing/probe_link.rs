@@ -3,7 +3,7 @@ use super::CalibrationState;
 use crate::VulkanDrawBackend;
 use crate::pipelines::Pipelines;
 use crate::shader_calibration::{ProbeReply, ProbeRequest, ProbeWorker};
-use lavashell_actor::{Handle, Receiver, Sender, mailbox, spawn};
+use lavashell_actor::{Handle, Receiver, Sender, mailbox, spawn_background};
 use lavashell_draw::DrawError;
 use lavashell_error_chain::message_chain;
 use lavashell_vulkan::CopiedPipelineCache;
@@ -36,7 +36,7 @@ impl ProbeLink {
         let shared = pipelines.sharing_shapes(built_pipelines.cache());
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
-        let started = spawn("lavashell-shader-probes", inbox, move || {
+        let started = spawn_background("lavashell-shader-probes", inbox, move || {
             let backend = VulkanDrawBackend::probing(shared).map_err(DrawError::from)?;
             Ok(ProbeWorker::start(backend, replies_to, worker_cancelled))
         });

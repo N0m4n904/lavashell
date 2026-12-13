@@ -228,7 +228,7 @@ fn worker_stops_without_draining_queued_backlog_and_merges_built_pipelines_on_dr
     requests_tx.push(CompileRequest::BuildAndMerge(curves))?;
     drop(replies_rx);
 
-    let handle = spawn("lavashell-test-compiler-cancel", requests_rx, move || {
+    let handle = spawn_background("lavashell-test-compiler-cancel", requests_rx, move || {
         Ok(PipelineCompiler::new(worker_pipelines, copied, replies_tx))
     })?;
     drop(requests_tx);
@@ -267,7 +267,7 @@ fn worker_merges_built_pipelines_on_worker_thread_before_adoption() -> Result<()
     let (replies_tx, replies_rx) = mailbox();
     let rects = shape_key(MenuGroup::Rects.group());
     let curves = shape_key(MenuGroup::Curves.group());
-    let handle = spawn("lavashell-test-compiler-merge", requests_rx, move || {
+    let handle = spawn_background("lavashell-test-compiler-merge", requests_rx, move || {
         Ok(PipelineCompiler::new(worker_pipelines, copied, replies_tx))
     })?;
     requests_tx.push(CompileRequest::Build(rects))?;

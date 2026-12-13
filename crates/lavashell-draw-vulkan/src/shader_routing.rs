@@ -126,8 +126,9 @@ impl AppFramePace {
             Some(refresh) => min_interval.min(refresh),
             None => min_interval,
         };
-        let headroom = interval.saturating_sub(gpu) / 2;
-        if headroom.is_zero() {
+        let slack = interval.saturating_sub(gpu);
+        let headroom = slack / 2;
+        if slack < gpu || headroom.is_zero() {
             ProbeHeadroom::Saturated
         } else {
             ProbeHeadroom::Available(headroom)

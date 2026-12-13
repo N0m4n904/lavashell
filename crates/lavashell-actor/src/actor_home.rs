@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::actor_end::{ActorEnd, JoinAttempt};
 #[cfg(unix)]
-use crate::spawn::spawn_reporting;
+use crate::spawn::{ThreadPriority, spawn_reporting};
 use crate::{Actor, Closed, EventLoop, JoinError, Merge, Receiver, Sender, SpawnError, spawn_on};
 #[cfg(unix)]
 use std::panic;
@@ -69,9 +69,15 @@ impl ActorHome {
         match self {
             #[cfg(unix)]
             Self::Threads => {
-                let (thread, output) = spawn_reporting(name, inbox, start, move |ended| {
-                    reported.record(ended);
-                })?;
+                let (thread, output) = spawn_reporting(
+                    name,
+                    inbox,
+                    ThreadPriority::Inherited,
+                    start,
+                    move |ended| {
+                        reported.record(ended);
+                    },
+                )?;
                 Ok((
                     Spawned {
                         name,
