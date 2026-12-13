@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod workload;
+
 use super::*;
 use crate::uploaded_images::{ImageKey, ImageLevels};
-use crate::workload::DrawnShading;
 use lavashell_draw::{ExternalImageId, ImageHandle, Program, ReadsCoverage, WorkingImage};
-use lavashell_draw_shaders::{
-    BlendRoute, Brushing, ExternalBrushing, MenuGroup, MenuGroups, ProgramBrushing,
-};
+use lavashell_draw_shaders::{Brushing, ExternalBrushing, MenuGroup, ProgramBrushing};
 use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
@@ -63,20 +62,24 @@ fn planned_specialized(
 }
 
 #[test]
-fn solid_shape_rects_and_axis_rounded_coalesce_in_either_order() -> Result<(), RunTestFailure> {
-    let plain = ShaderFeatures::default();
+fn solid_shape_partial_rects_and_axis_rounded_coalesce_in_either_order()
+-> Result<(), RunTestFailure> {
+    let partial = ShaderFeatures::new([ShaderFeature::PartialCoverage]);
     let axis = ShaderFeatures::new([ShaderFeature::AxisRounded]);
 
-    let mut rects_first = PassPieces::default();
-    let batch = rects_first.start_batch(BlendMode::SrcOver, None);
-    rects_first.add(batch, brushed_piece(0, None, None, plain, [0, 0, 100, 80])?);
-    rects_first.add(batch, brushed_piece(1, None, None, axis, [0, 0, 100, 80])?);
-    rects_first.add(
+    let mut partial_first = PassPieces::default();
+    let batch = partial_first.start_batch(BlendMode::SrcOver, None);
+    partial_first.add(
         batch,
-        brushed_piece(2, None, None, plain, [10, 10, 90, 70])?,
+        brushed_piece(0, None, None, partial, [0, 0, 100, 80])?,
+    );
+    partial_first.add(batch, brushed_piece(1, None, None, axis, [0, 0, 100, 80])?);
+    partial_first.add(
+        batch,
+        brushed_piece(2, None, None, partial, [10, 10, 90, 70])?,
     );
 
-    let planned = planned_specialized(&mut rects_first)?;
+    let planned = planned_specialized(&mut partial_first)?;
     assert_eq!(planned.drawn()?, pieces(&[&[0, 1, 2]]));
     let runs: Vec<_> = planned.draw_runs().collect();
     assert_eq!(runs.len(), 1);
@@ -92,7 +95,7 @@ fn solid_shape_rects_and_axis_rounded_coalesce_in_either_order() -> Result<(), R
     axis_first.add(batch, brushed_piece(0, None, None, axis, [0, 0, 100, 80])?);
     axis_first.add(
         batch,
-        brushed_piece(1, None, None, plain, [10, 10, 90, 70])?,
+        brushed_piece(1, None, None, partial, [10, 10, 90, 70])?,
     );
     let planned_axis_first = planned_specialized(&mut axis_first)?;
     assert_eq!(planned_axis_first.drawn()?, pieces(&[&[0, 1]]));
@@ -106,20 +109,54 @@ fn solid_shape_rects_and_axis_rounded_coalesce_in_either_order() -> Result<(), R
 }
 
 #[test]
-fn ramp_glyph_and_glyph_ramp_stay_separate_from_shape_and_between_rects_and_axis_rounded()
+fn full_cover_shape_rects_stay_in_rects_and_never_promote_into_axis_rounded()
+-> Result<(), RunTestFailure> {
+    let plain = ShaderFeatures::default();
+    let partial = ShaderFeatures::new([ShaderFeature::PartialCoverage]);
+    let axis = ShaderFeatures::new([ShaderFeature::AxisRounded]);
+    let mut pass = PassPieces::default();
+    let batch = pass.start_batch(BlendMode::SrcOver, None);
+    pass.add(batch, brushed_piece(0, None, None, plain, [0, 0, 100, 80])?);
+    pass.add(
+        batch,
+        brushed_piece(1, None, None, axis, [110, 0, 190, 80])?,
+    );
+    pass.add(
+        batch,
+        brushed_piece(2, None, None, partial, [110, 0, 190, 80])?,
+    );
+    pass.add(
+        batch,
+        brushed_piece(3, None, None, plain, [200, 0, 300, 80])?,
+    );
+    let planned = planned_specialized(&mut pass)?;
+    assert_eq!(planned.drawn()?, pieces(&[&[0, 3], &[1, 2]]));
+    let shadings: Vec<_> = planned.draw_runs().map(|run| run.shading).collect();
+    assert_eq!(
+        shadings,
+        [
+            Shading::Built(Brushing::Shape, MenuGroup::Rects.group()),
+            Shading::Built(Brushing::Shape, MenuGroup::AxisRounded.group()),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn ramp_glyph_and_glyph_ramp_stay_separate_from_shape_and_between_partial_rects_and_axis_rounded()
 -> Result<(), RunTestFailure> {
     let r8 = page(AtlasFormat::R8, 0);
     let ramp = ImageTexture::Atlas(page(AtlasFormat::Rgba16F, 0));
-    let plain = ShaderFeatures::default();
+    let partial = ShaderFeatures::new([ShaderFeature::PartialCoverage]);
     let axis = ShaderFeatures::new([ShaderFeature::AxisRounded]);
     let specs = [
-        (None, None, plain),
+        (None, None, partial),
         (None, None, axis),
-        (None, Some(ramp.clone()), plain),
+        (None, Some(ramp.clone()), partial),
         (None, Some(ramp.clone()), axis),
-        (Some(r8), None, plain),
+        (Some(r8), None, partial),
         (Some(r8), None, axis),
-        (Some(r8), Some(ramp.clone()), plain),
+        (Some(r8), Some(ramp.clone()), partial),
         (Some(r8), Some(ramp), axis),
     ];
 
@@ -144,11 +181,11 @@ fn ramp_glyph_and_glyph_ramp_stay_separate_from_shape_and_between_rects_and_axis
         shadings,
         [
             Shading::Built(Brushing::Shape, MenuGroup::AxisRounded.group()),
-            Shading::Built(Brushing::Ramp, MenuGroup::Rects.group()),
+            Shading::Built(Brushing::Ramp, MenuGroup::PartialRects.group()),
             Shading::Built(Brushing::Ramp, MenuGroup::AxisRounded.group()),
-            Shading::Built(Brushing::Glyph, MenuGroup::Rects.group()),
+            Shading::Built(Brushing::Glyph, MenuGroup::PartialRects.group()),
             Shading::Built(Brushing::Glyph, MenuGroup::AxisRounded.group()),
-            Shading::Built(Brushing::GlyphRamp, MenuGroup::Rects.group()),
+            Shading::Built(Brushing::GlyphRamp, MenuGroup::PartialRects.group()),
             Shading::Built(Brushing::GlyphRamp, MenuGroup::AxisRounded.group()),
         ]
     );
@@ -212,9 +249,10 @@ fn analytical_gradient_never_coalesces_with_solid_shape_or_ramp_under_specialize
         }
     }
 
+    let partial = ShaderFeatures::new([ShaderFeature::PartialCoverage]);
     let mut solid_and_grad = PassPieces::default();
     let batch = solid_and_grad.start_batch(BlendMode::SrcOver, None);
-    for (index, needs) in [plain, gradient, axis].into_iter().enumerate() {
+    for (index, needs) in [partial, gradient, axis].into_iter().enumerate() {
         let id = u32::try_from(index)?;
         let left = id * 50;
         solid_and_grad.add(
@@ -242,6 +280,7 @@ fn analytical_gradient_never_coalesces_with_solid_shape_or_ramp_under_specialize
 fn uploaded_images_external_images_and_programs_never_coalesce_with_solid_shapes()
 -> Result<(), CoalesceTestFailure> {
     let plain = ShaderFeatures::default();
+    let partial = ShaderFeatures::new([ShaderFeature::PartialCoverage]);
     let axis = ShaderFeatures::new([ShaderFeature::AxisRounded]);
     let pixels = WorkingImage::transparent(PixelExtent::new(1, 1)?);
     let handle = ImageHandle::new(Arc::new(pixels)).ok_or(CoalesceTestFailure::ImageIdsUsedUp)?;
@@ -256,7 +295,10 @@ fn uploaded_images_external_images_and_programs_never_coalesce_with_solid_shapes
 
     let mut pass = PassPieces::default();
     let batch = pass.start_batch(BlendMode::SrcOver, None);
-    pass.add(batch, brushed_piece(0, None, None, plain, [0, 0, 20, 20])?);
+    pass.add(
+        batch,
+        brushed_piece(0, None, None, partial, [0, 0, 20, 20])?,
+    );
     pass.add(
         batch,
         brushed_piece(1, None, Some(uploaded), plain, [30, 0, 50, 20])?,
@@ -302,17 +344,18 @@ fn overlapping_intervening_incompatible_runs_preserve_exact_painters_order()
 -> Result<(), RunTestFailure> {
     let r8 = page(AtlasFormat::R8, 0);
     let plain = ShaderFeatures::default();
+    let partial = ShaderFeatures::new([ShaderFeature::PartialCoverage]);
     let axis = ShaderFeatures::new([ShaderFeature::AxisRounded]);
     let paths = ShaderFeatures::new([ShaderFeature::Paths]);
 
     let mut pass = PassPieces::default();
     let batch = pass.start_batch(BlendMode::SrcOver, None);
     let specs = [
-        (None, plain, [0, 0, 80, 80]),
+        (None, partial, [0, 0, 80, 80]),
         (Some(r8), plain, [20, 20, 60, 60]),
         (None, axis, [30, 30, 70, 70]),
         (None, paths, [40, 40, 90, 90]),
-        (None, plain, [50, 50, 85, 85]),
+        (None, partial, [50, 50, 85, 85]),
         (None, axis, [200, 0, 240, 40]),
     ];
     for (index, (mask, needs, bounds)) in specs.into_iter().enumerate() {
@@ -332,157 +375,8 @@ fn overlapping_intervening_incompatible_runs_preserve_exact_painters_order()
             Shading::Built(Brushing::Glyph, MenuGroup::Rects.group()),
             Shading::Built(Brushing::Shape, MenuGroup::AxisRounded.group()),
             Shading::Built(Brushing::Shape, MenuGroup::Paths.group()),
-            Shading::Built(Brushing::Shape, MenuGroup::Rects.group()),
+            Shading::Built(Brushing::Shape, MenuGroup::PartialRects.group()),
         ]
-    );
-    Ok(())
-}
-
-#[test]
-fn partition_without_axis_rounded_refuses_to_promote_rects_into_full() -> Result<(), RunTestFailure>
-{
-    let plain = ShaderFeatures::default();
-    let axis = ShaderFeatures::new([ShaderFeature::AxisRounded]);
-    let partition = Partition::of(
-        MenuGroups::new([MenuGroup::Rects, MenuGroup::Full]),
-        |_, _| Some(0),
-    );
-    assert_eq!(partition.group_of(plain), MenuGroup::Rects.group());
-    assert_eq!(partition.group_of(axis), MenuGroup::Full.group());
-
-    let mut pass = PassPieces::default();
-    let batch = pass.start_batch(BlendMode::SrcOver, None);
-    pass.add(batch, brushed_piece(0, None, None, plain, [0, 0, 40, 40])?);
-    pass.add(batch, brushed_piece(1, None, None, axis, [50, 0, 90, 40])?);
-    pass.add(
-        batch,
-        brushed_piece(2, None, None, plain, [100, 0, 120, 40])?,
-    );
-
-    let mut workload = WorkloadTracker::default();
-    let mut routing = PieceRouting {
-        partition: &partition,
-        workload: Some(&mut workload),
-    };
-    let planned = planned_by(&mut pass, pass_extent()?, &mut routing)?;
-    assert_eq!(planned.drawn()?, pieces(&[&[0, 2], &[1]]));
-    let shadings: Vec<_> = planned.draw_runs().map(|run| run.shading).collect();
-    assert_eq!(
-        shadings,
-        [
-            Shading::Built(Brushing::Shape, MenuGroup::Rects.group()),
-            Shading::Built(Brushing::Shape, MenuGroup::Full.group()),
-        ]
-    );
-    assert_eq!(
-        workload.adjacent().collect::<Vec<_>>(),
-        [(plain, axis, 1), (axis, plain, 1)]
-    );
-    assert_eq!(
-        workload.pixels().collect::<Vec<_>>(),
-        [(plain, 2400), (axis, 1600)]
-    );
-    Ok(())
-}
-
-#[test]
-fn workload_records_finalized_coalesced_shape_and_omits_only_eliminated_shape_axis_switches()
--> Result<(), RunTestFailure> {
-    let r8 = page(AtlasFormat::R8, 0);
-    let ramp = ImageTexture::Atlas(page(AtlasFormat::Rgba16F, 0));
-    let plain = ShaderFeatures::default();
-    let axis = ShaderFeatures::new([ShaderFeature::AxisRounded]).closed();
-    let edges = ShaderFeatures::new([ShaderFeature::Edges]).closed();
-    let specs = [
-        (None, None, plain, [0, 0, 20, 10]),
-        (None, None, axis, [20, 0, 30, 10]),
-        (None, None, edges, [30, 0, 40, 10]),
-        (None, Some(ramp.clone()), plain, [40, 0, 50, 10]),
-        (None, Some(ramp), axis, [50, 0, 60, 10]),
-        (Some(r8), None, plain, [60, 0, 70, 10]),
-        (Some(r8), None, axis, [70, 0, 80, 10]),
-    ];
-
-    let mut pass = PassPieces::default();
-    let batch = pass.start_batch(BlendMode::SrcOver, None);
-    for (index, (mask, image, needs, bounds)) in specs.into_iter().enumerate() {
-        pass.add(
-            batch,
-            brushed_piece(u32::try_from(index)?, mask, image, needs, bounds)?,
-        );
-    }
-
-    let partition = Partition::specialized();
-    let mut workload = WorkloadTracker::default();
-    let mut routing = PieceRouting {
-        partition: &partition,
-        workload: Some(&mut workload),
-    };
-    let planned = planned_by(&mut pass, pass_extent()?, &mut routing)?;
-    assert_eq!(
-        planned.drawn()?,
-        pieces(&[&[0, 1], &[2], &[3], &[4], &[5], &[6]])
-    );
-
-    let route = BlendRoute::SingleSource(BlendMode::SrcOver);
-    let drawn: Vec<_> = workload.drawn().collect();
-    for (brushing, needs) in [
-        (Brushing::Shape, axis),
-        (Brushing::Ramp, plain),
-        (Brushing::Ramp, axis),
-        (Brushing::Glyph, plain),
-        (Brushing::Glyph, axis),
-    ] {
-        assert!(drawn.contains(&DrawnShading {
-            brushing,
-            route,
-            needs,
-        }));
-    }
-    assert!(!drawn.contains(&DrawnShading {
-        brushing: Brushing::Shape,
-        route,
-        needs: plain,
-    }));
-    assert_eq!(
-        workload.pixels().collect::<Vec<_>>(),
-        [(plain, 200), (axis, 500), (edges, 100)]
-    );
-    assert_eq!(
-        workload.adjacent().collect::<Vec<_>>(),
-        [(plain, axis, 2), (axis, edges, 1)]
-    );
-    Ok(())
-}
-
-#[test]
-fn partition_without_rects_coalesces_axis_shapes_without_promoting_plain_workload_needs()
--> Result<(), RunTestFailure> {
-    let plain = ShaderFeatures::default();
-    let axis = ShaderFeatures::new([ShaderFeature::AxisRounded]);
-    let partition = Partition::of(
-        MenuGroups::new([MenuGroup::AxisRounded, MenuGroup::Full]),
-        |_, _| Some(0),
-    );
-    assert_eq!(partition.group_of(plain), MenuGroup::AxisRounded.group());
-    assert_eq!(partition.group_of(axis), MenuGroup::AxisRounded.group());
-
-    let mut pass = PassPieces::default();
-    let batch = pass.start_batch(BlendMode::SrcOver, None);
-    pass.add(batch, brushed_piece(0, None, None, plain, [0, 0, 20, 10])?);
-    pass.add(batch, brushed_piece(1, None, None, axis, [20, 0, 30, 10])?);
-
-    let mut workload = WorkloadTracker::default();
-    let mut routing = PieceRouting {
-        partition: &partition,
-        workload: Some(&mut workload),
-    };
-    let planned = planned_by(&mut pass, pass_extent()?, &mut routing)?;
-    assert_eq!(planned.drawn()?, pieces(&[&[0, 1]]));
-    assert_eq!(workload.adjacent().collect::<Vec<_>>(), []);
-    assert_eq!(
-        workload.pixels().collect::<Vec<_>>(),
-        [(plain, 200), (axis, 100)]
     );
     Ok(())
 }

@@ -105,6 +105,7 @@ fn identical_and_concentric_rounded_rects_and_bands_strip_local_and_placement_cl
     assert_eq!(
         local_packed.groups(),
         [
+            MenuGroup::Rects.group(),
             MenuGroup::AxisRounded.group(),
             MenuGroup::Rects.group(),
             MenuGroup::AxisRounded.group(),
@@ -134,6 +135,7 @@ fn identical_and_concentric_rounded_rects_and_bands_strip_local_and_placement_cl
     assert_eq!(
         placed_packed.groups(),
         [
+            MenuGroup::Rects.group(),
             MenuGroup::AxisRounded.group(),
             MenuGroup::Rects.group(),
             MenuGroup::AxisRounded.group(),
@@ -171,8 +173,11 @@ fn protruding_corner_box_promotes_clip_corner_while_icon_and_smaller_radius_rrec
         });
         Ok(())
     })?;
-    assert_eq!(box_packed.groups(), [MenuGroup::AxisRounded.group()]);
-    let promoted_clip_bounds = box_packed.runs[0]
+    assert_eq!(
+        box_packed.groups(),
+        [MenuGroup::Rects.group(), MenuGroup::AxisRounded.group()]
+    );
+    let promoted_clip_bounds = box_packed.runs[1]
         .1
         .iter()
         .find(|instance| instance.shape[0] == ShapeKind::AxisRoundedRect.code())

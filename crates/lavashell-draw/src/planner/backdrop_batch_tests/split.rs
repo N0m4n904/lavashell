@@ -365,6 +365,7 @@ fn straddling_material_leaf_splits_blocking_pass_and_preserves_leaf_invariants()
     };
     let top_header = rect(40.0, 20.0, 1400.0, 360.0)?;
     let header_fill = rect(40.0, 20.0, 1400.0, 360.0)?;
+    let header_label = rect(120.0, 120.0, 420.0, 200.0)?;
     let dock_shadow = RoundedShadow {
         caster: rect(40.0, 2714.0, 1400.0, 3078.0)?,
         sigma: PositiveScalar::new(24.0)?,
@@ -374,28 +375,26 @@ fn straddling_material_leaf_splits_blocking_pass_and_preserves_leaf_invariants()
     let bottom_dock = rect(40.0, 2714.0, 1400.0, 3078.0)?;
     let dock_fill = rect(40.0, 2714.0, 1400.0, 3078.0)?;
     let dock_icon = rect(120.0, 2760.0, 240.0, 2880.0)?;
+    let dock_badge = rect(280.0, 2760.0, 400.0, 2880.0)?;
     let sigma = PositiveScalar::new(18.0)?;
+    let blur = |region| BackdropBlur {
+        region,
+        sigma,
+        edge_mode: BlurEdgeMode::Clamp,
+        tint: None,
+    };
 
     let dock_only_leaf = RetainedLeaf::record(|leaf| {
         leaf.rounded_shadow(dock_shadow);
-        leaf.backdrop_blur(BackdropBlur {
-            region: bottom_dock,
-            sigma,
-            edge_mode: BlurEdgeMode::Clamp,
-            tint: None,
-        });
+        leaf.backdrop_blur(blur(bottom_dock));
         leaf.fill_rounded_rect(dock_fill, solid(255, 255, 255, 48));
+        leaf.fill_rounded_rect(dock_icon, solid(240, 200, 90, 255));
     })?;
     let mut session = FrameSession::default();
     let mut draft = session.begin(extent);
     draft.draw(|leaf| {
         leaf.fill_rounded_rect(background, solid(24, 30, 42, 255));
-        leaf.backdrop_blur(BackdropBlur {
-            region: top_header,
-            sigma,
-            edge_mode: BlurEdgeMode::Clamp,
-            tint: None,
-        });
+        leaf.backdrop_blur(blur(top_header));
         leaf.place_retained(&dock_only_leaf);
     });
     let removed_blocking = FramePlanner::default().plan(draft.finish_borrowed())?;
@@ -410,24 +409,16 @@ fn straddling_material_leaf_splits_blocking_pass_and_preserves_leaf_invariants()
 
     let header_leaf = RetainedLeaf::record(|leaf| {
         leaf.rounded_shadow(header_shadow);
-        leaf.backdrop_blur(BackdropBlur {
-            region: top_header,
-            sigma,
-            edge_mode: BlurEdgeMode::Clamp,
-            tint: None,
-        });
+        leaf.backdrop_blur(blur(top_header));
         leaf.fill_rounded_rect(header_fill, solid(255, 255, 255, 44));
+        leaf.fill_rounded_rect(header_label, solid(240, 244, 250, 255));
     })?;
     let dock_leaf = RetainedLeaf::record(|leaf| {
         leaf.rounded_shadow(dock_shadow);
-        leaf.backdrop_blur(BackdropBlur {
-            region: bottom_dock,
-            sigma,
-            edge_mode: BlurEdgeMode::Clamp,
-            tint: None,
-        });
+        leaf.backdrop_blur(blur(bottom_dock));
         leaf.fill_rounded_rect(dock_fill, solid(255, 255, 255, 48));
         leaf.fill_rounded_rect(dock_icon, solid(240, 200, 90, 255));
+        leaf.fill_rounded_rect(dock_badge, solid(120, 200, 240, 255));
     })?;
     let mut split_session = FrameSession::default();
     let mut split_draft = split_session.begin(extent);

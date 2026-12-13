@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod trim;
 
+use super::bands::{AxisRrectBands, BandPiece, non_empty_rect};
 use super::{AxisRrectGeometry, Containment};
 use crate::packing::geometry::INSET_OF_THE_ARC_MIDPOINT_PER_RADIUS;
 use lavashell_draw::{DrawError, PixelRect};
@@ -60,17 +61,6 @@ fn flap_insets() -> (f64, f64) {
     (1.0 - cos, 1.0 - sin)
 }
 
-fn non_empty_rect(
-    min_x: f64,
-    min_y: f64,
-    max_x: f64,
-    max_y: f64,
-) -> Result<Option<PixelRect>, DrawError> {
-    (min_x < max_x && min_y < max_y)
-        .then(|| PixelRect::from_edges(min_x, min_y, max_x, max_y))
-        .transpose()
-}
-
 pub(super) fn fragment_quad_count(rect: PixelRect) -> f64 {
     let cols =
         (rect.max_x() / FRAGMENT_QUAD_SIDE).ceil() - (rect.min_x() / FRAGMENT_QUAD_SIDE).floor();
@@ -109,7 +99,7 @@ impl Splitter<'_> {
     }
 
     fn trim_edges(&self, edges: [f64; 4]) -> Result<Option<PixelRect>, DrawError> {
-        let Some(rect) = non_empty_rect(edges[0], edges[1], edges[2], edges[3])? else {
+        let Some(rect) = non_empty_rect(edges)? else {
             return Ok(None);
         };
         trim_outside(self.narrowed, rect)
@@ -203,82 +193,6 @@ impl Splitter<'_> {
         Ok(())
     }
 
-    fn push_edges(&mut self, edges: [f64; 4], refine_rim: bool) -> Result<(), DrawError> {
-        if let Some(rect) = non_empty_rect(edges[0], edges[1], edges[2], edges[3])? {
-            self.push_classified(rect, refine_rim)?;
-        }
-        Ok(())
-    }
-
-    fn split_horizontal_band(
-        &mut self,
-        quad: PixelRect,
-        y_a: f64,
-        y_b: f64,
-    ) -> Result<(), DrawError> {
-        let [bx0, by0, bx1, by1] = self.narrowed.bounds;
-        let [tl, tr, br, bl] = self.narrowed.corners;
-        let (qx0, qy0, qx1, qy1) = (quad.min_x(), quad.min_y(), quad.max_x(), quad.max_y());
-        let left_edge = bx0.ceil().clamp(qx0, qx1);
-        let right_edge = bx1.floor().clamp(left_edge, qx1);
-        let top_edge = by0.ceil().clamp(qy0, y_a);
-        let bottom_edge = by1.floor().clamp(y_b, qy1);
-
-        self.push_edges([qx0, qy0, qx1, top_edge], false)?;
-        if top_edge < y_a {
-            let top_left_x = (bx0 + tl[0]).ceil().clamp(qx0, qx1);
-            let top_right_x = (bx1 - tr[0]).floor().clamp(top_left_x, qx1);
-            self.push_edges([qx0, top_edge, top_left_x, y_a], false)?;
-            self.push_edges([top_left_x, top_edge, top_right_x, y_a], false)?;
-            self.push_edges([top_right_x, top_edge, qx1, y_a], false)?;
-        }
-        if y_a < y_b {
-            self.push_edges([qx0, y_a, left_edge, y_b], false)?;
-            self.push_edges([left_edge, y_a, right_edge, y_b], false)?;
-            self.push_edges([right_edge, y_a, qx1, y_b], false)?;
-        }
-        if y_b < bottom_edge {
-            let bottom_left_x = (bx0 + bl[0]).ceil().clamp(qx0, qx1);
-            let bottom_right_x = (bx1 - br[0]).floor().clamp(bottom_left_x, qx1);
-            self.push_edges([qx0, y_b, bottom_left_x, bottom_edge], false)?;
-            self.push_edges([bottom_left_x, y_b, bottom_right_x, bottom_edge], false)?;
-            self.push_edges([bottom_right_x, y_b, qx1, bottom_edge], false)?;
-        }
-        self.push_edges([qx0, bottom_edge, qx1, qy1], false)
-    }
-
-    fn split_vertical_band(
-        &mut self,
-        quad: PixelRect,
-        x_a: f64,
-        x_b: f64,
-    ) -> Result<(), DrawError> {
-        let by0 = self.narrowed.bounds[1];
-        let by1 = self.narrowed.bounds[3];
-        let top_left_ry = self.narrowed.corners[0][1];
-        let top_right_ry = self.narrowed.corners[1][1];
-        let (qx0, qy0, qx1, qy1) = (quad.min_x(), quad.min_y(), quad.max_x(), quad.max_y());
-        let top_edge = by0.ceil().clamp(qy0, qy1);
-        let bottom_edge = by1.floor().clamp(top_edge, qy1);
-
-        if qx0 < x_a {
-            let left_mid = (by0 + top_left_ry).round().clamp(qy0, qy1);
-            self.push_edges([qx0, qy0, x_a, left_mid], false)?;
-            self.push_edges([qx0, left_mid, x_a, qy1], false)?;
-        }
-        if x_a < x_b {
-            self.push_edges([x_a, qy0, x_b, top_edge], false)?;
-            self.push_edges([x_a, top_edge, x_b, bottom_edge], false)?;
-            self.push_edges([x_a, bottom_edge, x_b, qy1], false)?;
-        }
-        if x_b < qx1 {
-            let right_mid = (by0 + top_right_ry).round().clamp(qy0, qy1);
-            self.push_edges([x_b, qy0, qx1, right_mid], false)?;
-            self.push_edges([x_b, right_mid, qx1, qy1], false)?;
-        }
-        Ok(())
-    }
-
     fn split_side_flap(&mut self, spec: &SideFlapSpec) -> Result<(), DrawError> {
         let strip_edges = oriented_edges(spec.orientation, spec.tangent, spec.strip_normal);
         let Some(strip) = self.trim_edges(strip_edges)? else {
@@ -293,8 +207,7 @@ impl Splitter<'_> {
             CapSide::High => ([split_n, normal[1]], [normal[0], split_n]),
         };
         let flap_edges = oriented_edges(spec.orientation, [flap_t0, flap_t1], flap_normal);
-        if let Some(flap) =
-            non_empty_rect(flap_edges[0], flap_edges[1], flap_edges[2], flap_edges[3])?
+        if let Some(flap) = non_empty_rect(flap_edges)?
             && flap.width() >= FRAGMENT_QUAD_SIDE
             && flap.height() >= FRAGMENT_QUAD_SIDE
             && self.geometry.contains_rect(flap)? == Containment::Enclosed
@@ -353,7 +266,7 @@ impl Splitter<'_> {
             .floor()
             .clamp(cy0, qy1);
 
-        let Some(center) = non_empty_rect(cx0, cy0, cx1, cy1)? else {
+        let Some(center) = non_empty_rect([cx0, cy0, cx1, cy1])? else {
             return self.push_classified(quad, true);
         };
         if self.geometry.contains_rect(center)? != Containment::Enclosed {
@@ -436,15 +349,6 @@ pub(super) fn split_axis_quads(
     narrowed: &AxisRrectGeometry,
     quads: &[PixelRect],
 ) -> Result<SplitAxisQuads, DrawError> {
-    let [bx0, by0, bx1, by1] = narrowed.bounds;
-    let [tl, tr, br, bl] = narrowed.corners;
-    let h_y0 = (by0 + tl[1].max(tr[1])).ceil();
-    let h_y1 = (by1 - bl[1].max(br[1])).floor();
-    let v_x0 = (bx0 + tl[0].max(bl[0])).ceil();
-    let v_x1 = (bx1 - tr[0].max(br[0])).floor();
-    let has_horizontal_band = h_y0 < h_y1 && bx0.ceil() < bx1.floor();
-    let has_vertical_band = v_x0 < v_x1 && by0.ceil() < by1.floor();
-
     let mut splitter = Splitter {
         geometry,
         narrowed,
@@ -453,25 +357,19 @@ pub(super) fn split_axis_quads(
             rim: Vec::new(),
         },
     };
-    for &quad in quads {
-        if is_strictly_outside(narrowed, quad) {
-            continue;
+    AxisRrectBands::of(geometry, narrowed).visit_quads(quads, |piece| match piece {
+        BandPiece::Enclosed(rect) => {
+            splitter.out.interior.push(rect);
+            Ok(())
         }
-        if geometry.contains_rect(quad)? == Containment::Enclosed {
-            splitter.out.interior.push(quad);
-            continue;
+        BandPiece::BandCell(rect) => splitter.push_classified(rect, false),
+        BandPiece::Unbanded(quad) => {
+            if is_strictly_outside(narrowed, quad) {
+                Ok(())
+            } else {
+                splitter.split_ellipse(quad)
+            }
         }
-        if has_horizontal_band {
-            let y_a = h_y0.clamp(quad.min_y(), quad.max_y());
-            let y_b = h_y1.clamp(y_a, quad.max_y());
-            splitter.split_horizontal_band(quad, y_a, y_b)?;
-        } else if has_vertical_band {
-            let x_a = v_x0.clamp(quad.min_x(), quad.max_x());
-            let x_b = v_x1.clamp(x_a, quad.max_x());
-            splitter.split_vertical_band(quad, x_a, x_b)?;
-        } else {
-            splitter.split_ellipse(quad)?;
-        }
-    }
+    })?;
     Ok(splitter.out)
 }

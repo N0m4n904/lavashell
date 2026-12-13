@@ -4,6 +4,7 @@ use crate::blend::BlendMode;
 use crate::blur::{BlurEdgeMode, BlurPlanCache, BlurPyramidPlan};
 use crate::color::WorkingColor;
 use crate::geometry::{AffineTransform, PixelExtent, PixelRect};
+use crate::paint::Brush;
 use crate::placement::Placement;
 use crate::primitive::{LoweringScope, PathCache, PrimitiveOp};
 use crate::program::ErasedProgramCall;
@@ -642,9 +643,23 @@ impl Planning<'_> {
         scope: LoweringScope,
         pass: &mut OpenPass,
     ) -> Result<(), DrawError> {
-        commands
-            .items()
-            .try_for_each(|item| self.emit_item(item, scope, pass))
+        let mut items = commands.items();
+        let mut current = items.next();
+        while let Some(item) = current {
+            current = items.next();
+            if let SceneItem::BackdropBlur(blur) = item {
+                let mut fused = *blur;
+                if let Some(tint) = current.and_then(|next| matching_backdrop_tint(&fused, next)) {
+                    fused.tint = Some(tint);
+                    current = items.next();
+                }
+                self.emit_backdrop_blur(&fused, scope, pass)
+                    .map_err(DrawError::lowering(CommandKind::BackdropBlur))?;
+                continue;
+            }
+            self.emit_item(item, scope, pass)?;
+        }
+        Ok(())
     }
 
     fn emit_item(
@@ -1023,6 +1038,17 @@ impl Planning<'_> {
     }
 }
 
+fn matching_backdrop_tint(blur: &BackdropBlur, next: SceneItem<'_>) -> Option<WorkingColor> {
+    let SceneItem::Primitive(PrimitiveCommand::FillRoundedRect { shape, paint }) = next else {
+        return None;
+    };
+    let Brush::Solid(color) = paint.brush else {
+        return None;
+    };
+    (blur.tint.is_none() && paint.blend == BlendMode::SrcOver && *shape == blur.region)
+        .then_some(color)
+}
+
 fn reads_through_fades(enclosing: &[OpenedGroup], target: WorkingTargetId) -> bool {
     OpenedGroup::fades_read_through(enclosing).any(|opened| opened.below == target)
 }
@@ -1056,6 +1082,8 @@ fn placed_primitives(
 
 #[cfg(test)]
 mod backdrop_batch_tests;
+#[cfg(test)]
+mod backdrop_tint_tests;
 #[cfg(test)]
 mod damage_tests;
 #[cfg(test)]

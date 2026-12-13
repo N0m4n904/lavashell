@@ -193,24 +193,77 @@ fn cut_shadow_emits_edge_quads_excluding_its_caster_interior() -> Result<(), Gpu
             shadow.reach(lavashell_draw::BlendMode::SrcOver),
         )?)?
         .covered_pixels();
-    let expected_hole = covered_hole(&RoundedRectShape::new(caster, AffineTransform::IDENTITY)?)
-        .and_then(|hole| hole.intersect(expected_quad));
+    let caster_box = caster_rect.covered_pixels();
+    let caster_shape = RoundedRectShape::new(caster, AffineTransform::IDENTITY)?;
+    let expected_hole = covered_hole(&caster_shape).and_then(|hole| hole.intersect(expected_quad));
     let packed = pack_specialized(512, |leaf| {
         leaf.rounded_shadow(shadow);
         Ok(())
     })?;
-    let quads: Vec<PixelRect> = packed
-        .runs
-        .iter()
-        .flat_map(|(_group, instances)| instances.iter())
-        .map(|instance| quad_rect(instance.quad))
-        .collect::<Result<_, _>>()?;
-    assert_eq!(quads.len(), 8);
+    let mut quads = Vec::new();
+    let mut outer_quads = Vec::new();
+    let mut rim_quads = Vec::new();
+    for run in &packed.runs {
+        for instance in &run.1 {
+            let rect = quad_rect(instance.quad)?;
+            assert_eq!(rect.intersect(expected_quad), Some(rect));
+            quads.push(rect);
+            if rect.overlaps(caster_box) {
+                rim_quads.push(rect);
+            } else {
+                outer_quads.push(rect);
+            }
+        }
+    }
+    assert_eq!(outer_quads.len(), 4);
+    assert_eq!(rim_quads.len(), 8);
     assert_pairwise_disjoint(&quads);
     assert!(expected_hole.is_some_and(|hole| quads.iter().all(|quad| !quad.overlaps(hole))));
-    let covered_area: f64 = quads.iter().copied().map(rect_area).sum();
-    let expected_area = rect_area(expected_quad) - expected_hole.map_or(0.0, rect_area);
-    assert_eq!(covered_area, expected_area);
+    let outer_area: f64 = outer_quads.iter().copied().map(rect_area).sum();
+    assert_eq!(outer_area, rect_area(expected_quad) - rect_area(caster_box));
+    let corner_boxes = [
+        PixelRect::from_edges(100.0, 100.0, 116.0, 116.0)?,
+        PixelRect::from_edges(384.0, 100.0, 400.0, 116.0)?,
+        PixelRect::from_edges(100.0, 244.0, 116.0, 260.0)?,
+        PixelRect::from_edges(384.0, 244.0, 400.0, 260.0)?,
+    ];
+    let expected_rim_area: f64 = corner_boxes
+        .into_iter()
+        .map(|corner| {
+            let overlap = expected_hole
+                .and_then(|hole| corner.intersect(hole))
+                .map_or(0.0, rect_area);
+            rect_area(corner) - overlap
+        })
+        .sum();
+    let rim_area: f64 = rim_quads.iter().copied().map(rect_area).sum();
+    assert_eq!(rim_area, expected_rim_area);
+    assert!(rim_quads.iter().all(|quad| {
+        corner_boxes
+            .iter()
+            .any(|corner| corner.intersect(*quad) == Some(*quad))
+    }));
+    let mut y = caster_box.min_y();
+    while y < caster_box.max_y() {
+        let mut x = caster_box.min_x();
+        while x < caster_box.max_x() {
+            let pixel = PixelRect::from_edges(x, y, x + 1.0, y + 1.0)?;
+            let enclosed = pixel
+                .corners()
+                .into_iter()
+                .all(|corner| lies_inside(&caster_shape, corner));
+            if !enclosed {
+                assert!(
+                    rim_quads
+                        .iter()
+                        .any(|quad| quad.intersect(pixel) == Some(pixel)),
+                    "uncovered caster rim pixel {pixel:?}"
+                );
+            }
+            x += 1.0;
+        }
+        y += 1.0;
+    }
     Ok(())
 }
 

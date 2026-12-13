@@ -23,10 +23,12 @@ pub(super) struct AxisShapeRuns {
 }
 
 pub(super) fn is_axis_coalescible(group: ShaderGroup) -> bool {
-    group.features().is_subset_of(ShaderFeatures::new([
-        ShaderFeature::PartialCoverage,
-        ShaderFeature::AxisRounded,
-    ]))
+    let features = group.features();
+    features.contains(ShaderFeature::PartialCoverage)
+        && features.is_subset_of(ShaderFeatures::new([
+            ShaderFeature::PartialCoverage,
+            ShaderFeature::AxisRounded,
+        ]))
 }
 
 pub(super) const fn is_solid_shape<Sampling>(source: &PieceSource<Sampling>) -> bool {

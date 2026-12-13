@@ -47,6 +47,7 @@ fn primitives_strictly_inside_a_rounded_clips_inscribed_band_drop_the_clip()
     assert_eq!(
         packed.groups(),
         [
+            MenuGroup::Rects,
             MenuGroup::AxisRounded,
             MenuGroup::Rects,
             MenuGroup::AxisRounded
@@ -72,6 +73,7 @@ fn primitives_touching_a_rounded_clips_corner_keep_the_clip() -> Result<(), GpuD
         Ok(())
     })?;
     let expected = [
+        MenuGroup::Rects,
         MenuGroup::AxisRounded,
         MenuGroup::Rects,
         MenuGroup::AxisRounded,

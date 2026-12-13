@@ -280,39 +280,32 @@ fn unclipped_axis_rounded_rects_split_interior_rects_and_route_rims_to_axis_roun
     assert_eq!(
         packed.groups(),
         [
+            MenuGroup::Rects.group(),
             MenuGroup::AxisRounded.group(),
             MenuGroup::Rects.group(),
             MenuGroup::AxisRounded.group(),
         ]
     );
-    let solid_instances = &packed.runs[0].1;
-    let solid_rects = solid_instances
-        .iter()
-        .filter(|instance| {
-            instance.shape[0] == ShapeKind::Rect.code()
-                && instance.shape[2] == 1
-                && instance.paint[0] == BrushKind::Solid.code()
-        })
-        .count();
-    let solid_rims = solid_instances
-        .iter()
-        .filter(|instance| {
-            instance.shape[0] == ShapeKind::AxisRoundedRect.code()
-                && instance.paint[0] == BrushKind::Solid.code()
-        })
-        .count();
-    assert!(solid_rects >= 3);
-    assert!(solid_rims >= 4);
-    assert_eq!(solid_rects + solid_rims, solid_instances.len());
-
-    assert!(packed.runs[1].1.len() >= 5);
+    assert!(packed.runs[0].1.len() >= 3);
+    assert!(packed.runs[0].1.iter().all(|instance| {
+        instance.shape[0] == ShapeKind::Rect.code()
+            && instance.shape[2] == 1
+            && instance.paint[0] == BrushKind::Solid.code()
+    }));
+    assert!(packed.runs[1].1.len() >= 4);
     assert!(packed.runs[1].1.iter().all(|instance| {
+        instance.shape[0] == ShapeKind::AxisRoundedRect.code()
+            && instance.paint[0] == BrushKind::Solid.code()
+    }));
+
+    assert!(packed.runs[2].1.len() >= 5);
+    assert!(packed.runs[2].1.iter().all(|instance| {
         instance.shape[0] == ShapeKind::Rect.code()
             && instance.shape[2] == 1
             && instance.paint[0] == BrushKind::Ramp.code()
     }));
-    assert!(packed.runs[2].1.len() >= 4);
-    assert!(packed.runs[2].1.iter().all(|instance| {
+    assert!(packed.runs[3].1.len() >= 4);
+    assert!(packed.runs[3].1.iter().all(|instance| {
         instance.shape[0] == ShapeKind::AxisRoundedRect.code()
             && instance.paint[0] == BrushKind::Ramp.code()
     }));
@@ -335,19 +328,23 @@ fn disjoint_axis_rounded_rects_coalesce_interiors_and_rims_in_axis_rounded()
         leaf.fill_rounded_rect(second, solid());
         Ok(())
     })?;
-    assert_eq!(packed.groups(), [MenuGroup::AxisRounded.group()]);
-    let instances = &packed.runs[0].1;
-    let rects = instances
-        .iter()
-        .filter(|instance| instance.shape[0] == ShapeKind::Rect.code() && instance.shape[2] == 1)
-        .count();
-    let rims = instances
-        .iter()
-        .filter(|instance| instance.shape[0] == ShapeKind::AxisRoundedRect.code())
-        .count();
-    assert!(rects >= 6);
-    assert!(rims >= 8);
-    assert_eq!(rects + rims, instances.len());
+    assert_eq!(
+        packed.groups(),
+        [MenuGroup::Rects.group(), MenuGroup::AxisRounded.group()]
+    );
+    let rects = &packed.runs[0].1;
+    let rims = &packed.runs[1].1;
+    assert!(rects.len() >= 6);
+    assert!(
+        rects
+            .iter()
+            .all(|instance| instance.shape[0] == ShapeKind::Rect.code() && instance.shape[2] == 1)
+    );
+    assert!(rims.len() >= 8);
+    assert!(
+        rims.iter()
+            .all(|instance| instance.shape[0] == ShapeKind::AxisRoundedRect.code())
+    );
     Ok(())
 }
 
@@ -366,25 +363,27 @@ fn concentric_axis_band_splits_strips_to_rects_and_corners_to_axis_band_while_pr
         leaf.fill_band(outer, inner, solid());
         Ok(())
     })?;
-    assert_eq!(packed.groups(), [MenuGroup::AxisRounded.group()]);
+    assert_eq!(
+        packed.groups(),
+        [MenuGroup::Rects.group(), MenuGroup::AxisRounded.group()]
+    );
     let expected_hole = covered_hole(&RoundedRectShape::new(inner, AffineTransform::IDENTITY)?);
     let mut quads = Vec::new();
-    let mut rect_strips = 0usize;
-    let mut corner_bands = 0usize;
     for instance in &packed.runs[0].1 {
-        if instance.shape[0] == ShapeKind::Rect.code() {
-            assert_eq!(instance.shape[2], 1);
-            rect_strips += 1;
-        } else {
-            assert_eq!(instance.shape[0], ShapeKind::AxisBand.code());
-            corner_bands += 1;
-        }
+        assert_eq!(instance.shape[0], ShapeKind::Rect.code());
+        assert_eq!(instance.shape[2], 1);
         let rect = quad_rect(instance.quad)?;
         assert!(expected_hole.is_some_and(|hole| !rect.overlaps(hole)));
         quads.push(rect);
     }
-    assert_eq!(rect_strips, 4);
-    assert!(corner_bands >= 4);
+    for instance in &packed.runs[1].1 {
+        assert_eq!(instance.shape[0], ShapeKind::AxisBand.code());
+        let rect = quad_rect(instance.quad)?;
+        assert!(expected_hole.is_some_and(|hole| !rect.overlaps(hole)));
+        quads.push(rect);
+    }
+    assert_eq!(packed.runs[0].1.len(), 4);
+    assert!(packed.runs[1].1.len() >= 4);
     assert_pairwise_disjoint(&quads);
     let covered_area: f64 = quads.iter().copied().map(rect_area).sum();
     assert!(covered_area <= rect_area(outer.rect) - expected_hole.map_or(0.0, rect_area));

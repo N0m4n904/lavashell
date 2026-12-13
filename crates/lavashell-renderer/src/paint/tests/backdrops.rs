@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod tint_fusion;
+
 use super::{
     BINARY16_ROUNDING_BELOW_TWO, Screen, assert_near, drawn_commands, leaf, premultiplied,
     register_glass, tree,

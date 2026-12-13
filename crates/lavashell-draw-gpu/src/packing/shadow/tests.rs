@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod cutout_rim;
 mod precision;
 
 use crate::error::GpuDrawError;
@@ -128,54 +129,6 @@ fn sharp_cut_shadow_whose_caster_lies_outside_the_clip_emits_only_pure_shadows()
 }
 
 #[test]
-fn cached_cut_shadow_routes_outer_to_rects_and_axis_cutout_rim_to_axis_rounded()
--> Result<(), GpuDrawError> {
-    let caster_rect = PixelRect::from_edges(120.0, 120.0, 320.0, 240.0)?;
-    let caster = RoundedRect::new(caster_rect, CornerRadii::uniform(16.0)?);
-    let shadow = RoundedShadow {
-        caster,
-        sigma: PositiveScalar::new(24.0)?,
-        color: WorkingColor::from_srgb_u8(0, 0, 0, 140),
-        interior: ShadowInterior::Cut,
-    };
-    let packed = pack_specialized(512, |leaf| {
-        leaf.rounded_shadow(shadow);
-        Ok(())
-    })?;
-    assert_eq!(
-        packed.groups(),
-        [MenuGroup::Rects.group(), MenuGroup::AxisRounded.group()]
-    );
-    assert_eq!(packed.mask_upload_formats, [AtlasFormat::R16F]);
-    let caster_box = caster_rect.covered_pixels();
-    let hole = covered_hole(&RoundedRectShape::new(caster, AffineTransform::IDENTITY)?);
-    let mut all_rects = Vec::new();
-    for instance in &packed.runs[0].1 {
-        assert_eq!(instance.shape[0], ShapeKind::Glyph.code());
-        assert_eq!(instance.shape[3], MaskSampling::Bilinear.code());
-        let rect = quad_rect(instance.quad)?;
-        assert!(!rect.overlaps(caster_box));
-        all_rects.push(rect);
-    }
-    for instance in &packed.runs[1].1 {
-        assert_eq!(instance.shape[0], ShapeKind::AxisCutout.code());
-        assert_eq!(instance.shape[3], MaskSampling::Bilinear.code());
-        let rect = quad_rect(instance.quad)?;
-        assert_eq!(rect.intersect(caster_box), Some(rect));
-        assert!(hole.is_some_and(|hole| !rect.overlaps(hole)));
-        all_rects.push(rect);
-    }
-    assert_ne!(packed.runs[0].1.len(), 0);
-    assert_ne!(packed.runs[1].1.len(), 0);
-    assert_pairwise_disjoint(&all_rects);
-    let full_quad = shadow_quad(shadow, PixelRect::from_edges(0.0, 0.0, 512.0, 512.0)?)?;
-    let total_area: f64 = all_rects.iter().copied().map(rect_area).sum();
-    let expected_area = rect_area(full_quad) - hole.map_or(0.0, rect_area);
-    assert_eq!(total_area, expected_area);
-    Ok(())
-}
-
-#[test]
 fn clipped_cached_cut_shadow_strips_enclosing_clips_without_losing_coverage()
 -> Result<(), GpuDrawError> {
     let clip_rect = PixelRect::from_edges(40.0, 40.0, 460.0, 460.0)?;
@@ -195,19 +148,34 @@ fn clipped_cached_cut_shadow_strips_enclosing_clips_without_losing_coverage()
     let groups = packed.groups();
     assert!(groups.contains(&MenuGroup::Rects.group()));
     assert!(groups.contains(&MenuGroup::Clipped.group()));
+    assert!(groups.contains(&MenuGroup::AxisRounded.group()));
     assert_eq!(packed.mask_upload_formats, [AtlasFormat::R16F]);
+    let caster_box = caster_rect.covered_pixels();
     let hole = covered_hole(&RoundedRectShape::new(caster, AffineTransform::IDENTITY)?);
     let mut all_rects = Vec::new();
-    for (_group, instances) in &packed.runs {
-        for instance in instances {
-            all_rects.push(quad_rect(instance.quad)?);
+    let mut outer_rects = Vec::new();
+    let mut rim_rects = Vec::new();
+    for run in &packed.runs {
+        for instance in &run.1 {
+            let rect = quad_rect(instance.quad)?;
+            all_rects.push(rect);
+            if instance.shape[0] == ShapeKind::AxisCutout.code() {
+                rim_rects.push(rect);
+            } else {
+                outer_rects.push(rect);
+            }
         }
     }
     assert_pairwise_disjoint(&all_rects);
     let visible_quad = shadow_quad(shadow, clip_rect)?;
-    let total_area: f64 = all_rects.iter().copied().map(rect_area).sum();
-    let expected_area = rect_area(visible_quad) - hole.map_or(0.0, rect_area);
-    assert_eq!(total_area, expected_area);
+    let outer_area: f64 = outer_rects.iter().copied().map(rect_area).sum();
+    assert_eq!(outer_area, rect_area(visible_quad) - rect_area(caster_box));
+    let rim_area: f64 = rim_rects.iter().copied().map(rect_area).sum();
+    assert_eq!(
+        rim_area,
+        cutout_rim::expected_corner_rim_area(caster_rect, 16.0, hole)?
+    );
+    cutout_rim::assert_cutout_covers_every_non_enclosed_pixel(caster, &rim_rects, &[])?;
     Ok(())
 }
 
@@ -266,61 +234,6 @@ fn curved_clipped_cached_cut_shadow_falls_back_to_cutout_on_the_rim() -> Result<
         instance.shape[0] == ShapeKind::Cutout.code()
             && instance.shape[3] == MaskSampling::Bilinear.code()
     }));
-    Ok(())
-}
-
-#[test]
-fn outside_clipped_cached_drop_shadow_routes_outer_to_rects_and_axis_cutout_rim_to_axis_rounded()
--> Result<(), GpuDrawError> {
-    let card_rect = PixelRect::from_edges(120.0, 120.0, 320.0, 240.0)?;
-    let card = RoundedRect::new(card_rect, CornerRadii::uniform(16.0)?);
-    let caster_rect = PixelRect::from_edges(120.0, 128.0, 320.0, 248.0)?;
-    let shadow = RoundedShadow {
-        caster: RoundedRect::new(caster_rect, CornerRadii::uniform(16.0)?),
-        sigma: PositiveScalar::new(24.0)?,
-        color: WorkingColor::from_srgb_u8(0, 0, 0, 140),
-        interior: ShadowInterior::Drawn,
-    };
-    let outside = Clip {
-        shape: ClipShape::RoundedRect(card),
-        side: ClipSide::Outside,
-    };
-    let packed = pack_specialized(512, |leaf| {
-        leaf.clipped(outside, |clipped| clipped.rounded_shadow(shadow));
-        Ok(())
-    })?;
-    assert_eq!(
-        packed.groups(),
-        [MenuGroup::Rects.group(), MenuGroup::AxisRounded.group()]
-    );
-    assert_eq!(packed.mask_upload_formats, [AtlasFormat::R16F]);
-    let cutout_box = card_rect.covered_pixels();
-    let hole = covered_hole(&RoundedRectShape::new(card, AffineTransform::IDENTITY)?);
-    let mut all_rects = Vec::new();
-    for instance in &packed.runs[0].1 {
-        assert_eq!(instance.clips, [0; 4]);
-        assert_eq!(instance.shape[0], ShapeKind::Glyph.code());
-        assert_eq!(instance.shape[3], MaskSampling::Bilinear.code());
-        let rect = quad_rect(instance.quad)?;
-        assert!(!rect.overlaps(cutout_box));
-        all_rects.push(rect);
-    }
-    for instance in &packed.runs[1].1 {
-        assert_eq!(instance.clips, [0; 4]);
-        assert_eq!(instance.shape[0], ShapeKind::AxisCutout.code());
-        assert_eq!(instance.shape[3], MaskSampling::Bilinear.code());
-        let rect = quad_rect(instance.quad)?;
-        assert_eq!(rect.intersect(cutout_box), Some(rect));
-        assert!(hole.is_some_and(|hole| !rect.overlaps(hole)));
-        all_rects.push(rect);
-    }
-    assert_ne!(packed.runs[0].1.len(), 0);
-    assert_ne!(packed.runs[1].1.len(), 0);
-    assert_pairwise_disjoint(&all_rects);
-    let full_quad = shadow_quad(shadow, PixelRect::from_edges(0.0, 0.0, 512.0, 512.0)?)?;
-    let total_area: f64 = all_rects.iter().copied().map(rect_area).sum();
-    let expected_area = rect_area(full_quad) - hole.map_or(0.0, rect_area);
-    assert_eq!(total_area, expected_area);
     Ok(())
 }
 

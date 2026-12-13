@@ -15,10 +15,12 @@ fn axis_corner_cut(
     if (box_area <= 0.0) {
         return 0.0;
     }
-    let one_minus_u1 = qx0 / rx;
-    let one_minus_v1 = py0 / ry;
-    let u1 = (rx - qx0) / rx;
-    let v1 = (ry - py0) / ry;
+    let inv_rx = 1.0 / rx;
+    let inv_ry = 1.0 / ry;
+    let one_minus_u1 = qx0 * inv_rx;
+    let one_minus_v1 = py0 * inv_ry;
+    let u1 = (rx - qx0) * inv_rx;
+    let v1 = (ry - py0) * inv_ry;
     let inside1 = select(
         u1 * u1 <= one_minus_v1 * (1.0 + v1),
         v1 * v1 <= one_minus_u1 * (1.0 + u1),
@@ -27,10 +29,10 @@ fn axis_corner_cut(
     if (inside1) {
         return 0.0;
     }
-    let one_minus_u0 = qx1 / rx;
-    let one_minus_v0 = py1 / ry;
-    let u0 = (rx - qx1) / rx;
-    let v0 = (ry - py1) / ry;
+    let one_minus_u0 = qx1 * inv_rx;
+    let one_minus_v0 = py1 * inv_ry;
+    let u0 = (rx - qx1) * inv_rx;
+    let v0 = (ry - py1) * inv_ry;
     let outside0 = select(
         u0 * u0 >= one_minus_v0 * (1.0 + v0),
         v0 * v0 >= one_minus_u0 * (1.0 + u0),
@@ -40,9 +42,7 @@ fn axis_corner_cut(
         return box_area;
     }
     let u_at_v0 = sqrt(max(0.0, one_minus_v0 * (1.0 + v0)));
-    let u_at_v1 = sqrt(max(0.0, one_minus_v1 * (1.0 + v1)));
     let q_at_v0 = rx * (v0 * v0 / (1.0 + u_at_v0));
-    let q_at_v1 = rx * (v1 * v1 / (1.0 + u_at_v1));
     let hits_v0 = q_at_v0 > qx0;
     let q_lo = clamp(select(qx0, q_at_v0, hits_v0), qx0, qx1);
     var h1_raw = 0.0;
@@ -54,6 +54,8 @@ fn axis_corner_cut(
             y_hi > 0.5,
         );
     }
+    let u_at_v1 = sqrt(max(0.0, one_minus_v1 * (1.0 + v1)));
+    let q_at_v1 = rx * (v1 * v1 / (1.0 + u_at_v1));
     let hits_v1 = q_at_v1 < qx1;
     let q_hi = clamp(select(qx1, q_at_v1, hits_v1), q_lo, qx1);
     let clipped_at_v1 = hits_v1 && q_at_v1 > q_lo;
@@ -74,8 +76,8 @@ fn axis_corner_cut(
     var curved_area = 0.0;
     if (curve_w > 0.0) {
         let trap_area = 0.5 * (h0 + h1) * curve_w;
-        let du = curve_w / rx;
-        let dy = max(0.0, h0 - h1) / ry;
+        let du = curve_w * inv_rx;
+        let dy = max(0.0, h0 - h1) * inv_ry;
         let s = 0.5 * sqrt(du * du + dy * dy);
         var cap: f32;
         if (s <= 0.25) {
@@ -140,16 +142,16 @@ fn axis_rrect_area(at: u32, origin: vec2<f32>, domain: vec4<f32>) -> f32 {
         return domain_area(clipped);
     }
     var area = domain_area(clipped);
-    let x_start = select(1u, 0u, in_left);
-    let x_end = select(1u, 2u, in_right);
-    let y_start = select(1u, 0u, in_top);
-    let y_end = select(1u, 2u, in_bottom);
-    for (var iy = y_start; iy < y_end; iy++) {
-        let is_bottom = iy != 0u;
+    let x_mask = select(0u, 5u, in_left) | select(0u, 10u, in_right);
+    let y_mask = select(0u, 3u, in_top) | select(0u, 12u, in_bottom);
+    var pending = x_mask & y_mask;
+    let corners = countOneBits(pending);
+    for (var i = 0u; i < corners; i++) {
+        let corner = countTrailingZeros(pending);
+        pending &= pending - 1u;
+        let is_bottom = corner >= 2u;
         let row_radii = select(top_radii, bottom_radii, is_bottom);
-        for (var ix = x_start; ix < x_end; ix++) {
-            area -= axis_rrect_corner_cut(bounds, clipped, row_radii, ix != 0u, is_bottom);
-        }
+        area -= axis_rrect_corner_cut(bounds, clipped, row_radii, (corner & 1u) != 0u, is_bottom);
     }
     return max(0.0, area);
 }

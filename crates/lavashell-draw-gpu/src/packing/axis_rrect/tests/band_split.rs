@@ -266,24 +266,24 @@ fn packed_band_strips_set_full_pixel_flag_and_destination_reading_stays_together
         leaf.fill_band(outer_int, inner_int, solid());
         Ok(())
     })?;
-    assert_eq!(packed_int.groups(), [MenuGroup::AxisRounded.group()]);
-    let int_rects: Vec<_> = packed_int.runs[0]
-        .1
-        .iter()
-        .filter(|inst| inst.shape[0] == ShapeKind::Rect.code())
-        .collect();
-    let int_bands: Vec<_> = packed_int.runs[0]
-        .1
-        .iter()
-        .filter(|inst| inst.shape[0] == ShapeKind::AxisBand.code())
-        .collect();
+    assert_eq!(
+        packed_int.groups(),
+        [MenuGroup::Rects.group(), MenuGroup::AxisRounded.group()]
+    );
+    let int_rects = &packed_int.runs[0].1;
+    let int_bands = &packed_int.runs[1].1;
     assert_eq!(int_rects.len(), 4);
     assert!(int_bands.len() >= 4);
-    assert_eq!(
-        int_rects.len() + int_bands.len(),
-        packed_int.runs[0].1.len()
+    assert!(
+        int_rects
+            .iter()
+            .all(|inst| inst.shape[0] == ShapeKind::Rect.code() && inst.shape[2] == 1)
     );
-    assert!(int_rects.iter().all(|inst| inst.shape[2] == 1));
+    assert!(
+        int_bands
+            .iter()
+            .all(|inst| inst.shape[0] == ShapeKind::AxisBand.code())
+    );
 
     let outer_frac = RoundedRect::new(
         PixelRect::from_edges(20.0, 20.0, 220.0, 120.0)?,

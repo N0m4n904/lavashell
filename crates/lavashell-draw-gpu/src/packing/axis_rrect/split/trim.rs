@@ -174,12 +174,12 @@ fn trim_corner(
         match x_side {
             CornerEdge::Low => {
                 edges[0] = trim_edge(narrowed, x_side, cx - dx, [x0, x1], |cut| {
-                    non_empty_rect(x0, y0, cut, y1)
+                    non_empty_rect([x0, y0, cut, y1])
                 })?;
             }
             CornerEdge::High => {
                 edges[2] = trim_edge(narrowed, x_side, cx + dx, [x0, x1], |cut| {
-                    non_empty_rect(cut, y0, x1, y1)
+                    non_empty_rect([cut, y0, x1, y1])
                 })?;
             }
         }
@@ -203,12 +203,12 @@ fn trim_corner(
         match y_side {
             CornerEdge::Low => {
                 edges[1] = trim_edge(narrowed, y_side, cy - dy, [y0, y1], |cut| {
-                    non_empty_rect(x0, y0, x1, cut)
+                    non_empty_rect([x0, y0, x1, cut])
                 })?;
             }
             CornerEdge::High => {
                 edges[3] = trim_edge(narrowed, y_side, cy + dy, [y0, y1], |cut| {
-                    non_empty_rect(x0, cut, x1, y1)
+                    non_empty_rect([x0, cut, x1, y1])
                 })?;
             }
         }

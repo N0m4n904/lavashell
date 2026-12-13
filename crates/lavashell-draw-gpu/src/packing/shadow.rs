@@ -328,24 +328,29 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             && rim_clip.needs == PieceNeeds::default()
             && let Some(geometry) = AxisRrectGeometry::of(&rim.cutout_shape)
         {
-            geometry.record()?
+            geometry
+                .record()?
+                .map(|(axis_record, is_sharp)| (geometry, axis_record, is_sharp))
         } else {
             None
         };
         let region = ClipRegion::rect(rim.bounds);
-        let (shape, needs, dependence) = match axis_eligible {
-            Some((axis_record, is_sharp))
+        let refined_quads;
+        let (shape, needs, dependence, quads) = match axis_eligible {
+            Some((geometry, axis_record, is_sharp))
                 if self.placement_clip_shape_within(op.placement(), region)?
                     == PlacementClipShape::BoxOnly =>
             {
+                refined_quads = geometry.cutout_rim_quads(axis_record, &rim.quads)?;
+                if refined_quads.is_empty() {
+                    return Ok(None);
+                }
                 let packed = self.store_axis_rrect(rim.cutout, axis_record, is_sharp)?;
                 (
                     encoding.axis_cut_shape(packed.at),
-                    rim_clip
-                        .needs
-                        .and(paint)
-                        .and(PieceNeeds::feature(ShaderFeature::AxisRounded)),
+                    paint.and(PieceNeeds::feature(ShaderFeature::AxisRounded)),
                     AxisPlacementDependence::RequiresBoxPlacementClip(region),
+                    refined_quads.as_slice(),
                 )
             }
             eligible => {
@@ -359,18 +364,12 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                     encoding.cut_shape(outline_at),
                     rim_clip.needs.and(paint).and(encoding.cut_needs),
                     dependence,
+                    rim.quads.as_slice(),
                 )
             }
         };
         Ok(self
-            .shape_piece(
-                shape,
-                record,
-                encoding.mask,
-                template.image,
-                &rim.quads,
-                needs,
-            )?
+            .shape_piece(shape, record, encoding.mask, template.image, quads, needs)?
             .map(|piece| piece.with_axis_placement(dependence)))
     }
 
