@@ -95,6 +95,7 @@ impl View {
                 let revision = self.next_tree_revision();
                 self.tree_index.rebuild(&self.nodes, revision);
             }
+            self.routing.invalidate_input_filter_masks();
             return Refresh::LayoutUnchanged;
         }
         self.retained.remove(&stale);

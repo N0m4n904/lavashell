@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::focus::{FocusSource, KeyboardFocus};
+mod event;
+
+use super::focus::KeyboardFocus;
 use super::graft::{ForwardedKeys, FromWindow, GraftBox, GraftFollowers, Reply};
 use super::hover_followers::{FollowedHovers, HoverFollowerHit};
 use super::modal_focus::ModalFocusReturns;
 use super::moving::Moving;
-use super::navigation::FocusDirection;
+use super::navigation::{FocusDirection, InputFilterMasks};
 use super::pointers::Pointer;
 use super::pointers::PointerSample;
 use super::propagation::{Bubble, Delivery};
@@ -16,88 +18,10 @@ use crate::input_method::TextAction;
 use crate::keyboard::{Key, Shortcut};
 use crate::ui::{
     Action, ComposedShortcut, ContextRequest, Gestures, InputKind, InputModifiers, Lines, NodeId,
-    NodeKind, PointerButton, PointerId,
+    NodeKind, PointerId,
 };
+use event::KeyboardKind;
 use std::collections::BTreeMap;
-
-impl InputEvent {
-    #[must_use]
-    pub fn pressed_by(button: PointerButton, at: Point) -> Option<Self> {
-        match button {
-            PointerButton::Primary => Some(Self::Press(at)),
-            PointerButton::Secondary => Some(Self::Context(at)),
-            PointerButton::Tertiary | PointerButton::Other => None,
-        }
-    }
-
-    fn focus_source(&self) -> Option<FocusSource> {
-        match self {
-            Self::Key { .. } | Self::Shortcut(_) | Self::Text(_) => Some(FocusSource::Key),
-            Self::Press(_) | Self::TouchDown(_) | Self::Context(_) => Some(FocusSource::Pointer),
-            Self::Leave
-            | Self::CancelPointer
-            | Self::TouchCancel(_)
-            | Self::WindowFocus(_)
-            | Self::KeyRelease(_)
-            | Self::Modifiers(_)
-            | Self::Move(_)
-            | Self::TouchMove(_)
-            | Self::Release(_)
-            | Self::TouchUp(_)
-            | Self::Scroll { .. } => None,
-        }
-    }
-
-    fn shortcut(&self) -> Option<Shortcut> {
-        match self {
-            Self::Shortcut(shortcut) => Some(*shortcut),
-            Self::Key { key, shift } => Some(Shortcut {
-                shift: *shift,
-                ..Shortcut::key(*key)
-            }),
-            Self::Text(text) => {
-                let mut characters = text.chars();
-                let character = characters.next()?;
-                characters
-                    .next()
-                    .is_none()
-                    .then(|| Shortcut::key(Key::Character(character)))
-            }
-            _ => None,
-        }
-    }
-
-    fn keyboard_kind(&self) -> Option<KeyboardKind> {
-        match self {
-            Self::Key { .. } | Self::Shortcut(_) => Some(KeyboardKind::Key),
-            Self::Text(_) => Some(KeyboardKind::Text),
-            Self::Leave
-            | Self::CancelPointer
-            | Self::WindowFocus(_)
-            | Self::KeyRelease(_)
-            | Self::Modifiers(_)
-            | Self::Context(_)
-            | Self::Move(_)
-            | Self::Press(_)
-            | Self::Release(_)
-            | Self::TouchDown(_)
-            | Self::TouchMove(_)
-            | Self::TouchUp(_)
-            | Self::TouchCancel(_)
-            | Self::Scroll { .. } => None,
-        }
-    }
-
-    fn typed_text(&self) -> Option<&str> {
-        match self {
-            Self::Text(text) => Some(text),
-            Self::Key {
-                key: Key::Space, ..
-            } => Some(" "),
-            _ => None,
-        }
-    }
-}
 
 #[derive(Default)]
 pub(super) struct InputRouting {
@@ -116,6 +40,7 @@ pub(super) struct InputRouting {
     pub cursor_hits: Vec<CursorHit>,
     pub window_regions: Vec<WindowRegionHit>,
     pub painted_hits: Vec<PaintedHit>,
+    pub input_filter_masks: Option<InputFilterMasks>,
     pub moving: Moving,
     pub drag_region_presses: DragRegionPresses,
     pub window_menu_key: WindowMenuKey,
@@ -125,27 +50,16 @@ pub(super) struct InputRouting {
 }
 
 impl InputRouting {
+    pub(super) fn invalidate_input_filter_masks(&mut self) {
+        self.input_filter_masks = None;
+    }
+
     pub(super) fn shut_off_hits_below_modal(&mut self) {
         self.painted_hits.retain(|hit| !hit.shut_off_by_modal());
     }
 
     pub(super) fn takes_focus(&self, node: NodeId) -> bool {
         self.hits.iter().any(|hit| hit.focusable && hit.id == node)
-    }
-}
-
-#[derive(Clone, Copy)]
-enum KeyboardKind {
-    Key,
-    Text,
-}
-
-impl KeyboardKind {
-    const fn input_kind(self) -> InputKind {
-        match self {
-            Self::Key => InputKind::Key,
-            Self::Text => InputKind::Text,
-        }
     }
 }
 

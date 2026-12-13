@@ -12,7 +12,10 @@ impl View {
 
     #[must_use]
     pub fn needs_visual_frame(&self) -> bool {
-        self.needs_compose() || self.needs_slot_update()
+        self.has_slot_or_canvas_updates()
+            || self.has_non_canvas_unframed_changes()
+            || self.motion.rest_due()
+            || self.followers.needs_repaint()
     }
 
     #[must_use]
@@ -20,12 +23,12 @@ impl View {
         self.has_non_canvas_unframed_changes()
             || self.motion.rest_due()
             || self.followers.needs_repaint()
-            || (self.has_slot_or_canvas_updates() && !self.can_update_slots_and_canvases())
+            || (self.has_slot_or_canvas_updates() && !self.slot_and_canvas_update_fits(&[]))
     }
 
     #[must_use]
     pub fn needs_slot_update(&self) -> bool {
-        !self.needs_compose() && self.has_slot_or_canvas_updates()
+        self.has_slot_or_canvas_updates() && !self.needs_compose()
     }
 
     #[must_use]
@@ -61,7 +64,11 @@ impl View {
     ) -> bool {
         !self.has_non_canvas_unframed_changes()
             && !self.motion.rest_due()
-            && !self.followers.shows_culled_children()
+            && self.slot_and_canvas_update_fits(unchanged_scopes)
+    }
+
+    fn slot_and_canvas_update_fits(&self, unchanged_scopes: &[ScopeKey]) -> bool {
+        !self.followers.shows_culled_children()
             && !self.has_non_canvas_read_motion(unchanged_scopes)
             && self.routing.shown_tooltip().is_none()
             && self.can_update_dirty_canvases()
@@ -111,17 +118,17 @@ impl View {
             || self.relayout
             || self.motion_scope.is_dirty()
             || self.scope.is_dirty()
-            || self
-                .tree_index
-                .components()
-                .iter()
-                .any(|&index| self.nodes[index].component_is_dirty())
             || self.failures.layout_retries.iter().any(LayoutRetry::is_due)
             || self.motion.timer_due()
             || !self.editing.sender.is_empty()
             || self.focus_requests.is_pending()
             || self.transitions.exits_ended()
             || self.moving_scroll_holds_shared()
+            || self
+                .tree_index
+                .components()
+                .iter()
+                .any(|&index| self.nodes[index].component_is_dirty())
     }
 
     fn has_unframed_changes(&self) -> bool {

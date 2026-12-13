@@ -218,7 +218,10 @@ impl View {
             self.accessibility.tree.revision += 1;
             self.accessibility.grafts.clear();
             if self.tree_index.semantics_providers().is_empty() {
-                self.accessibility.metadata.clear();
+                if !self.accessibility.metadata.is_empty() {
+                    self.accessibility.metadata.clear();
+                    self.routing.invalidate_input_filter_masks();
+                }
                 self.accessibility.scope.forget(Phase::Paint);
             }
         }
@@ -280,10 +283,14 @@ impl View {
             return;
         }
         if self.tree_index.semantics_providers().is_empty() {
-            self.accessibility.metadata.clear();
+            if !self.accessibility.metadata.is_empty() {
+                self.accessibility.metadata.clear();
+                self.routing.invalidate_input_filter_masks();
+            }
             self.accessibility.scope.forget(Phase::Paint);
             return;
         }
+        self.routing.invalidate_input_filter_masks();
         let scope = self.accessibility.scope.clone();
         self.accessibility.metadata.clear();
         let nodes = &self.nodes;

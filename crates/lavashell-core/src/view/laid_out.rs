@@ -46,6 +46,7 @@ impl LaidOutTree {
         std::mem::swap(&mut self.layout, &mut view.layout);
         std::mem::swap(&mut self.parents, &mut view.parents);
         std::mem::swap(&mut self.index, &mut view.tree_index);
+        view.routing.invalidate_input_filter_masks();
     }
 
     pub fn subtree(&self, index: usize, skipped: impl Fn(NodeId) -> bool) -> Self {

@@ -16,10 +16,14 @@ struct Told {
 
 impl View {
     pub(in crate::view) fn follow_grafts(&mut self) {
+        if self.tree_index.grafts().is_empty() && self.routing.graft_followers.0.is_empty() {
+            return;
+        }
         let focused = self.focused_graft_node();
         let mut earlier = std::mem::take(&mut self.routing.graft_followers.0);
         let mut events = Vec::new();
-        for (index, node) in self.nodes.iter().enumerate() {
+        for &index in self.tree_index.grafts() {
+            let node = &self.nodes[index];
             let NodeKind::Graft { input, .. } = &node.kind else {
                 continue;
             };

@@ -129,6 +129,7 @@ impl View {
             ..
         } = measuring;
         self.layout = layout;
+        self.routing.invalidate_input_filter_masks();
         self.place();
         self.stats.reused_layouts += reused;
         self.record_layouts(components);

@@ -18,6 +18,32 @@ pub(super) enum FocusDirection {
     Backward,
 }
 
+pub(super) struct InputFilterMasks {
+    disabled: Vec<bool>,
+    modal: Option<Vec<bool>>,
+    beneath_pointer_stops: Option<Vec<bool>>,
+}
+
+impl InputFilterMasks {
+    fn allows(&self, index: usize, hit: &PaintedHit) -> bool {
+        if self.disabled[index] {
+            return false;
+        }
+        if hit.shut_off_by_modal() && self.modal.as_ref().is_some_and(|inside| !inside[index]) {
+            return false;
+        }
+        if hit.found_by_position_alone()
+            && self
+                .beneath_pointer_stops
+                .as_ref()
+                .is_some_and(|beneath| beneath[index])
+        {
+            return false;
+        }
+        true
+    }
+}
+
 impl View {
     pub(super) fn recover_focus(&mut self, previous: &LaidOutTree) {
         let recovered = self.routing.focus.node().and_then(|id| {
@@ -153,6 +179,14 @@ impl View {
         Some(inside)
     }
 
+    fn build_input_filter_masks(&self) -> InputFilterMasks {
+        InputFilterMasks {
+            disabled: self.disabled_mask(),
+            modal: self.modal_mask(),
+            beneath_pointer_stops: self.beneath_pointer_stops_mask(),
+        }
+    }
+
     pub(super) fn filter_input_hits(&mut self) {
         self.routing.hits.clear();
         self.routing.tooltips.clear();
@@ -164,24 +198,16 @@ impl View {
         if self.routing.painted_hits.is_empty() {
             return;
         }
-        let disabled = self.disabled_mask();
-        let modal = self.modal_mask();
-        let beneath_pointer_stops = self.beneath_pointer_stops_mask();
+        let masks = self
+            .routing
+            .input_filter_masks
+            .take()
+            .unwrap_or_else(|| self.build_input_filter_masks());
         let shown = self.routing.painted_hits.iter().filter(|hit| {
             let Some(index) = self.tree_index.index_of(hit.id()) else {
                 return false;
             };
-            if disabled[index] {
-                return false;
-            }
-            if hit.shut_off_by_modal() && modal.as_ref().is_some_and(|inside| !inside[index]) {
-                return false;
-            }
-            if hit.found_by_position_alone()
-                && beneath_pointer_stops
-                    .as_ref()
-                    .is_some_and(|beneath| beneath[index])
-            {
+            if !masks.allows(index, hit) {
                 return false;
             }
             let area = hit.area();
@@ -241,6 +267,7 @@ impl View {
                 PaintedHit::Graft(_) => {}
             }
         }
+        self.routing.input_filter_masks = Some(masks);
     }
 
     pub(super) fn scroll_key(&mut self, index: usize, shortcut: Shortcut) -> bool {

@@ -50,6 +50,9 @@ impl GraftBox {
 
 impl View {
     pub(in crate::view) fn graft_boxes_after_paint(&mut self) -> Vec<GraftBox> {
+        if self.tree_index.grafts().is_empty() {
+            return Vec::new();
+        }
         let painted: Vec<GraftBox> = (self.routing.painted_hits.iter())
             .filter_map(|hit| match hit {
                 PaintedHit::Graft(graft) => Some(graft.clone()),
