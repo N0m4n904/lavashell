@@ -2,6 +2,7 @@
 use crate::fast_hash::FastHashBuilder;
 use std::borrow::Borrow;
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::hash::Hash;
 use std::mem;
 
@@ -51,45 +52,21 @@ impl<Key: Eq + Hash, Value> FrameCache<Key, Value> {
         self.this_frame.extend([(key, value)]);
     }
 
-    pub fn get_or_insert_by<Lookup: Hash + Eq + ?Sized>(
-        &mut self,
-        lookup: &Lookup,
-        to_key: impl FnOnce() -> Key,
-        make: impl FnOnce() -> Value,
-    ) -> &Value
-    where
-        Key: Borrow<Lookup>,
-    {
-        if !self.promote_to_this_frame(lookup) {
-            return self.this_frame.entry(to_key()).or_insert_with(make);
-        }
-        &self.this_frame[lookup]
-    }
-
     pub fn get_or_try_insert_with<Error>(
         &mut self,
         key: Key,
         make: impl FnOnce(&Key) -> Result<Value, Error>,
     ) -> Result<&Value, Error> {
-        if !self.promote_to_this_frame(&key) {
-            let value = make(&key)?;
-            return Ok(self.this_frame.entry(key).or_insert(value));
+        match self.this_frame.entry(key) {
+            Entry::Occupied(entry) => Ok(entry.into_mut()),
+            Entry::Vacant(entry) => {
+                let value = self
+                    .last_frame
+                    .remove(entry.key())
+                    .map_or_else(|| make(entry.key()), Ok)?;
+                Ok(entry.insert(value))
+            }
         }
-        Ok(&self.this_frame[&key])
-    }
-
-    fn promote_to_this_frame<Lookup: Hash + Eq + ?Sized>(&mut self, lookup: &Lookup) -> bool
-    where
-        Key: Borrow<Lookup>,
-    {
-        if self.this_frame.contains_key(lookup) {
-            return true;
-        }
-        if let Some((key, value)) = self.last_frame.remove_entry(lookup) {
-            self.this_frame.extend([(key, value)]);
-            return true;
-        }
-        false
     }
 }
 
