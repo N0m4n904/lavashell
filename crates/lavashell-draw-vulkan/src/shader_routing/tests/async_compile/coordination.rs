@@ -74,8 +74,30 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
     let rects_key = shape_key(MenuGroup::Rects.group(), TargetFormat::Rgba16F);
     let clipped_key = shape_key(MenuGroup::Clipped.group(), TargetFormat::Rgba16F);
     let mut target = create_render_target(&device, SIDE_EXTENT)?;
+    awaited(&mut backend, &mut target, &clipped_plan)?;
+    assert!(backend.resources.pipelines.is_built(clipped_key));
+    assert!(!backend.resources.pipelines.is_built(full_key));
+    assert!(!backend.resources.pipelines.is_built(rects_key));
+    assert!(
+        backend
+            .resources
+            .routing
+            .compiler
+            .as_ref()
+            .is_some_and(|compiler| !compiler.has_in_flight())
+    );
+    let mut initial = take_probe_requests(&probe_rx)?;
+    for _ in 0..PACE_SAMPLES {
+        if !initial.is_empty() {
+            break;
+        }
+        awaited(&mut backend, &mut target, &clipped_plan)?;
+        initial = take_probe_requests(&probe_rx)?;
+    }
+    assert!(matches!(initial.as_slice(), [ProbeRequest::Tick { .. }]));
+
     awaited(&mut backend, &mut target, &rect_plan)?;
-    assert!(backend.resources.pipelines.is_built(rects_key));
+    assert!(!backend.resources.pipelines.is_built(rects_key));
     assert!(!backend.resources.pipelines.is_built(full_key));
     assert!(
         backend
@@ -83,45 +105,12 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
             .routing
             .compiler
             .as_ref()
-            .is_some_and(|compiler| compiler.is_in_flight(full_key))
+            .is_some_and(|compiler| compiler.is_in_flight(rects_key))
     );
     assert!(take_probe_requests(&probe_rx)?.is_empty());
 
-    drive_until_compiled(&mut backend, &[full_key], |backend| {
-        awaited(backend, &mut target, &rect_plan)
-    })?;
-    assert!(
-        backend
-            .resources
-            .routing
-            .compiler
-            .as_ref()
-            .is_some_and(|compiler| !compiler.has_in_flight())
-    );
-    let mut resumed = take_probe_requests(&probe_rx)?;
-    for _ in 0..PACE_SAMPLES {
-        if !resumed.is_empty() {
-            break;
-        }
-        awaited(&mut backend, &mut target, &rect_plan)?;
-        resumed = take_probe_requests(&probe_rx)?;
-    }
-    assert!(matches!(resumed.as_slice(), [ProbeRequest::Tick { .. }]));
-
-    awaited(&mut backend, &mut target, &clipped_plan)?;
-    assert!(!backend.resources.pipelines.is_built(clipped_key));
-    assert!(
-        backend
-            .resources
-            .routing
-            .compiler
-            .as_ref()
-            .is_some_and(|compiler| compiler.is_in_flight(clipped_key))
-    );
-    assert!(take_probe_requests(&probe_rx)?.is_empty());
-
-    drive_until_compiled(&mut backend, &[clipped_key], |backend| {
-        awaited(backend, &mut target, &rect_plan)
+    drive_until_compiled(&mut backend, &[rects_key], |backend| {
+        awaited(backend, &mut target, &clipped_plan)
     })?;
     assert!(
         backend
@@ -137,7 +126,7 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
         if !resumed.is_empty() {
             break;
         }
-        awaited(&mut backend, &mut target, &rect_plan)?;
+        awaited(&mut backend, &mut target, &clipped_plan)?;
         resumed = take_probe_requests(&probe_rx)?;
     }
     backend.retire_surface(target.key());
@@ -358,9 +347,7 @@ fn caller_whole_frame_timings_exclude_internal_calibration_span() -> Result<(), 
     }
 
     let full_key = shape_key(ShaderGroup::full(), TargetFormat::Rgba16F);
-    drive_until_compiled(&mut backend, &[full_key], |backend| {
-        awaited(backend, &mut target, &timed_plan)
-    })?;
+    assert!(!backend.resources.pipelines.is_built(full_key));
     let mut ticks = take_probe_requests(&probe_rx)?;
     for _ in 0..PACE_SAMPLES {
         if !ticks.is_empty() {

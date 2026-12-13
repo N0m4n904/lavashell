@@ -13,8 +13,8 @@ use crate::tests::simulated::{HostMessage, HostState, HostWindow, NativeWindow, 
 use lavashell_actor::{Merge, MergeEffect, mailbox};
 use lavashell_core::FlagSet;
 use lavashell_core::frame::{PresentationFlag, PresentationFlags};
-use lavashell_core::geometry::{ScaledViewport, Viewport};
-use lavashell_core::prelude::{Density, FrameTime, PixelScale};
+use lavashell_core::geometry::{ScaledViewport, Size, Viewport};
+use lavashell_core::prelude::{Density, DpExt, FrameTime, PixelScale};
 use lavashell_core::surface::{SurfaceId, SurfaceState};
 use lavashell_platform::{
     DisplayFrameTiming, OutputId, PlatformRequest, PresentFrame, PresentationFeedback,
@@ -37,17 +37,30 @@ impl Merge for Attachment {
     }
 }
 
-fn present(control: &mut NativeWindow) {
-    let state = SurfaceState::default();
-    control.before_present(&PresentFrame {
+fn frame(viewport: Viewport, state: &SurfaceState) -> PresentFrame<'_> {
+    PresentFrame {
         time: FrameTime::default(),
         scaled_viewport: ScaledViewport {
-            viewport: Viewport::default(),
+            viewport,
             scale: PixelScale::SQUARE,
         },
         present_at: None,
-        state: &state,
-    });
+        state,
+    }
+}
+
+fn sized_viewport() -> Viewport {
+    Viewport::new(Size::new(SIDE.dp(), SIDE.dp()), Density::ONE)
+}
+
+fn prepare(control: &mut NativeWindow, viewport: Viewport) {
+    let state = SurfaceState::default();
+    let Ok(()) = control.prepare(&frame(viewport, &state));
+}
+
+fn present(control: &mut NativeWindow, viewport: Viewport) {
+    let state = SurfaceState::default();
+    control.before_present(&frame(viewport, &state));
 }
 
 #[test]
@@ -80,7 +93,7 @@ fn a_display_frame_requested_by_no_shown_surface_makes_nothing_ready() -> Result
 }
 
 #[test]
-fn only_the_window_on_the_main_screen_requests_display_frames_and_only_as_it_presents()
+fn only_the_window_on_the_main_screen_requests_display_frames_and_only_as_it_prepares_a_non_empty_frame()
 -> Result<(), TestError> {
     let (requests, mut requested) =
         display_frame_requests().map_err(TestError::CreateRequestEvent)?;
@@ -134,7 +147,25 @@ fn only_the_window_on_the_main_screen_requests_display_frames_and_only_as_it_pre
         NextFrameCallback::Unneeded
     );
     for (_surface, control) in &mut controls {
-        present(control);
+        present(control, sized_viewport());
+    }
+    assert_eq!(
+        requested
+            .take_woken()
+            .map_err(TestError::ReadRequestEvent)?,
+        NextFrameCallback::Unneeded
+    );
+    for (_surface, control) in &mut controls {
+        prepare(control, Viewport::default());
+    }
+    assert_eq!(
+        requested
+            .take_woken()
+            .map_err(TestError::ReadRequestEvent)?,
+        NextFrameCallback::Unneeded
+    );
+    for (_surface, control) in &mut controls {
+        prepare(control, sized_viewport());
     }
     assert_eq!(
         requested

@@ -311,27 +311,16 @@ pub(crate) fn fall_back_unbuilt_specialized(
             if pipelines.is_built(key) {
                 continue;
             }
-            let built_fallback = MenuGroup::smallest_serving(group.features(), |menu| {
+            if let Some(fallback) = MenuGroup::smallest_serving(group.features(), |menu| {
                 pipelines.is_built(PipelineKey::Draw(
                     brushing,
                     run.route,
                     menu.group(),
                     target_format,
                 ))
-            });
-            match built_fallback {
-                Some(fallback) => {
-                    run.shading = Shading::Built(brushing, fallback.group());
-                    missing.push(key);
-                }
-                None => {
-                    missing.push(PipelineKey::Draw(
-                        brushing,
-                        run.route,
-                        ShaderGroup::full(),
-                        target_format,
-                    ));
-                }
+            }) {
+                run.shading = Shading::Built(brushing, fallback.group());
+                missing.push(key);
             }
         }
     }

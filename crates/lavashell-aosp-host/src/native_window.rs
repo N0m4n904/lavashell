@@ -131,9 +131,15 @@ impl<P: NativeApi> SurfaceControl for NativeWindow<P> {
         }
     }
 
-    fn before_present(&mut self, _frame: &PresentFrame) {
-        if let Some(display_frame) = &self.display_frame {
+    fn prepare(&mut self, frame: &PresentFrame) -> Result<(), Self::Error> {
+        if let Some(display_frame) = &self.display_frame
+            && frame
+                .scaled_viewport
+                .buffer_size()
+                .is_ok_and(|size| size.width > 0 && size.height > 0)
+        {
             display_frame.request();
         }
+        Ok(())
     }
 }

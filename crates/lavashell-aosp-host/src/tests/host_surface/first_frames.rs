@@ -146,6 +146,7 @@ impl SurfaceRenderer<NativeWindow, VulkanWindow, AospStreams> for DrawingRendere
     ) -> Result<Drawn, DrawingError> {
         let attached = (self.attached.get_mut(&surface)).ok_or(DrawingError::NoWindow(surface))?;
         attached.drawn_at = Some(frame.scaled_viewport);
+        let Ok(()) = attached.window.prepare(&frame);
         attached.window.before_present(&frame);
         let drawn = DrawnInto {
             control: attached.window.clone(),

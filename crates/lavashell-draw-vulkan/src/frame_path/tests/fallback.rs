@@ -68,23 +68,19 @@ fn assert_falls_back(
     Ok(())
 }
 
-fn assert_keeps_specialized_and_warms_full(
+fn assert_keeps_specialized(
     pipelines: &Pipelines,
     run: (Brushing, BlendRoute, TargetFormat),
     requested: MenuGroup,
 ) -> Result<(), DeviceTestFailure> {
-    let (brushing, route, format) = run;
     let (shading, missing) = resolve_run(run, requested, pipelines)?;
-    assert_eq!(shading, Shading::Built(brushing, requested.group()));
-    assert_eq!(
-        missing,
-        vec![draw_key(brushing, route, ShaderGroup::full(), format)]
-    );
+    assert_eq!(shading, Shading::Built(run.0, requested.group()));
+    assert_eq!(missing, Vec::<PipelineKey>::new());
     Ok(())
 }
 
 #[test]
-fn unbuilt_specialized_run_uses_smallest_built_superset_or_keeps_specialized_and_warms_full()
+fn unbuilt_specialized_run_uses_smallest_built_superset_or_keeps_specialized()
 -> Result<(), DeviceTestFailure> {
     let device = open_test_device()?;
     let mut pipelines = Pipelines::new(
@@ -94,7 +90,7 @@ fn unbuilt_specialized_run_uses_smallest_built_superset_or_keeps_specialized_and
     let f16 = TargetFormat::Rgba16F;
     let shape_f16 = (Brushing::Shape, SHAPE_ROUTE, f16);
 
-    assert_keeps_specialized_and_warms_full(&pipelines, shape_f16, MenuGroup::RectGradients)?;
+    assert_keeps_specialized(&pipelines, shape_f16, MenuGroup::RectGradients)?;
 
     pipelines.prepare([
         shape_key(ShaderGroup::full(), f16),
@@ -145,17 +141,17 @@ fn unbuilt_specialized_run_uses_smallest_built_superset_or_keeps_specialized_and
     );
     assert_eq!(missing, Vec::<PipelineKey>::new());
 
-    assert_keeps_specialized_and_warms_full(
+    assert_keeps_specialized(
         &pipelines,
         (Brushing::Shape, SHAPE_ROUTE, TargetFormat::Rgba8Srgb),
         MenuGroup::RectGradients,
     )?;
-    assert_keeps_specialized_and_warms_full(
+    assert_keeps_specialized(
         &pipelines,
         (Brushing::Glyph, SHAPE_ROUTE, f16),
         MenuGroup::AxisRounded,
     )?;
-    assert_keeps_specialized_and_warms_full(
+    assert_keeps_specialized(
         &pipelines,
         (Brushing::Shape, BlendRoute::Overwrite, f16),
         MenuGroup::AxisRounded,
