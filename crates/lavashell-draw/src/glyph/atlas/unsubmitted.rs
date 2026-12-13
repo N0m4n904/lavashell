@@ -89,7 +89,9 @@ impl GlyphAtlas {
     }
 
     pub(super) fn undo_unsubmitted_changes(&mut self) {
+        let mut changed_formats = Vec::new();
         for (format, before) in self.unsubmitted.pages.drain() {
+            changed_formats.push(format);
             match before {
                 Some(before) => self.pages.extend([(format, before)]),
                 None => drop(self.pages.remove(&format)),
@@ -101,9 +103,11 @@ impl GlyphAtlas {
                 .get_mut(resident_index)
                 .and_then(Option::as_mut)
             {
+                let format = entry.mask.slot.format;
+                changed_formats.push(format);
                 let current_order = entry.mask.use_order();
                 entry.mask.last_used = previous_last_used;
-                if let Some(by_use) = self.by_last_use.get_mut(&entry.mask.slot.format)
+                if let Some(by_use) = self.by_last_use.get_mut(&format)
                     && let Some(cell) = by_use.remove(&current_order)
                 {
                     by_use.extend([(entry.mask.use_order(), cell)]);
@@ -113,19 +117,24 @@ impl GlyphAtlas {
         for (key, before) in self.unsubmitted.slots.drain() {
             if let Some(changed_index) = self.slots.remove(&key) {
                 if let Some(changed) = self.residents.get_mut(changed_index).and_then(Option::take)
-                    && let Some(by_use) = self.by_last_use.get_mut(&changed.mask.slot.format)
                 {
-                    assert!(by_use.remove(&changed.mask.use_order()).is_some());
+                    let format = changed.mask.slot.format;
+                    changed_formats.push(format);
+                    if let Some(by_use) = self.by_last_use.get_mut(&format) {
+                        assert!(by_use.remove(&changed.mask.use_order()).is_some());
+                    }
                 }
                 self.free_residents.push(changed_index);
             }
             if let Some(evicted) = before {
+                let format = evicted.mask.slot.format;
+                changed_formats.push(format);
                 let used = UsedCell {
                     resident: evicted.index,
                     room: evicted.mask.room,
                 };
                 self.by_last_use
-                    .entry(evicted.mask.slot.format)
+                    .entry(format)
                     .or_default()
                     .extend([(evicted.mask.use_order(), used)]);
                 self.residents[evicted.index] = Some(ResidentEntry {
@@ -137,5 +146,8 @@ impl GlyphAtlas {
             }
         }
         self.unsubmitted.freed_on_commit.clear();
+        for format in changed_formats {
+            self.mark_format_changed(format);
+        }
     }
 }

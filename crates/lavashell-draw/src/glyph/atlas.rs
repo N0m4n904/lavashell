@@ -18,6 +18,7 @@ mod working_set;
 pub use optional_masks::{OptionalAtlasPlacement, OptionalMaskCadence};
 pub use residents::ResidentHandle;
 
+use consolidation::{ConsolidationCheck, FrameTouches};
 use optional_masks::SeenOptionalMasks;
 use pages::{Cell, FormatPages};
 use residents::{ResidentEntry, ResidentMask, UseOrder, UsedCell};
@@ -92,6 +93,10 @@ pub struct GlyphAtlas {
     next_resident_version: u64,
     by_last_use: HashMap<AtlasFormat, BTreeMap<UseOrder, UsedCell>>,
     consolidated_side: HashMap<AtlasFormat, u32>,
+    format_generation: HashMap<AtlasFormat, u64>,
+    consolidation_checks: HashMap<AtlasFormat, ConsolidationCheck>,
+    current_frame_touches: HashMap<AtlasFormat, FrameTouches>,
+    last_frame_touches: HashMap<AtlasFormat, FrameTouches>,
     kept_pages: HashMap<AtlasFormat, Vec<bool>>,
     seen_optional_masks: SeenOptionalMasks,
     unsubmitted: UnsubmittedChanges,
@@ -140,6 +145,10 @@ impl GlyphAtlas {
             next_resident_version: 0,
             by_last_use: HashMap::new(),
             consolidated_side: HashMap::new(),
+            format_generation: HashMap::new(),
+            consolidation_checks: HashMap::new(),
+            current_frame_touches: HashMap::new(),
+            last_frame_touches: HashMap::new(),
             kept_pages: HashMap::new(),
             seen_optional_masks: SeenOptionalMasks::default(),
             unsubmitted: UnsubmittedChanges::default(),
@@ -166,6 +175,7 @@ impl GlyphAtlas {
 
     pub fn start_frame(&mut self, host: &dyn GlyphAtlasHost) {
         self.undo_unsubmitted_changes();
+        self.current_frame_touches.clear();
         self.seen_optional_masks.discard_current_frame();
         self.trim_trailing_free_residents();
         self.frames = host.frames_in_flight();
@@ -181,12 +191,18 @@ impl GlyphAtlas {
     pub fn commit_frame(&mut self) {
         self.unsubmitted.commit_into(&mut self.free_residents);
         self.seen_optional_masks.commit_frame();
+        self.last_frame_touches.clear();
+        std::mem::swap(
+            &mut self.last_frame_touches,
+            &mut self.current_frame_touches,
+        );
         self.last_submitted = Some(self.frames.drawing());
         self.drop_pages_outside_the_working_set();
         self.trim_trailing_free_residents();
         for format in AtlasFormat::ALL {
             if self.page_count(format) <= 1 {
                 self.consolidated_side.retain(|&kept, _| kept != format);
+                self.consolidation_checks.retain(|&kept, _| kept != format);
             }
         }
     }
@@ -255,10 +271,15 @@ impl GlyphAtlas {
         if let Some(spare_memory_bytes) = &mut self.spare_memory_bytes {
             *spare_memory_bytes -= page_bytes(side, format);
         }
+        self.mark_format_changed(format);
         self.pages
             .entry(format)
             .or_default()
             .new_page(side, width, height)
+    }
+
+    pub(super) fn mark_format_changed(&mut self, format: AtlasFormat) {
+        *self.format_generation.entry(format).or_insert(0) += 1;
     }
 
     fn allocate_resident_index(&mut self) -> usize {
@@ -310,6 +331,7 @@ impl GlyphAtlas {
         )]);
         self.unsubmitted.record_placement(&key);
         self.slots.extend([(key, resident_index)]);
+        self.mark_format_changed(format);
         slot
     }
 

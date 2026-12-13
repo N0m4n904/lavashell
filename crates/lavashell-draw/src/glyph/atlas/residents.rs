@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{AtlasFormat, AtlasMaskKey, AtlasSlot, Cell, GlyphAtlas, UnsubmittedChanges};
+use super::working_set::in_working_set_at;
+use super::{AtlasFormat, AtlasMaskKey, AtlasSlot, Cell, GlyphAtlas};
 use std::ops::Bound;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -47,20 +48,27 @@ impl ResidentMask {
     }
 }
 
-fn touch_resident_entry(
-    entry: &mut ResidentEntry,
-    index: usize,
-    drawing: u64,
-    unsubmitted: &mut UnsubmittedChanges,
-) -> AtlasSlot {
-    if entry.mask.last_used != drawing {
-        unsubmitted.record_touch(index, entry.mask.last_used);
-        entry.mask.last_used = drawing;
-    }
-    entry.mask.slot
-}
-
 impl GlyphAtlas {
+    fn touch_resident_at(&mut self, index: usize) -> Option<(u64, AtlasSlot)> {
+        let entry = self.residents.get_mut(index)?.as_mut()?;
+        let drawing = self.frames.drawing();
+        if entry.mask.last_used != drawing {
+            let previous = entry.mask.last_used;
+            self.unsubmitted.record_touch(index, previous);
+            entry.mask.last_used = drawing;
+            let touches = self
+                .current_frame_touches
+                .entry(entry.mask.slot.format)
+                .or_default();
+            if in_working_set_at(self.frames, self.last_submitted, previous) {
+                touches.working_set += 1;
+            } else {
+                touches.woke_idle = true;
+            }
+        }
+        Some((entry.version, entry.mask.slot))
+    }
+
     pub fn resident_mask(&mut self, key: &AtlasMaskKey) -> Option<AtlasSlot> {
         self.resident_mask_handle(key).map(|(_, slot)| slot)
     }
@@ -70,28 +78,16 @@ impl GlyphAtlas {
         key: &AtlasMaskKey,
     ) -> Option<(ResidentHandle, AtlasSlot)> {
         let index = *self.slots.get(key)?;
-        let entry = self.residents.get_mut(index)?.as_mut()?;
-        let slot = touch_resident_entry(entry, index, self.frames.drawing(), &mut self.unsubmitted);
-        Some((
-            ResidentHandle {
-                index,
-                version: entry.version,
-            },
-            slot,
-        ))
+        let (version, slot) = self.touch_resident_at(index)?;
+        Some((ResidentHandle { index, version }, slot))
     }
 
     pub fn touch_resident(&mut self, handle: ResidentHandle) -> Option<AtlasSlot> {
-        let entry = self.residents.get_mut(handle.index)?.as_mut()?;
-        if entry.version != handle.version {
+        let version = self.residents.get(handle.index)?.as_ref()?.version;
+        if version != handle.version {
             return None;
         }
-        Some(touch_resident_entry(
-            entry,
-            handle.index,
-            self.frames.drawing(),
-            &mut self.unsubmitted,
-        ))
+        self.touch_resident_at(handle.index).map(|(_, slot)| slot)
     }
 
     pub(super) fn find_idle_resident(
@@ -153,6 +149,7 @@ impl GlyphAtlas {
         let resident = entry.mask;
         self.unsubmitted
             .record_eviction(entry.key, resident_index, entry.version, resident);
+        self.mark_format_changed(format);
         Some(Cell {
             page: resident.slot.page,
             page_side: resident.slot.page_side,

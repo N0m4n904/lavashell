@@ -203,7 +203,7 @@ impl FormatPages {
         }
     }
 
-    pub(super) fn keep_only(&mut self, kept: impl Fn(usize) -> bool) {
+    pub(super) fn keep_only(&mut self, kept: impl Fn(usize) -> bool) -> bool {
         let mut dropped = false;
         for (index, page) in self.pages.iter_mut().enumerate() {
             if page.is_some() && !kept(index) {
@@ -212,7 +212,7 @@ impl FormatPages {
             }
         }
         if !dropped {
-            return;
+            return false;
         }
         while self.pages.last().is_some_and(Option::is_none) {
             drop(self.pages.pop());
@@ -222,5 +222,6 @@ impl FormatPages {
         self.shelves_by_room
             .retain(|room| on_a_kept_page(room.page));
         self.pages_by_room.retain(|room| on_a_kept_page(room.page));
+        true
     }
 }

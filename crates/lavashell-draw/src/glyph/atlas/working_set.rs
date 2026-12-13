@@ -46,13 +46,19 @@ impl GlyphAtlas {
                 }
             }
         }
+        let mut dropped_formats = Vec::new();
         for (&format, pages) in &mut self.pages {
             let marks = self.kept_pages.get(&format);
-            pages.keep_only(|page| {
+            if pages.keep_only(|page| {
                 marks
                     .and_then(|marks| marks.get(page))
                     .is_some_and(|&kept| kept)
-            });
+            }) {
+                dropped_formats.push(format);
+            }
+        }
+        for format in dropped_formats {
+            self.mark_format_changed(format);
         }
         self.remove_residents_without_live_pages();
         let pages = &self.pages;
@@ -106,6 +112,10 @@ impl GlyphAtlas {
     }
 }
 
-fn in_working_set_at(frames: FramesInFlight, last_submitted: Option<u64>, last_used: u64) -> bool {
+pub(super) fn in_working_set_at(
+    frames: FramesInFlight,
+    last_submitted: Option<u64>,
+    last_used: u64,
+) -> bool {
     frames.may_still_read(last_used) || last_submitted == Some(last_used)
 }

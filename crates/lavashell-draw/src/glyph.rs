@@ -15,6 +15,7 @@ mod atlas;
 mod drawing;
 mod mask_keys;
 mod outline_mask;
+mod path_raster;
 mod ramp_mask;
 
 pub use atlas::{
@@ -109,7 +110,7 @@ enum_with_values! {
 }
 
 impl GlyphMaskKind {
-    const fn columns_per_pixel(self) -> u32 {
+    const fn columns_per_pixel(self) -> u8 {
         match self {
             Self::Aliased | Self::Grayscale => 1,
             Self::SubpixelRgb | Self::SubpixelBgr => 3,

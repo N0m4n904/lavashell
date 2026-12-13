@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::atlas::AtlasFormat;
+use super::path_raster::rasterize_path_rows;
 use super::ramp_mask::RampMaskKey;
 use super::{GlyphMask, GlyphMaskKey, GlyphMaskPixels, coverage_byte};
 use crate::DrawError;
 use crate::color::{SRGB_LINEAR_SLOPE, WorkingColor, nearest_f16_bits};
-use crate::coverage::PixelCoverage;
 use crate::fast_hash::FastHasher;
 use crate::geometry::{
     AffineTransform, PixelExtent, PixelRect, pixel_at_or_above, pixel_at_or_below,
@@ -312,13 +312,12 @@ impl PathMaskSpec {
         let Some(local) = PathShape::of_segments(shifted, self.key.rule)? else {
             return Ok(None);
         };
-        let coverage = PixelCoverage::of_path(&local);
         let pixels = match self.key.precision {
             MaskPrecision::Unorm8 => {
-                GlyphMaskPixels::R8(sample_coverage(self.extent, &coverage, coverage_byte)?)
+                GlyphMaskPixels::R8(sample_coverage(self.extent, &local, coverage_byte)?)
             }
             MaskPrecision::Float16 => {
-                GlyphMaskPixels::R16F(sample_coverage(self.extent, &coverage, |value| {
+                GlyphMaskPixels::R16F(sample_coverage(self.extent, &local, |value| {
                     Ok(nearest_f16_bits(value))
                 })?)
             }
@@ -329,16 +328,16 @@ impl PathMaskSpec {
 
 fn sample_coverage<T>(
     extent: PixelExtent,
-    coverage: &PixelCoverage,
+    path: &PathShape,
     mut encode: impl FnMut(f64) -> Result<T, DrawError>,
 ) -> Result<Vec<T>, DrawError> {
     let mut texels = Vec::with_capacity(extent.pixel_count());
-    for row_at in 0..extent.height() {
-        let row = coverage.row(row_at);
-        for column_at in 0..extent.width() {
-            texels.push(encode(row.at(column_at))?);
+    rasterize_path_rows(path, extent.width(), extent.height(), |row| {
+        for &value in row {
+            texels.push(encode(value)?);
         }
-    }
+        Ok(())
+    })?;
     Ok(texels)
 }
 

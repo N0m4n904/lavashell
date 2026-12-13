@@ -158,18 +158,6 @@ pub struct PixelCoverage {
 }
 
 impl PixelCoverage {
-    pub(crate) fn of_path(path: &PathShape) -> Self {
-        let region = CoverageRegion::path(path, ClipSide::Inside);
-        Self::new(
-            vec![region],
-            None,
-            None,
-            None,
-            Placement::ROOT,
-            &ShapeArena::default(),
-        )
-    }
-
     #[must_use]
     pub fn new(
         mut regions: Vec<CoverageRegion>,

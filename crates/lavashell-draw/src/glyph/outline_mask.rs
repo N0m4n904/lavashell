@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::path_raster::rasterize_path_rows;
 use super::{GlyphMask, GlyphMaskKind, GlyphMaskPixels, coverage_byte};
 use crate::DrawError;
-use crate::coverage::{CoverageRow, PixelCoverage, inside_spans};
+use crate::coverage::inside_spans;
 use crate::geometry::{AffineTransform, PixelExtent, pixel_at_or_above, pixel_at_or_below};
 use crate::path::{FillRule, FlatSegment, PathData, flatten_path};
+use crate::scalar::widen_u32_to_usize;
 use crate::shape::PathShape;
 use std::sync::Arc;
 
@@ -39,20 +41,15 @@ impl GlyphMask {
         let Some(local) = PathShape::of_segments(local, rule)? else {
             return Ok(None);
         };
-        let coverage = PixelCoverage::of_path(&local);
         let pixels = match kind {
             GlyphMaskKind::Aliased => GlyphMaskPixels::R8(centres_inside(extent, &local, rule)),
-            GlyphMaskKind::Grayscale => {
-                GlyphMaskPixels::R8(sample(extent, &coverage, |row, x| {
-                    coverage_byte(row.at(x))
-                })?)
-            }
+            GlyphMaskKind::Grayscale => GlyphMaskPixels::R8(grayscale(extent, &local)?),
             GlyphMaskKind::SubpixelRgb => {
-                GlyphMaskPixels::Rgba8(subpixels(extent, &coverage, columns, |thirds| thirds)?)
+                GlyphMaskPixels::Rgba8(subpixels(extent, &local, columns, |thirds| thirds)?)
             }
             GlyphMaskKind::SubpixelBgr => GlyphMaskPixels::Rgba8(subpixels(
                 extent,
-                &coverage,
+                &local,
                 columns,
                 |[left, middle, right]| [right, middle, left],
             )?),
@@ -61,18 +58,15 @@ impl GlyphMask {
     }
 }
 
-fn sample<P>(
-    extent: PixelExtent,
-    coverage: &PixelCoverage,
-    pixel: impl Fn(&CoverageRow<'_>, u32) -> Result<P, DrawError>,
-) -> Result<Vec<P>, DrawError> {
-    let pixel = &pixel;
-    (0..extent.height())
-        .flat_map(|y| {
-            let row = coverage.row(y);
-            (0..extent.width()).map(move |x| pixel(&row, x))
-        })
-        .collect()
+fn grayscale(extent: PixelExtent, outline: &PathShape) -> Result<Vec<u8>, DrawError> {
+    let mut pixels = Vec::with_capacity(extent.pixel_count());
+    rasterize_path_rows(outline, extent.width(), extent.height(), |row| {
+        for &coverage in row {
+            pixels.push(coverage_byte(coverage)?);
+        }
+        Ok(())
+    })?;
+    Ok(pixels)
 }
 
 fn centres_inside(extent: PixelExtent, outline: &PathShape, rule: FillRule) -> Vec<u8> {
@@ -90,16 +84,42 @@ fn centres_inside(extent: PixelExtent, outline: &PathShape, rule: FillRule) -> V
 
 fn subpixels(
     extent: PixelExtent,
-    coverage: &PixelCoverage,
-    columns: u32,
+    outline: &PathShape,
+    columns: u8,
     order: impl Fn([f64; 3]) -> [f64; 3],
 ) -> Result<Vec<[u8; 4]>, DrawError> {
-    sample(extent, coverage, |row, x| {
-        let thirds = [0, 1, 2].map(|third| row.at(columns * x + third));
-        let [red, green, blue] = order(thirds).map(coverage_byte);
-        let whole = coverage_byte(thirds.iter().sum::<f64>() / f64::from(columns));
-        Ok([red?, green?, blue?, whole?])
-    })
+    let widened_width = extent
+        .width()
+        .checked_mul(u32::from(columns))
+        .ok_or(DrawError::GeometryOverflow)?;
+    let column_count = usize::from(columns);
+    if column_count == 0 {
+        return Err(DrawError::GeometryOverflow);
+    }
+    let mut pixels = Vec::with_capacity(extent.pixel_count());
+    let divisor = f64::from(columns);
+    rasterize_path_rows(outline, widened_width, extent.height(), |row| {
+        let chunks = row.chunks_exact(column_count);
+        if !chunks.remainder().is_empty() {
+            return Err(DrawError::PixelBufferLength {
+                expected: widen_u32_to_usize(widened_width),
+                actual: row.len(),
+            });
+        }
+        for chunk in chunks {
+            let thirds = <[f64; 3]>::try_from(chunk).map_err(|_wrong_columns| {
+                DrawError::PixelBufferLength {
+                    expected: 3,
+                    actual: chunk.len(),
+                }
+            })?;
+            let [red, green, blue] = order(thirds).map(coverage_byte);
+            let whole = coverage_byte(thirds.iter().sum::<f64>() / divisor);
+            pixels.push([red?, green?, blue?, whole?]);
+        }
+        Ok(())
+    })?;
+    Ok(pixels)
 }
 
 fn pixel_count(start: i32, end: i32) -> Result<u32, DrawError> {

@@ -2,6 +2,36 @@
 use super::sizing::{page_bytes, unclamped_side_for_area};
 use super::{AtlasFormat, FormatPages, GlyphAtlas, SIDE_HOLDING_MANY_GLYPHS, UseOrder};
 
+#[derive(Clone, Copy, Debug, Default)]
+pub(super) struct FrameTouches {
+    pub(super) working_set: usize,
+    pub(super) woke_idle: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct ConsolidationCheck {
+    pub(super) generation: u64,
+    pub(super) spare_memory_bytes: Option<u64>,
+    pub(super) first_unfinished: u64,
+    pub(super) checked_at_submitted: Option<u64>,
+    pub(super) working_set_count: usize,
+    pub(super) uniform_last_used: bool,
+}
+
+enum ConsolidationOutcome {
+    SingleOrEmpty,
+    Keep(ConsolidationCheck),
+    Retire(u32),
+}
+
+fn spare_increased(previous: Option<u64>, current: Option<u64>) -> bool {
+    match (previous, current) {
+        (None, _) => false,
+        (Some(_), None) => true,
+        (Some(old), Some(new)) => new > old,
+    }
+}
+
 fn fits_on_one_page(side: u32, rooms: &[[u32; 2]]) -> bool {
     let Some((&[first_width, first_height], rest)) = rooms.split_first() else {
         return false;
@@ -18,34 +48,92 @@ fn fits_on_one_page(side: u32, rooms: &[[u32; 2]]) -> bool {
 }
 
 impl GlyphAtlas {
-    fn working_set_rooms(&self, format: AtlasFormat) -> Vec<[u32; 2]> {
+    fn working_set_rooms(&self, format: AtlasFormat) -> (Vec<[u32; 2]>, bool) {
+        let mut first_last_used: Option<u64> = None;
+        let mut uniform_last_used = true;
         let mut ordered: Vec<(UseOrder, [u32; 2])> = self
             .working_set_residents(format)
-            .map(|resident| (resident.use_order(), resident.room))
+            .map(|resident| {
+                match first_last_used {
+                    Some(first) if first != resident.last_used => uniform_last_used = false,
+                    Some(_) => {}
+                    None => first_last_used = Some(resident.last_used),
+                }
+                (resident.use_order(), resident.room)
+            })
             .collect();
         ordered.sort_unstable_by_key(|&(order, _)| order);
-        ordered.into_iter().map(|(_, room)| room).collect()
+        let rooms = ordered.into_iter().map(|(_, room)| room).collect();
+        (rooms, uniform_last_used)
+    }
+
+    fn can_skip_consolidation_check(
+        &mut self,
+        format: AtlasFormat,
+        remaining_spare: Option<u64>,
+    ) -> bool {
+        let generation = self.format_generation.get(&format).copied().unwrap_or(0);
+        let first_unfinished = self.frames.first_unfinished();
+        let last_submitted = self.last_submitted;
+        let touches = self
+            .last_frame_touches
+            .get(&format)
+            .copied()
+            .unwrap_or_default();
+        let Some(check) = self.consolidation_checks.get_mut(&format) else {
+            return false;
+        };
+        if check.generation != generation
+            || spare_increased(check.spare_memory_bytes, remaining_spare)
+        {
+            return false;
+        }
+        if last_submitted == check.checked_at_submitted {
+            return first_unfinished == check.first_unfinished;
+        }
+        if first_unfinished >= check.first_unfinished
+            && check.uniform_last_used
+            && !touches.woke_idle
+            && touches.working_set == check.working_set_count
+        {
+            check.checked_at_submitted = last_submitted;
+            check.first_unfinished = first_unfinished;
+            return true;
+        }
+        false
     }
 
     pub(super) fn consolidate_fragmented_pages(&mut self) {
         let mut remaining_spare = self.spare_memory_bytes;
         for format in AtlasFormat::ALL {
-            let Some(target_side) = self.consolidation_target_side(format, remaining_spare) else {
+            if self.can_skip_consolidation_check(format, remaining_spare) {
                 continue;
-            };
-            if let Some(spare) = &mut remaining_spare {
-                *spare -= page_bytes(target_side, format);
             }
-            self.retire_format_for_consolidation(format, target_side);
+            match self.evaluate_consolidation(format, remaining_spare) {
+                ConsolidationOutcome::SingleOrEmpty => {
+                    self.consolidation_checks.retain(|&kept, _| kept != format);
+                }
+                ConsolidationOutcome::Keep(check) => {
+                    self.consolidation_checks.extend([(format, check)]);
+                }
+                ConsolidationOutcome::Retire(target_side) => {
+                    if let Some(spare) = &mut remaining_spare {
+                        *spare -= page_bytes(target_side, format);
+                    }
+                    self.retire_format_for_consolidation(format, target_side);
+                }
+            }
         }
     }
 
-    fn consolidation_target_side(
+    fn evaluate_consolidation(
         &self,
         format: AtlasFormat,
         remaining_spare: Option<u64>,
-    ) -> Option<u32> {
-        let pages = self.pages.get(&format)?;
+    ) -> ConsolidationOutcome {
+        let Some(pages) = self.pages.get(&format) else {
+            return ConsolidationOutcome::SingleOrEmpty;
+        };
         let mut live_pages = 0_usize;
         let mut min_page_side = u32::MAX;
         for page in pages.pages.iter().flatten() {
@@ -53,15 +141,36 @@ impl GlyphAtlas {
             min_page_side = min_page_side.min(page.side);
         }
         if live_pages <= 1 {
-            return None;
+            return ConsolidationOutcome::SingleOrEmpty;
         }
-        let rooms = self.working_set_rooms(format);
+        let (rooms, uniform_last_used) = self.working_set_rooms(format);
+        let check = ConsolidationCheck {
+            generation: self.format_generation.get(&format).copied().unwrap_or(0),
+            spare_memory_bytes: remaining_spare,
+            first_unfinished: self.frames.first_unfinished(),
+            checked_at_submitted: self.last_submitted,
+            working_set_count: rooms.len(),
+            uniform_last_used,
+        };
+        match self.consolidation_target_side(format, min_page_side, &rooms, remaining_spare) {
+            Some(target_side) => ConsolidationOutcome::Retire(target_side),
+            None => ConsolidationOutcome::Keep(check),
+        }
+    }
+
+    fn consolidation_target_side(
+        &self,
+        format: AtlasFormat,
+        min_page_side: u32,
+        rooms: &[[u32; 2]],
+        remaining_spare: Option<u64>,
+    ) -> Option<u32> {
         if rooms.is_empty() {
             return None;
         }
         let mut working_area = 0_u64;
         let mut max_mask_side = 0_u32;
-        for &[width, height] in &rooms {
+        for &[width, height] in rooms {
             working_area = working_area.saturating_add(u64::from(width) * u64::from(height));
             max_mask_side = max_mask_side.max(width.max(height));
         }
@@ -80,7 +189,7 @@ impl GlyphAtlas {
             if budget.is_some_and(|limit| page_bytes(candidate, format) > limit) {
                 return None;
             }
-            if fits_on_one_page(candidate, &rooms) {
+            if fits_on_one_page(candidate, rooms) {
                 return (min_page_side < candidate).then_some(candidate);
             }
             candidate = candidate.checked_mul(2)?;
@@ -100,7 +209,9 @@ impl GlyphAtlas {
     fn retire_format_for_consolidation(&mut self, format: AtlasFormat, target_side: u32) {
         drop(self.pages.remove(&format));
         drop(self.by_last_use.remove(&format));
+        self.consolidation_checks.retain(|&kept, _| kept != format);
         self.remove_residents_without_live_pages();
         self.consolidated_side.extend([(format, target_side)]);
+        self.mark_format_changed(format);
     }
 }
