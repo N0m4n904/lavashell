@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::order::{StoredGraft, StoredGroup, StoredLeaf, StoredVisitor};
+use super::slot::GroupValuesRef;
 use super::{
-    ContentGeneration, GroupScope, GroupValues, LeafContent, NamespaceId, Namespaces, NodeKey,
-    PaintVisitor, PlacedLeaf, Presented, Rect,
+    ContentGeneration, GroupScope, GroupValues, LeafContent, NamespaceId, NodeKey, Presented, Rect,
 };
 use crate::geometry::Viewport;
 use crate::retained::Extent;
@@ -9,6 +10,7 @@ use crate::scene::Affine;
 use crate::units::Dp;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::ops::Deref;
 
 #[derive(Default)]
 pub struct DamageTracker {
@@ -18,12 +20,11 @@ pub struct DamageTracker {
 }
 
 struct Record {
-    placed: Option<u64>,
+    placed: u64,
     painted: PaintedNode,
     presentation: u64,
 }
 
-#[derive(PartialEq)]
 enum PaintedNode {
     Group {
         values: GroupValues,
@@ -36,6 +37,66 @@ enum PaintedNode {
     },
 }
 
+enum PaintedView<'a> {
+    Group {
+        values: GroupValuesRef<'a>,
+        output: Option<Rect>,
+    },
+    Graft(NamespaceId),
+    Leaf {
+        generation: &'a ContentGeneration,
+        output: Option<Rect>,
+    },
+}
+
+impl PaintedView<'_> {
+    fn output(&self) -> Option<Rect> {
+        match *self {
+            Self::Group { output, .. } | Self::Leaf { output, .. } => output,
+            Self::Graft(_) => None,
+        }
+    }
+
+    fn matches(&self, stored: &PaintedNode) -> bool {
+        match (self, stored) {
+            (
+                Self::Leaf { generation, output },
+                PaintedNode::Leaf {
+                    generation: stored_generation,
+                    output: stored_output,
+                },
+            ) => *generation == stored_generation && *output == *stored_output,
+            (
+                Self::Group { values, output },
+                PaintedNode::Group {
+                    values: stored_values,
+                    output: stored_output,
+                },
+            ) => *values == *stored_values && *output == *stored_output,
+            (Self::Graft(namespace), PaintedNode::Graft(stored_namespace)) => {
+                *namespace == *stored_namespace
+            }
+            (Self::Group { .. }, PaintedNode::Graft(_) | PaintedNode::Leaf { .. })
+            | (Self::Graft(_), PaintedNode::Group { .. } | PaintedNode::Leaf { .. })
+            | (Self::Leaf { .. }, PaintedNode::Group { .. } | PaintedNode::Graft(_)) => false,
+        }
+    }
+
+    fn into_owned(self) -> PaintedNode {
+        match self {
+            Self::Group { values, output } => PaintedNode::Group {
+                values: values.to_owned(),
+                output,
+            },
+            Self::Graft(namespace) => PaintedNode::Graft(namespace),
+            Self::Leaf { generation, output } => PaintedNode::Leaf {
+                generation: generation.clone(),
+                output,
+            },
+        }
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Enclosing {
     changed: bool,
@@ -45,9 +106,9 @@ struct Enclosing {
 }
 
 struct Pass<'a> {
-    scene: &'a Namespaces,
     records: &'a mut HashMap<NodeKey, Record>,
     presentation: u64,
+    visited_existing: usize,
     pixel: Dp,
     scope: Enclosing,
     damage: Option<Rect>,
@@ -63,11 +124,12 @@ impl DamageTracker {
     pub fn damage(&mut self, scene: Presented<'_>, viewport: Viewport) -> Option<Rect> {
         self.presentation += 1;
         let presentation = self.presentation;
+        let previous_len = self.records.len();
         let area = Rect::from_size(viewport.size);
         let mut pass = Pass {
-            scene: scene.namespaces,
             records: &mut self.records,
             presentation,
+            visited_existing: 0,
             pixel: viewport.pixel(),
             scope: Enclosing {
                 changed: false,
@@ -77,17 +139,23 @@ impl DamageTracker {
             },
             damage: (self.viewport != Some(viewport)).then_some(area),
         };
-        scene.paint_order().walk(&mut pass);
-        let Pass { mut damage, .. } = pass;
-        self.records.retain(|_, record| {
-            if record.presentation != presentation {
-                record
-                    .output()
-                    .into_iter()
-                    .for_each(|gone| add(&mut damage, gone));
-            }
-            record.presentation == presentation
-        });
+        scene.paint_order().walk_stored(&mut pass);
+        let Pass {
+            mut damage,
+            visited_existing,
+            ..
+        } = pass;
+        if visited_existing < previous_len {
+            self.records.retain(|_, record| {
+                if record.presentation != presentation {
+                    record
+                        .output()
+                        .into_iter()
+                        .for_each(|gone| add(&mut damage, gone));
+                }
+                record.presentation == presentation
+            });
+        }
         self.viewport = Some(viewport);
         damage.and_then(|r| whole(r, area))
     }
@@ -109,19 +177,28 @@ impl Pass<'_> {
         )
     }
 
-    fn record_node(&mut self, key: NodeKey, painted: PaintedNode, propagated: Option<&mut bool>) {
-        let placed = self.scene.placed(key);
+    fn record_node(
+        &mut self,
+        key: NodeKey,
+        placed: u64,
+        painted: PaintedView<'_>,
+        propagated: Option<&mut bool>,
+    ) {
         let changed = match self.records.entry(key) {
             Entry::Occupied(mut existing) => {
                 let record = existing.get_mut();
-                let changed =
-                    self.scope.changed || record.placed != placed || record.painted != painted;
-                record.presentation = self.presentation;
+                if record.presentation != self.presentation {
+                    self.visited_existing += 1;
+                    record.presentation = self.presentation;
+                }
+                let changed = self.scope.changed
+                    || record.placed != placed
+                    || !painted.matches(&record.painted);
                 if changed {
                     let shown = record.output();
                     let output = painted.output();
                     record.placed = placed;
-                    record.painted = painted;
+                    record.painted = painted.into_owned();
                     (shown.into_iter())
                         .chain(output)
                         .for_each(|r| add(&mut self.damage, r));
@@ -131,7 +208,7 @@ impl Pass<'_> {
             Entry::Vacant(vacant) => {
                 let record = vacant.insert(Record {
                     placed,
-                    painted,
+                    painted: painted.into_owned(),
                     presentation: self.presentation,
                 });
                 if let Some(output) = record.output() {
@@ -148,46 +225,50 @@ impl Pass<'_> {
     fn visit_branch(
         &mut self,
         key: NodeKey,
-        painted: PaintedNode,
+        placed: u64,
+        painted: PaintedView<'_>,
         enclosed: Enclosing,
     ) -> Enclosing {
         let mut inside = enclosed;
-        self.record_node(key, painted, Some(&mut inside.changed));
+        self.record_node(key, placed, painted, Some(&mut inside.changed));
         std::mem::replace(&mut self.scope, inside)
     }
 }
 
-impl<'p> PaintVisitor<'p> for Pass<'_> {
+impl<'p> StoredVisitor<'p> for Pass<'_> {
     type Saved = Enclosing;
 
-    fn group(&mut self, key: NodeKey, values: GroupValues, world: Affine) -> Enclosing {
-        let clipped = (values.clip).map_or(self.scope, |clip| {
-            self.scope.within(clip.rect, Dp::ZERO, world)
+    fn group(&mut self, group: StoredGroup<'p>) -> Enclosing {
+        let clipped = group.values.clip.map_or(self.scope, |clip| {
+            self.scope.within(clip.rect, Dp::ZERO, group.world)
         });
-        let scope = values.scope.as_deref();
-        let output = scope.and_then(|scope| self.filtered_output(clipped, scope, world));
+        let scope = group.values.scope.map(Deref::deref);
+        let output = scope.and_then(|scope| self.filtered_output(clipped, scope, group.world));
         let enclosed = scope.map_or(clipped, |scope| {
-            clipped.within(scope.visible_area(), scope.spread(), world)
+            clipped.within(scope.visible_area(), scope.spread(), group.world)
         });
-        let painted = PaintedNode::Group { values, output };
-        self.visit_branch(key, painted, enclosed)
-    }
-
-    fn graft(&mut self, key: NodeKey, namespace: NamespaceId) -> Enclosing {
-        let painted = PaintedNode::Graft(namespace);
-        self.visit_branch(key, painted, self.scope)
-    }
-
-    fn leaf(&mut self, leaf: PlacedLeaf<'p>) {
-        let output = painted_extent(leaf.content).and_then(|extent| {
-            self.scope
-                .show(extent.mapped(leaf.world).outset(self.pixel))
-        });
-        let painted = PaintedNode::Leaf {
-            generation: leaf.content.generation(),
+        let painted = PaintedView::Group {
+            values: group.values,
             output,
         };
-        self.record_node(leaf.key, painted, None);
+        self.visit_branch(group.key, group.placed, painted, enclosed)
+    }
+
+    fn graft(&mut self, graft: StoredGraft) -> Enclosing {
+        let painted = PaintedView::Graft(graft.namespace);
+        self.visit_branch(graft.key, graft.placed, painted, self.scope)
+    }
+
+    fn leaf(&mut self, leaf: StoredLeaf<'p>) {
+        let output = painted_extent(leaf.leaf.content).and_then(|extent| {
+            self.scope
+                .show(extent.mapped(leaf.leaf.world).outset(self.pixel))
+        });
+        let painted = PaintedView::Leaf {
+            generation: leaf.leaf.content.generation(),
+            output,
+        };
+        self.record_node(leaf.leaf.key, leaf.placed, painted, None);
     }
 
     fn exit(&mut self, saved: Enclosing) {

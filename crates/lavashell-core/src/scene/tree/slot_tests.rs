@@ -223,9 +223,10 @@ fn presented_reports_live_nodes_and_clamp_translation_snapping() -> TestResult {
     assert!(presented.contains_node(scroll_key));
     assert!(presented.contains_node(static_key));
     assert!(!presented.contains_node(absent_key));
-    assert!(presented.snaps_group_translation(scroll_key));
-    assert!(!presented.snaps_group_translation(static_key));
-    assert!(!presented.snaps_group_translation(absent_key));
+    assert_eq!(
+        group_snapping(presented),
+        [(scroll_key, true), (static_key, false)]
+    );
 
     let plain_scroll_key = NodeKey::new(SceneTree::ROOT, SceneNodeId(4));
     tree.apply_change(
@@ -252,6 +253,35 @@ fn presented_reports_live_nodes_and_clamp_translation_snapping() -> TestResult {
         },
     )?;
     let updated = tree.snapshot();
-    assert!(updated.at(START).snaps_group_translation(plain_scroll_key));
+    assert_eq!(
+        group_snapping(updated.at(START)),
+        [
+            (scroll_key, true),
+            (static_key, false),
+            (plain_scroll_key, true),
+        ]
+    );
     Ok(())
+}
+
+struct SnappingRecorder(Vec<(NodeKey, bool)>);
+
+impl PaintVisitor<'_> for SnappingRecorder {
+    type Saved = ();
+
+    fn group(&mut self, group: PlacedGroup) {
+        self.0.push((group.key, group.snaps_translation));
+    }
+
+    fn graft(&mut self, _: NodeKey, _: NamespaceId) {}
+
+    fn leaf(&mut self, _: PlacedLeaf<'_>) {}
+
+    fn exit(&mut self, (): ()) {}
+}
+
+fn group_snapping(presented: Presented<'_>) -> Vec<(NodeKey, bool)> {
+    let mut recorder = SnappingRecorder(Vec::new());
+    presented.paint_order().walk(&mut recorder);
+    recorder.0
 }

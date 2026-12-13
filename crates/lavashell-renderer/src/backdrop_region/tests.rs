@@ -4,7 +4,7 @@ use crate::input_region::{input_cells, outline_path};
 use crate::test_error::TestError;
 use lavashell_core::effects::Backdrop;
 use lavashell_core::geometry::Point;
-use lavashell_core::scene::tree::{Content, Group, Node, Packet, SceneTree};
+use lavashell_core::scene::tree::{Content, Group, GroupValues, Node, Packet, SceneTree};
 use lavashell_core::surface::SurfaceOutline;
 use lavashell_core::units::{DpExt, NonNegativeDp};
 use lavashell_test_fixtures::insert;

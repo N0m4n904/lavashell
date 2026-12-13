@@ -3,8 +3,8 @@
 use crate::frame::FrameTime;
 use crate::geometry::Viewport;
 use crate::scene::tree::{
-    ApplyError, Change, GroupValues, NamespaceId, NamespaceIds, NodeKey, PaintVisitor, PlacedLeaf,
-    SceneSnapshot,
+    ApplyError, Change, GroupValues, NamespaceId, NamespaceIds, NodeKey, PaintVisitor, PlacedGroup,
+    PlacedLeaf, SceneSnapshot,
 };
 use crate::scene::{
     Affine, ChangeSink, DrawCommand, GraftedScene, SaveStackChange, SceneBuilder, SinkId, TextStyle,
@@ -153,8 +153,8 @@ struct Groups(Vec<GroupValues>);
 impl PaintVisitor<'_> for Groups {
     type Saved = ();
 
-    fn group(&mut self, _: NodeKey, values: GroupValues, _: Affine) {
-        self.0.push(values);
+    fn group(&mut self, group: PlacedGroup) {
+        self.0.push(group.values);
     }
 
     fn graft(&mut self, _: NodeKey, _: NamespaceId) {}

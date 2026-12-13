@@ -38,7 +38,7 @@ pub use change::{ApplyError, Change, SlotChange};
 pub use damage::DamageTracker;
 pub use effect::{ChangeEffect, ChangeField, ChangeKey};
 pub use namespaces::NamespaceIds;
-pub use order::{LeafContent, PaintOrder, PaintVisitor, PlacedLeaf, Presented};
+pub use order::{LeafContent, PaintOrder, PaintVisitor, PlacedGroup, PlacedLeaf, Presented};
 pub use picture::{FittedImage, ImageLeaf, StreamLeaf};
 pub(crate) use presence::PresenceVectors;
 pub(crate) use presence::Stretch;
@@ -212,8 +212,8 @@ impl Packet {
     }
 
     #[must_use]
-    pub fn generation(&self) -> ContentGeneration {
-        self.generation.clone()
+    pub const fn generation(&self) -> &ContentGeneration {
+        &self.generation
     }
 
     #[must_use]
@@ -391,6 +391,7 @@ impl SceneTree {
 }
 
 impl Namespace {
+    #[inline]
     fn node(&self, id: SceneNodeId) -> Option<&StoredNode> {
         self.nodes.get(id.0)
     }
@@ -421,10 +422,6 @@ impl Namespaces {
 
     fn node(&self, key: NodeKey) -> Option<&StoredNode> {
         self.0.get(&key.namespace)?.node(key.node)
-    }
-
-    fn placed(&self, key: NodeKey) -> Option<u64> {
-        self.node(key).map(|node| node.placed)
     }
 
     fn group(&self, key: NodeKey) -> Option<&Group> {

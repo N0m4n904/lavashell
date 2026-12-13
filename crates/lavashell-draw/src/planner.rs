@@ -18,6 +18,7 @@ use lavashell_ids::UniqueId;
 use std::ops::Range;
 
 mod backdrop_batch;
+mod batches;
 mod damage;
 mod discarded;
 mod leaf_cache;
@@ -1019,36 +1020,6 @@ impl Planning<'_> {
             scissor: pass.scissor,
             batches,
         }));
-    }
-}
-
-impl ExecutionPlan {
-    fn push_op(&mut self, op: PrimitiveOp, pass: &OpenPass) {
-        let Some(bounds) = (op.visible_bounds()).and_then(|bounds| bounds.intersect(pass.scissor))
-        else {
-            self.culled_count += 1;
-            return;
-        };
-        let blend = op.blend();
-        self.ops.push(op);
-        let end = self.ops.len();
-        let batches_in_pass = self.batches.len() - pass.first_batch;
-        match self.batches.last_mut() {
-            Some(last)
-                if batches_in_pass > 0
-                    && last.blend == blend
-                    && (blend.coverage_folds_into_source()
-                        || !last.bounds.shares_a_pixel_with(bounds)) =>
-            {
-                last.bounds = last.bounds.union(bounds);
-                last.ops.end = end;
-            }
-            _ => self.batches.push(PlannedBatch {
-                blend,
-                bounds,
-                ops: end - 1..end,
-            }),
-        }
     }
 }
 

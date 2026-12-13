@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::slot::GroupValuesRef;
 use super::{
-    BTreeMap, Content, ContentGeneration, DrawCommand, GroupValues, ImageLeaf, Namespace,
-    NamespaceId, Namespaces, NodeKey, Packet, SceneNodeId, SceneTree, StoredKind, StoredNode,
-    StreamLeaf,
+    BTreeMap, Content, ContentGeneration, DrawCommand, Group, GroupValues, ImageLeaf, Namespace,
+    NamespaceId, Namespaces, NodeKey, Packet, SceneNodeId, SceneTree, StoredKind, StreamLeaf,
 };
 use crate::scene::Affine;
 use std::time::Duration;
@@ -10,7 +10,7 @@ use std::time::Duration;
 pub trait PaintVisitor<'a> {
     type Saved;
 
-    fn group(&mut self, key: NodeKey, values: GroupValues, world: Affine) -> Self::Saved;
+    fn group(&mut self, group: PlacedGroup) -> Self::Saved;
 
     fn graft(&mut self, key: NodeKey, namespace: NamespaceId) -> Self::Saved;
 
@@ -19,18 +19,42 @@ pub trait PaintVisitor<'a> {
     fn exit(&mut self, saved: Self::Saved);
 }
 
-enum Step<'a> {
-    Group {
-        key: NodeKey,
-        values: GroupValues,
-        world: Affine,
-    },
-    Graft {
-        key: NodeKey,
-        namespace: NamespaceId,
-    },
-    Leaf(PlacedLeaf<'a>),
-    Exit,
+pub(super) struct StoredGroup<'a> {
+    pub key: NodeKey,
+    pub placed: u64,
+    pub values: GroupValuesRef<'a>,
+    pub world: Affine,
+    pub snaps_translation: bool,
+}
+
+pub(super) struct StoredGraft {
+    pub key: NodeKey,
+    pub placed: u64,
+    pub namespace: NamespaceId,
+}
+
+pub(super) struct StoredLeaf<'a> {
+    pub placed: u64,
+    pub leaf: PlacedLeaf<'a>,
+}
+
+pub(super) trait StoredVisitor<'a> {
+    type Saved;
+
+    fn group(&mut self, group: StoredGroup<'a>) -> Self::Saved;
+
+    fn graft(&mut self, graft: StoredGraft) -> Self::Saved;
+
+    fn leaf(&mut self, leaf: StoredLeaf<'a>);
+
+    fn exit(&mut self, saved: Self::Saved);
+}
+
+pub struct PlacedGroup {
+    pub key: NodeKey,
+    pub values: GroupValues,
+    pub world: Affine,
+    pub snaps_translation: bool,
 }
 
 pub struct PlacedLeaf<'a> {
@@ -48,7 +72,7 @@ pub enum LeafContent<'a> {
 
 impl<'a> LeafContent<'a> {
     #[must_use]
-    pub fn generation(self) -> ContentGeneration {
+    pub const fn generation(self) -> &'a ContentGeneration {
         match self {
             Self::Packet(packet) => packet.generation(),
             Self::Image(image) => image.generation(),
@@ -68,7 +92,6 @@ impl<'a> LeafContent<'a> {
 pub struct PaintOrder<'a> {
     namespaces: &'a BTreeMap<NamespaceId, Namespace>,
     now: Duration,
-    levels: Vec<Level<'a>>,
 }
 
 struct Level<'a> {
@@ -76,6 +99,129 @@ struct Level<'a> {
     nodes: &'a Namespace,
     children: std::slice::Iter<'a, SceneNodeId>,
     world: Affine,
+}
+
+enum NodeEntry<'a> {
+    Group {
+        key: NodeKey,
+        placed: u64,
+        group: &'a Group,
+        children: &'a [SceneNodeId],
+        world: Affine,
+    },
+    Graft {
+        key: NodeKey,
+        placed: u64,
+        namespace: NamespaceId,
+        entered: Level<'a>,
+    },
+    Leaf {
+        placed: u64,
+        leaf: PlacedLeaf<'a>,
+    },
+}
+
+struct TreeWalker<'a, S> {
+    namespaces: &'a BTreeMap<NamespaceId, Namespace>,
+    current: Option<Level<'a>>,
+    stack: Vec<(Level<'a>, S)>,
+}
+
+impl<'a, S> TreeWalker<'a, S> {
+    fn new(namespaces: &'a BTreeMap<NamespaceId, Namespace>) -> Self {
+        Self {
+            current: namespace_level(namespaces, SceneTree::ROOT, Affine::IDENTITY),
+            namespaces,
+            stack: Vec::new(),
+        }
+    }
+
+    fn next_entry(&mut self, mut on_exit: impl FnMut(S)) -> Option<NodeEntry<'a>> {
+        loop {
+            let level = self.current.as_mut()?;
+            let Some(&id) = level.children.next() else {
+                let Some((parent, saved)) = self.stack.pop() else {
+                    self.current = None;
+                    return None;
+                };
+                on_exit(saved);
+                self.current = Some(parent);
+                continue;
+            };
+            let Some(node) = level.nodes.node(id) else {
+                continue;
+            };
+            let key = NodeKey::new(level.namespace, id);
+            let placed = node.placed;
+            let world = level.world;
+            match &node.kind {
+                StoredKind::Group { group, children } => {
+                    return Some(NodeEntry::Group {
+                        key,
+                        placed,
+                        group,
+                        children,
+                        world,
+                    });
+                }
+                StoredKind::Leaf(content) => {
+                    let content = match content {
+                        Content::Packet(packet) => LeafContent::Packet(packet),
+                        Content::Image(image) => LeafContent::Image(image),
+                        Content::Stream(stream) => LeafContent::Stream(stream),
+                        Content::Graft(grafted) => {
+                            if let Some(entered) = namespace_level(self.namespaces, *grafted, world)
+                            {
+                                return Some(NodeEntry::Graft {
+                                    key,
+                                    placed,
+                                    namespace: *grafted,
+                                    entered,
+                                });
+                            }
+                            continue;
+                        }
+                    };
+                    return Some(NodeEntry::Leaf {
+                        placed,
+                        leaf: PlacedLeaf {
+                            key,
+                            content,
+                            world,
+                        },
+                    });
+                }
+            }
+        }
+    }
+
+    fn push_level(&mut self, next: Level<'a>, saved: S, on_exit: impl FnOnce(S)) {
+        if next.children.as_slice().is_empty() {
+            on_exit(saved);
+        } else if let Some(parent) = self.current.replace(next) {
+            self.stack.push((parent, saved));
+        }
+    }
+
+    fn push_children(
+        &mut self,
+        children: &'a [SceneNodeId],
+        world: Affine,
+        saved: S,
+        on_exit: impl FnOnce(S),
+    ) {
+        if children.is_empty() {
+            on_exit(saved);
+        } else if let Some(current) = self.current.as_ref() {
+            let next = Level {
+                namespace: current.namespace,
+                nodes: current.nodes,
+                children: children.iter(),
+                world,
+            };
+            self.push_level(next, saved, on_exit);
+        }
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -105,101 +251,122 @@ impl<'a> Presented<'a> {
 }
 
 impl<'a> PaintOrder<'a> {
-    pub(super) fn new(namespaces: &'a BTreeMap<NamespaceId, Namespace>, now: Duration) -> Self {
-        let mut order = Self {
-            namespaces,
-            now,
-            levels: Vec::new(),
-        };
-        let root = order.level(SceneTree::ROOT, Affine::IDENTITY);
-        order.levels.extend(root);
-        order
+    pub(super) const fn new(
+        namespaces: &'a BTreeMap<NamespaceId, Namespace>,
+        now: Duration,
+    ) -> Self {
+        Self { namespaces, now }
     }
 
-    pub fn walk<V: PaintVisitor<'a>>(mut self, visitor: &mut V) {
-        let mut open = Vec::new();
-        while let Some(step) = self.next_step() {
-            match step {
-                Step::Group { key, values, world } => open.push(visitor.group(key, values, world)),
-                Step::Graft { key, namespace } => open.push(visitor.graft(key, namespace)),
-                Step::Leaf(leaf) => visitor.leaf(leaf),
-                Step::Exit => {
-                    if let Some(saved) = open.pop() {
-                        visitor.exit(saved);
-                    }
-                }
-            }
-        }
-    }
+    pub fn walk<V: PaintVisitor<'a>>(self, visitor: &mut V) {
+        struct Adapt<'v, V>(&'v mut V);
 
-    pub fn leaves(mut self) -> impl Iterator<Item = PlacedLeaf<'a>> {
-        std::iter::from_fn(move || {
-            loop {
-                if let Step::Leaf(leaf) = self.next_step()? {
-                    return Some(leaf);
-                }
-            }
-        })
-    }
+        impl<'a, V: PaintVisitor<'a>> StoredVisitor<'a> for Adapt<'_, V> {
+            type Saved = V::Saved;
 
-    fn level(&self, namespace: NamespaceId, world: Affine) -> Option<Level<'a>> {
-        let entered = self.namespaces.get(&namespace)?;
-        Some(Level {
-            namespace,
-            nodes: entered,
-            children: entered.top.iter(),
-            world,
-        })
-    }
-
-    fn next_step(&mut self) -> Option<Step<'a>> {
-        loop {
-            let level = self.levels.last_mut()?;
-            let Some(id) = level.children.next() else {
-                let _exhausted_level = self.levels.pop();
-                return (!self.levels.is_empty()).then_some(Step::Exit);
-            };
-            let key = NodeKey::new(level.namespace, *id);
-            let nodes = level.nodes;
-            if let Some(step) = nodes.node(*id).and_then(|node| self.step(key, node)) {
-                return Some(step);
-            }
-        }
-    }
-
-    fn step(&mut self, key: NodeKey, node: &'a StoredNode) -> Option<Step<'a>> {
-        let level = self.levels.last()?;
-        let (nodes, world) = (level.nodes, level.world);
-        let placed = |content| {
-            Step::Leaf(PlacedLeaf {
-                key,
-                content,
-                world,
-            })
-        };
-        match &node.kind {
-            StoredKind::Group { group, children } => {
-                let values = group.at(self.now);
-                let world = world.then(values.transform);
-                self.levels.push(Level {
-                    namespace: key.namespace,
-                    nodes,
-                    children: children.iter(),
-                    world,
-                });
-                Some(Step::Group { key, values, world })
-            }
-            StoredKind::Leaf(Content::Packet(packet)) => Some(placed(LeafContent::Packet(packet))),
-            StoredKind::Leaf(Content::Image(image)) => Some(placed(LeafContent::Image(image))),
-            StoredKind::Leaf(Content::Stream(stream)) => Some(placed(LeafContent::Stream(stream))),
-            StoredKind::Leaf(Content::Graft(grafted)) => {
-                let entered = self.level(*grafted, world)?;
-                self.levels.push(entered);
-                Some(Step::Graft {
-                    key,
-                    namespace: *grafted,
+            fn group(&mut self, group: StoredGroup<'a>) -> Self::Saved {
+                self.0.group(PlacedGroup {
+                    key: group.key,
+                    values: group.values.to_owned(),
+                    world: group.world,
+                    snaps_translation: group.snaps_translation,
                 })
             }
+
+            fn graft(&mut self, graft: StoredGraft) -> Self::Saved {
+                self.0.graft(graft.key, graft.namespace)
+            }
+
+            fn leaf(&mut self, leaf: StoredLeaf<'a>) {
+                self.0.leaf(leaf.leaf);
+            }
+
+            fn exit(&mut self, saved: Self::Saved) {
+                self.0.exit(saved);
+            }
+        }
+
+        self.walk_stored(&mut Adapt(visitor));
+    }
+
+    pub(super) fn walk_stored<V: StoredVisitor<'a>>(self, visitor: &mut V) {
+        let mut walker = TreeWalker::new(self.namespaces);
+        while let Some(entry) = walker.next_entry(|saved| visitor.exit(saved)) {
+            match entry {
+                NodeEntry::Group {
+                    key,
+                    placed,
+                    group,
+                    children,
+                    world,
+                } => {
+                    let values = group.at_ref(self.now);
+                    let world = world.then(values.transform);
+                    let saved = visitor.group(StoredGroup {
+                        key,
+                        placed,
+                        values,
+                        world,
+                        snaps_translation: group.snaps_translation(),
+                    });
+                    walker.push_children(children, world, saved, |saved| visitor.exit(saved));
+                }
+                NodeEntry::Graft {
+                    key,
+                    placed,
+                    namespace,
+                    entered,
+                } => {
+                    let saved = visitor.graft(StoredGraft {
+                        key,
+                        placed,
+                        namespace,
+                    });
+                    walker.push_level(entered, saved, |saved| visitor.exit(saved));
+                }
+                NodeEntry::Leaf { placed, leaf } => visitor.leaf(StoredLeaf { placed, leaf }),
+            }
         }
     }
+
+    pub fn leaves(self) -> impl Iterator<Item = PlacedLeaf<'a>> {
+        let mut walker = TreeWalker::new(self.namespaces);
+        let now = self.now;
+        std::iter::from_fn(move || {
+            while let Some(entry) = walker.next_entry(|()| {}) {
+                match entry {
+                    NodeEntry::Group {
+                        group,
+                        children,
+                        world,
+                        ..
+                    } => {
+                        if !children.is_empty() {
+                            let world = world.then(group.transform.at(now));
+                            walker.push_children(children, world, (), |()| {});
+                        }
+                    }
+                    NodeEntry::Graft { entered, .. } => {
+                        walker.push_level(entered, (), |()| {});
+                    }
+                    NodeEntry::Leaf { leaf, .. } => return Some(leaf),
+                }
+            }
+            None
+        })
+    }
+}
+
+fn namespace_level(
+    namespaces: &BTreeMap<NamespaceId, Namespace>,
+    namespace: NamespaceId,
+    world: Affine,
+) -> Option<Level<'_>> {
+    let entered = namespaces.get(&namespace)?;
+    Some(Level {
+        namespace,
+        nodes: entered,
+        children: entered.top.iter(),
+        world,
+    })
 }

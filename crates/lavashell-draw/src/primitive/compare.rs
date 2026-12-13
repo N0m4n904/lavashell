@@ -83,6 +83,7 @@ impl PrimitiveShape {
         }
     }
 
+    #[inline]
     pub(crate) fn shifted(&self, shape_base: usize) -> Self {
         match self {
             Self::RoundedRect(id) => Self::RoundedRect(id.shifted(shape_base)),
@@ -126,6 +127,7 @@ impl PrimitiveOp {
             && shapes.same_clip(*clip, other_shapes, other.clip)
     }
 
+    #[inline]
     pub(crate) fn rebased(
         &self,
         shape_base: usize,

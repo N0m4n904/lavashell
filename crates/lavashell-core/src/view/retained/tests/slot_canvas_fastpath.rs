@@ -5,7 +5,7 @@ use crate::geometry::{Axis, Color, Rect, Size};
 use crate::reactive::State;
 use crate::scene::test_sink::{Received, TestSink};
 use crate::scene::tree::{
-    ContentGeneration, GroupValues, NamespaceId, NodeKey, PaintVisitor, PlacedLeaf, SceneNodeId,
+    ContentGeneration, NamespaceId, NodeKey, PaintVisitor, PlacedGroup, PlacedLeaf, SceneNodeId,
 };
 use crate::scene::{Affine, Brush, DrawCommand};
 use crate::test_error::{Required, TestError, TestResult, WithoutFailures};
@@ -57,7 +57,7 @@ fn sink_leaf_generations(sink: &TestSink) -> Vec<(SceneNodeId, ContentGeneration
         .at(Duration::ZERO)
         .paint_order()
         .leaves()
-        .map(|leaf| (leaf.key.node, leaf.content.generation()))
+        .map(|leaf| (leaf.key.node, leaf.content.generation().clone()))
         .collect()
 }
 
@@ -78,8 +78,8 @@ struct GroupTransforms<'a>(&'a mut Vec<Affine>);
 impl PaintVisitor<'_> for GroupTransforms<'_> {
     type Saved = ();
 
-    fn group(&mut self, _: NodeKey, values: GroupValues, _: Affine) {
-        self.0.push(values.transform);
+    fn group(&mut self, group: PlacedGroup) {
+        self.0.push(group.values.transform);
     }
 
     fn graft(&mut self, _: NodeKey, _: NamespaceId) {}

@@ -9,7 +9,7 @@ use lavashell_core::scene::tree::{
     ContentGeneration, ImageLeaf, InnerCommands, NodeKey, OuterRigidTransform,
 };
 use lavashell_core::surface::SurfaceId;
-use lavashell_draw::{ResidentLeafId, RetainedLeaf};
+use lavashell_draw::{FastHashBuilder, ResidentLeafId, RetainedLeaf};
 use lavashell_ids::UniqueId;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -47,11 +47,11 @@ fn scales_match(recorded: f64, current: f64) -> bool {
 
 pub(crate) enum CacheKey<'a> {
     Packet {
-        generation: ContentGeneration,
+        generation: &'a ContentGeneration,
         commands: &'a Arc<[DrawCommand]>,
     },
     InnerCommands {
-        generation: ContentGeneration,
+        generation: &'a ContentGeneration,
         commands: &'a Arc<[DrawCommand]>,
         outer: OuterRigidTransform<'a>,
     },
@@ -111,7 +111,7 @@ impl CachedContent {
                 generation,
                 commands,
             } => Self::Packet {
-                generation: generation.clone(),
+                generation: (*generation).clone(),
                 key: RetainedPacketKey::new(commands, PacketSlice::Whole),
                 liveness: Arc::downgrade(commands),
             },
@@ -120,13 +120,13 @@ impl CachedContent {
                 commands,
                 outer,
             } => Self::InnerCommands {
-                generation: generation.clone(),
+                generation: (*generation).clone(),
                 key: RetainedPacketKey::new(commands, PacketSlice::Inner),
                 liveness: Arc::downgrade(commands),
                 inner: outer.owned_commands(),
             },
             CacheKey::Image(image) => Self::Image {
-                generation: image.generation(),
+                generation: image.generation().clone(),
                 id: image.image().id(),
                 meta: ImageMeta {
                     liveness: image.image().liveness(),
@@ -137,58 +137,50 @@ impl CachedContent {
         }
     }
 
-    fn matches(&self, wanted: &CacheKey<'_>) -> bool {
+    fn match_and_refresh(&mut self, wanted: &CacheKey<'_>) -> bool {
         match (self, wanted) {
             (
                 Self::Packet {
                     generation: cached, ..
                 },
                 CacheKey::Packet { generation, .. },
-            ) => cached == generation,
+            ) => cached == *generation,
             (
                 Self::Image {
                     generation: cached, ..
                 },
                 CacheKey::Image(image),
-            ) => *cached == image.generation(),
+            ) => cached == image.generation(),
             (
                 Self::InnerCommands {
                     generation: cached_generation,
+                    key: cached_key,
+                    liveness: cached_liveness,
                     inner: cached_inner,
-                    ..
                 },
                 CacheKey::InnerCommands {
-                    generation, outer, ..
+                    generation,
+                    commands,
+                    outer,
                 },
-            ) => cached_generation == generation || cached_inner.commands() == outer.commands(),
+            ) => {
+                if cached_generation == *generation {
+                    return true;
+                }
+                if cached_inner.commands() != outer.commands() {
+                    return false;
+                }
+                *cached_generation = (*generation).clone();
+                *cached_key = RetainedPacketKey::new(commands, PacketSlice::Inner);
+                *cached_liveness = Arc::downgrade(commands);
+                *cached_inner = outer.owned_commands();
+                true
+            }
             (Self::Packet { .. }, CacheKey::InnerCommands { .. } | CacheKey::Image(_))
             | (Self::InnerCommands { .. }, CacheKey::Packet { .. } | CacheKey::Image(_))
             | (Self::Image { .. }, CacheKey::Packet { .. } | CacheKey::InnerCommands { .. }) => {
                 false
             }
-        }
-    }
-
-    fn update_from(&mut self, wanted: &CacheKey<'_>) {
-        if let (
-            Self::InnerCommands {
-                generation: cached_generation,
-                key: cached_key,
-                liveness: cached_liveness,
-                inner: cached_inner,
-            },
-            CacheKey::InnerCommands {
-                generation,
-                commands,
-                outer,
-            },
-        ) = (self, wanted)
-            && cached_generation != generation
-        {
-            *cached_generation = generation.clone();
-            *cached_key = RetainedPacketKey::new(commands, PacketSlice::Inner);
-            *cached_liveness = Arc::downgrade(commands);
-            *cached_inner = outer.owned_commands();
         }
     }
 }
@@ -207,15 +199,20 @@ struct OffscreenEntry<T> {
 
 #[derive(Default)]
 struct SurfaceLeaves {
-    leaves: HashMap<NodeKey, CachedLeaf>,
-    offscreen_packets: HashMap<RetainedPacketKey, OffscreenEntry<Weak<[DrawCommand]>>>,
-    offscreen_images: HashMap<UniqueId, OffscreenEntry<ImageMeta>>,
+    leaves: HashMap<NodeKey, CachedLeaf, FastHashBuilder>,
+    offscreen_packets:
+        HashMap<RetainedPacketKey, OffscreenEntry<Weak<[DrawCommand]>>, FastHashBuilder>,
+    offscreen_images: HashMap<UniqueId, OffscreenEntry<ImageMeta>, FastHashBuilder>,
 }
 
 impl SurfaceLeaves {
     fn stash_offscreen(
-        offscreen_packets: &mut HashMap<RetainedPacketKey, OffscreenEntry<Weak<[DrawCommand]>>>,
-        offscreen_images: &mut HashMap<UniqueId, OffscreenEntry<ImageMeta>>,
+        offscreen_packets: &mut HashMap<
+            RetainedPacketKey,
+            OffscreenEntry<Weak<[DrawCommand]>>,
+            FastHashBuilder,
+        >,
+        offscreen_images: &mut HashMap<UniqueId, OffscreenEntry<ImageMeta>, FastHashBuilder>,
         evicted: CachedLeaf,
     ) {
         let CachedLeaf {
@@ -269,26 +266,26 @@ impl SurfaceLeaves {
         placement: LeafPlacement,
     ) -> Option<(RecordedScale, RetainedLeaf)> {
         match wanted {
-            CacheKey::Packet { commands, .. } => self.take_offscreen_packet(
-                RetainedPacketKey::new(commands, PacketSlice::Whole),
-                commands,
-                placement,
-            ),
-            CacheKey::InnerCommands { commands, .. } => self.take_offscreen_packet(
-                RetainedPacketKey::new(commands, PacketSlice::Inner),
-                commands,
-                placement,
-            ),
+            CacheKey::Packet { commands, .. } => {
+                self.take_offscreen_packet(PacketSlice::Whole, commands, placement)
+            }
+            CacheKey::InnerCommands { commands, .. } => {
+                self.take_offscreen_packet(PacketSlice::Inner, commands, placement)
+            }
             CacheKey::Image(image) => self.take_offscreen_image(image, placement),
         }
     }
 
     fn take_offscreen_packet(
         &mut self,
-        packet_key: RetainedPacketKey,
+        slice: PacketSlice,
         commands: &Arc<[DrawCommand]>,
         placement: LeafPlacement,
     ) -> Option<(RecordedScale, RetainedLeaf)> {
+        if self.offscreen_packets.is_empty() {
+            return None;
+        }
+        let packet_key = RetainedPacketKey::new(commands, slice);
         let Entry::Occupied(entry) = self.offscreen_packets.entry(packet_key) else {
             return None;
         };
@@ -315,6 +312,9 @@ impl SurfaceLeaves {
         image: &ImageLeaf,
         placement: LeafPlacement,
     ) -> Option<(RecordedScale, RetainedLeaf)> {
+        if self.offscreen_images.is_empty() {
+            return None;
+        }
         let Entry::Occupied(entry) = self.offscreen_images.entry(image.image().id()) else {
             return None;
         };
@@ -337,7 +337,7 @@ impl SurfaceLeaves {
 }
 
 pub(crate) struct PacketCache {
-    surfaces: HashMap<SurfaceId, SurfaceLeaves>,
+    surfaces: HashMap<SurfaceId, SurfaceLeaves, FastHashBuilder>,
     caching: PacketCaching,
     pub stats: RenderStats,
 }
@@ -360,8 +360,7 @@ impl SurfacePacketCache<'_> {
         placement: LeafPlacement,
     ) -> Option<RetainedLeaf> {
         if let Some(cached) = self.entries.leaves.get_mut(&key) {
-            if cached.content.matches(wanted) && cached.recorded_scale.fits(placement) {
-                cached.content.update_from(wanted);
+            if cached.recorded_scale.fits(placement) && cached.content.match_and_refresh(wanted) {
                 self.stats.cache_hits += 1;
                 return Some(cached.leaf.clone());
             }
@@ -431,7 +430,7 @@ impl SurfacePacketCache<'_> {
 impl PacketCache {
     pub fn new() -> Self {
         Self {
-            surfaces: HashMap::new(),
+            surfaces: HashMap::with_hasher(FastHashBuilder::new()),
             caching: PacketCaching::Enabled,
             stats: RenderStats::default(),
         }

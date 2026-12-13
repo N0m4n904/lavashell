@@ -7,7 +7,7 @@ use crate::surface_cells::{CellExtentError, cell_extent, cell_rect};
 use lavashell_core::effects::SourceFilter;
 use lavashell_core::geometry::{Rect, Size};
 use lavashell_core::scene::tree::{
-    GroupScope, GroupValues, LeafContent, NamespaceId, NodeKey, PaintVisitor, PlacedLeaf, Presented,
+    GroupScope, LeafContent, NamespaceId, NodeKey, PaintVisitor, PlacedGroup, PlacedLeaf, Presented,
 };
 use lavashell_core::scene::{Affine, DrawCommand};
 use lavashell_core::shape::{Corners, Hollow, Radius, RoundedRect, Shape, UnionMember};
@@ -182,13 +182,13 @@ impl BackdropSearch {
 impl<'a> PaintVisitor<'a> for BackdropSearch {
     type Saved = SearchScope;
 
-    fn group(&mut self, _: NodeKey, values: GroupValues, world: Affine) -> SearchScope {
-        let outer = self.enter_scope(values.opacity > 0.0);
-        if let Some(clip) = values.clip {
-            self.unless_failed(|search| search.push_clip(&trace_rounded_rect(clip)?, world));
+    fn group(&mut self, group: PlacedGroup) -> SearchScope {
+        let outer = self.enter_scope(group.values.opacity > 0.0);
+        if let Some(clip) = group.values.clip {
+            self.unless_failed(|search| search.push_clip(&trace_rounded_rect(clip)?, group.world));
         }
-        if let Some(scope) = &values.scope {
-            self.unless_failed(|search| search.push_clip(&trace_scope(scope)?, world));
+        if let Some(scope) = &group.values.scope {
+            self.unless_failed(|search| search.push_clip(&trace_scope(scope)?, group.world));
         }
         outer
     }

@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{GroupScope, GroupValues, NamespaceId, NodeKey, PaintVisitor, PlacedLeaf, Presented};
+use super::{
+    GroupScope, GroupValues, NamespaceId, NodeKey, PaintVisitor, PlacedGroup, PlacedLeaf, Presented,
+};
 use crate::effects::BlendMode;
 use crate::scene::{Affine, DrawCommand};
 
@@ -83,8 +85,8 @@ struct Flattened(Vec<DrawCommand>);
 impl PaintVisitor<'_> for Flattened {
     type Saved = Restores;
 
-    fn group(&mut self, _: NodeKey, values: GroupValues, _: Affine) -> Restores {
-        values.open(&mut self.0)
+    fn group(&mut self, group: PlacedGroup) -> Restores {
+        group.values.open(&mut self.0)
     }
 
     fn graft(&mut self, _: NodeKey, _: NamespaceId) -> Restores {

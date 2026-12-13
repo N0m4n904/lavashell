@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod similarity;
+
 use super::{ExecutionPlan, LoweringIdentity, OpenPass};
 use crate::DrawError;
 use crate::blend::BlendMode;
-use crate::geometry::AffineTransform;
-use crate::paint::Paint;
-use crate::path::FillRule;
+use crate::fast_hash::FastHashBuilder;
+use crate::geometry::{AffineTransform, PixelRect};
 use crate::placement::Placement;
 use crate::primitive::{
-    LoweringScope, PathCache, PrimitiveOp, UniformLocalPath, UniformPathStep,
-    normalized_matrix_bits, similarity_canonical_scale,
+    LoweringScope, PathCache, PrimitiveOp, normalized_matrix_bits, similarity_canonical_scale,
 };
-use crate::scene::{
-    CommandKind, LeafId, PrimitiveCommand, RetainedLeaf, SceneCommands, SceneItem, SceneScope,
-};
+use crate::scene::{CommandKind, LeafId, RetainedLeaf, SceneCommands, SceneItem, SceneScope};
 use crate::shape::{LocalShapeArena, ShapeArena};
+use similarity::{
+    CachedSimilarityLeaf, SimilarityLeafKey, SimilarityLeafState, SimilarityReuse,
+    build_similarity_leaf, is_similarity_path_leaf, lower_similarity_paths,
+};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 
@@ -24,66 +26,69 @@ struct LoweredLeafKey {
     blend: BlendMode,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-struct SimilarityLeafKey {
-    id: LeafId,
-    scale: u64,
-    blend: BlendMode,
+#[derive(Clone, Copy, Debug)]
+struct OpsSummary {
+    all_visible_bounds: Option<PixelRect>,
+    min_span: f64,
+    all_ops_non_empty: bool,
+    all_src_over: bool,
 }
 
-#[derive(Debug)]
-struct CachedSimilarityPath {
-    inner_transforms: Box<[AffineTransform]>,
-    local: UniformLocalPath,
-    rule: FillRule,
-    paint: Paint,
-    kind: CommandKind,
-}
-
-enum SimilarityReuse {
-    Reused(Option<LoweringIdentity>),
-    Fallback,
-}
-
-impl CachedSimilarityPath {
-    fn push_lowered(
-        &self,
-        leaf_transform: AffineTransform,
-        ops: &mut Vec<PrimitiveOp>,
-    ) -> Result<UniformPathStep, DrawError> {
-        let mut transform = leaf_transform;
-        for &inner in &self.inner_transforms {
-            transform = transform
-                .concat(inner)
-                .map_err(DrawError::lowering(CommandKind::Transform))?;
+impl OpsSummary {
+    fn of(ops: &[PrimitiveOp]) -> Self {
+        let mut all_visible_bounds: Option<PixelRect> = None;
+        let mut min_span = f64::INFINITY;
+        let mut all_ops_non_empty = true;
+        let mut all_src_over = true;
+        for op in ops {
+            if op.blend() != BlendMode::SrcOver {
+                all_src_over = false;
+            }
+            match op.visible_local_bounds() {
+                Some(bounds) => {
+                    min_span = min_span.min(bounds.width().min(bounds.height()));
+                    all_visible_bounds = Some(match all_visible_bounds {
+                        Some(union) => union.union(bounds),
+                        None => bounds,
+                    });
+                }
+                None => all_ops_non_empty = false,
+            }
         }
-        self.local
-            .push_lowered(transform, self.rule, &self.paint, Placement::ROOT, ops)
-            .map_err(DrawError::lowering(self.kind))
+        Self {
+            all_visible_bounds,
+            min_span,
+            all_ops_non_empty,
+            all_src_over,
+        }
     }
 }
 
 #[derive(Debug)]
-enum SimilarityLeafState {
-    Eligible {
-        paths: Vec<CachedSimilarityPath>,
-        last_transform: [u64; 6],
-        last_ops: Vec<PrimitiveOp>,
-        last_lowering: LoweringIdentity,
-    },
-    Ineligible,
+pub(super) struct SummarizedOps {
+    ops: Vec<PrimitiveOp>,
+    summary: OpsSummary,
 }
 
-#[derive(Debug)]
-struct CachedSimilarityLeaf {
-    state: SimilarityLeafState,
-    used: bool,
+impl SummarizedOps {
+    pub(super) fn new(ops: Vec<PrimitiveOp>) -> Self {
+        let summary = OpsSummary::of(&ops);
+        Self { ops, summary }
+    }
+
+    fn ops(&self) -> &[PrimitiveOp] {
+        &self.ops
+    }
+
+    const fn summary(&self) -> OpsSummary {
+        self.summary
+    }
 }
 
 #[derive(Debug)]
 pub(super) struct CachedLoweredLeaf {
     lowering: LoweringIdentity,
-    ops: Vec<PrimitiveOp>,
+    ops: SummarizedOps,
     shapes: LocalShapeArena,
     culled_count: usize,
     used: bool,
@@ -91,8 +96,8 @@ pub(super) struct CachedLoweredLeaf {
 
 #[derive(Debug, Default)]
 pub(super) struct LeafLoweringCache {
-    entries: HashMap<LoweredLeafKey, CachedLoweredLeaf>,
-    similarity: HashMap<SimilarityLeafKey, CachedSimilarityLeaf>,
+    entries: HashMap<LoweredLeafKey, CachedLoweredLeaf, FastHashBuilder>,
+    similarity: HashMap<SimilarityLeafKey, CachedSimilarityLeaf, FastHashBuilder>,
 }
 
 impl LeafLoweringCache {
@@ -158,15 +163,17 @@ impl LeafLoweringCache {
                     return Ok(SimilarityReuse::Fallback);
                 };
                 *last_transform = transform_bits;
-                *last_ops = ops;
+                *last_ops = SummarizedOps::new(ops);
                 *last_lowering = LoweringIdentity::new();
             }
             return Ok(SimilarityReuse::Reused(emit_ops_with_lowering(
-                last_ops,
-                0,
-                0,
+                EmittedOps {
+                    ops: last_ops,
+                    shape_base: 0,
+                    outline_base: 0,
+                    lowering: last_lowering,
+                },
                 placement,
-                last_lowering,
                 plan,
                 pass,
             )));
@@ -178,11 +185,13 @@ impl LeafLoweringCache {
                 last_lowering,
                 ..
             } => SimilarityReuse::Reused(emit_ops_with_lowering(
-                last_ops,
-                0,
-                0,
+                EmittedOps {
+                    ops: last_ops,
+                    shape_base: 0,
+                    outline_base: 0,
+                    lowering: last_lowering,
+                },
                 placement,
-                last_lowering,
                 plan,
                 pass,
             )),
@@ -229,7 +238,7 @@ impl LeafLoweringCache {
                 })?;
                 Ok(vacant.insert(CachedLoweredLeaf {
                     lowering: LoweringIdentity::new(),
-                    ops,
+                    ops: SummarizedOps::new(ops),
                     shapes,
                     culled_count,
                     used: true,
@@ -246,18 +255,78 @@ impl LeafLoweringCache {
     }
 }
 
-fn emit_ops_with_lowering(
-    ops: &[PrimitiveOp],
+#[derive(Clone, Copy)]
+struct EmittedOps<'a> {
+    ops: &'a SummarizedOps,
     shape_base: usize,
     outline_base: usize,
+    lowering: &'a LoweringIdentity,
+}
+
+fn emit_ops_with_lowering(
+    emitted: EmittedOps<'_>,
     placement: Placement,
-    lowering: &LoweringIdentity,
     plan: &mut ExecutionPlan,
     pass: &OpenPass,
 ) -> Option<LoweringIdentity> {
+    let EmittedOps {
+        ops: summarized,
+        shape_base,
+        outline_base,
+        lowering,
+    } = emitted;
+    let ops = summarized.ops();
+    let summary = summarized.summary();
+    if ops.is_empty() {
+        return Some(lowering.clone());
+    }
+    let scissor = match placement.clip().and_then(|clip| clip.bounds()) {
+        Some(clip) => pass.scissor.intersect(clip),
+        None => Some(pass.scissor),
+    };
+    let Some(scissor) = scissor else {
+        plan.culled_count += ops.len();
+        return None;
+    };
+    let Some(local_union) = summary.all_visible_bounds else {
+        plan.culled_count += ops.len();
+        return None;
+    };
+    let placed_union = placement.device_rect(local_union);
+    let Some(clipped_union) = placed_union.intersect(scissor) else {
+        plan.culled_count += ops.len();
+        return None;
+    };
+    let max_coord = placed_union
+        .min_x()
+        .abs()
+        .max(placed_union.max_x().abs())
+        .max(placed_union.min_y().abs())
+        .max(placed_union.max_y().abs());
+    if scissor.encloses(placed_union)
+        && summary.all_ops_non_empty
+        && summary.all_src_over
+        && max_coord * f64::EPSILON < summary.min_span
+    {
+        plan.extend_src_over_ops(
+            ops.iter()
+                .map(|op| op.rebased(shape_base, outline_base, placement)),
+            clipped_union,
+            pass,
+        );
+        return Some(lowering.clone());
+    }
     let ops_before = plan.ops.len();
     for op in ops {
-        plan.push_op(op.rebased(shape_base, outline_base, placement), pass);
+        let bounds = op
+            .visible_local_bounds()
+            .map(|local| placement.device_rect(local));
+        plan.push_visible_op(
+            bounds,
+            scissor,
+            || op.rebased(shape_base, outline_base, placement),
+            pass,
+        );
     }
     (plan.ops.len() - ops_before == ops.len()).then(|| lowering.clone())
 }
@@ -271,11 +340,13 @@ fn emit_lowered_leaf(
     let (shape_base, outline_base) = plan.shapes.append(&cached.shapes);
     plan.culled_count += cached.culled_count;
     emit_ops_with_lowering(
-        &cached.ops,
-        shape_base,
-        outline_base,
+        EmittedOps {
+            ops: &cached.ops,
+            shape_base,
+            outline_base,
+            lowering: &cached.lowering,
+        },
         placement,
-        &cached.lowering,
         plan,
         pass,
     )
@@ -295,150 +366,6 @@ pub(super) fn is_cacheable_leaf(commands: SceneCommands<'_>) -> bool {
         | SceneItem::BackdropBlur(_)
         | SceneItem::Retained(_) => false,
     })
-}
-
-fn is_similarity_path_leaf(commands: SceneCommands<'_>) -> bool {
-    commands.items().all(|item| match item {
-        SceneItem::Primitive(
-            PrimitiveCommand::FillPath { .. } | PrimitiveCommand::StrokePath { .. },
-        ) => true,
-        SceneItem::Scoped {
-            scope: SceneScope::Transform(_),
-            commands,
-        } => is_similarity_path_leaf(commands),
-        SceneItem::Primitive(_)
-        | SceneItem::Scoped { .. }
-        | SceneItem::BackdropBlur(_)
-        | SceneItem::Retained(_) => false,
-    })
-}
-
-fn lower_similarity_paths(
-    paths: &[CachedSimilarityPath],
-    leaf_transform: AffineTransform,
-) -> Result<Option<Vec<PrimitiveOp>>, DrawError> {
-    let mut ops = Vec::with_capacity(paths.len());
-    for item in paths {
-        match item.push_lowered(leaf_transform, &mut ops)? {
-            UniformPathStep::Lowered => {}
-            UniformPathStep::Incompatible => return Ok(None),
-        }
-    }
-    Ok(Some(ops))
-}
-
-fn build_similarity_leaf(
-    commands: SceneCommands<'_>,
-    leaf_transform: AffineTransform,
-    paths: &mut PathCache,
-) -> Result<SimilarityLeafState, DrawError> {
-    let mut collected = Vec::new();
-    let mut ops = Vec::new();
-    let mut transform_stack = Vec::new();
-    match collect_similarity_paths(
-        commands,
-        leaf_transform,
-        &mut transform_stack,
-        paths,
-        &mut collected,
-        &mut ops,
-    )? {
-        UniformPathStep::Lowered => Ok(SimilarityLeafState::Eligible {
-            paths: collected,
-            last_transform: normalized_matrix_bits(leaf_transform),
-            last_ops: ops,
-            last_lowering: LoweringIdentity::new(),
-        }),
-        UniformPathStep::Incompatible => Ok(SimilarityLeafState::Ineligible),
-    }
-}
-
-fn collect_similarity_paths(
-    commands: SceneCommands<'_>,
-    current_transform: AffineTransform,
-    transform_stack: &mut Vec<AffineTransform>,
-    paths: &mut PathCache,
-    collected: &mut Vec<CachedSimilarityPath>,
-    ops: &mut Vec<PrimitiveOp>,
-) -> Result<UniformPathStep, DrawError> {
-    for item in commands.items() {
-        match item {
-            SceneItem::Primitive(primitive) => {
-                let (path, stroke, rule, paint, kind) = match primitive {
-                    PrimitiveCommand::FillPath { path, rule, paint } => {
-                        (path, None, *rule, paint, CommandKind::FillPath)
-                    }
-                    PrimitiveCommand::StrokePath {
-                        path,
-                        stroke,
-                        paint,
-                    } => (
-                        path,
-                        Some(*stroke),
-                        FillRule::NonZero,
-                        paint,
-                        CommandKind::StrokePath,
-                    ),
-                    PrimitiveCommand::FillRoundedRect { .. }
-                    | PrimitiveCommand::FillBand { .. }
-                    | PrimitiveCommand::FillField { .. }
-                    | PrimitiveCommand::RoundedShadow(_)
-                    | PrimitiveCommand::DrawImage(_)
-                    | PrimitiveCommand::DrawGlyphs { .. }
-                    | PrimitiveCommand::RunProgram { .. } => {
-                        return Ok(UniformPathStep::Incompatible);
-                    }
-                };
-                let Some(local) = paths
-                    .uniform_local_path(path, stroke, current_transform)
-                    .map_err(DrawError::lowering(kind))?
-                else {
-                    return Ok(UniformPathStep::Incompatible);
-                };
-                match local
-                    .push_lowered(current_transform, rule, paint, Placement::ROOT, ops)
-                    .map_err(DrawError::lowering(kind))?
-                {
-                    UniformPathStep::Lowered => {}
-                    UniformPathStep::Incompatible => {
-                        return Ok(UniformPathStep::Incompatible);
-                    }
-                }
-                collected.push(CachedSimilarityPath {
-                    inner_transforms: transform_stack.as_slice().into(),
-                    local,
-                    rule,
-                    paint: paint.clone(),
-                    kind,
-                });
-            }
-            SceneItem::Scoped {
-                scope: SceneScope::Transform(nested),
-                commands,
-            } => {
-                let next_transform = current_transform
-                    .concat(*nested)
-                    .map_err(DrawError::lowering(CommandKind::Transform))?;
-                transform_stack.push(*nested);
-                let step = collect_similarity_paths(
-                    commands,
-                    next_transform,
-                    transform_stack,
-                    paths,
-                    collected,
-                    ops,
-                )?;
-                transform_stack.truncate(transform_stack.len() - 1);
-                if matches!(step, UniformPathStep::Incompatible) {
-                    return Ok(UniformPathStep::Incompatible);
-                }
-            }
-            SceneItem::Scoped { .. } | SceneItem::BackdropBlur(_) | SceneItem::Retained(_) => {
-                return Ok(UniformPathStep::Incompatible);
-            }
-        }
-    }
-    Ok(UniformPathStep::Lowered)
 }
 
 fn lower_leaf_commands(

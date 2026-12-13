@@ -14,7 +14,7 @@ use lavashell_core::geometry::Point;
 use lavashell_core::scene::Affine;
 use lavashell_core::scene::tree::{
     GroupScope, GroupValues, ImageLeaf, LeafContent, NamespaceId, NodeKey, Packet, PaintVisitor,
-    PlacedLeaf, Presented,
+    PlacedGroup, PlacedLeaf, Presented,
 };
 use lavashell_core::surface::SurfaceId;
 use lavashell_core::units::Dp;
@@ -142,7 +142,6 @@ struct GroupFrame<'a> {
 
 struct Walk<'p, 'a> {
     recorder: LeafRecorder<'p>,
-    tree: Presented<'a>,
     dp_to_output: Affine,
     cache: SurfacePacketCache<'p>,
     frame: GroupFrame<'a>,
@@ -156,7 +155,6 @@ pub(crate) fn plan<'a>(
 ) -> Vec<Planned<'a>> {
     let mut walk = Walk {
         recorder,
-        tree,
         dp_to_output,
         cache: cache.surface(recorder.surface),
         frame: GroupFrame {
@@ -224,15 +222,15 @@ impl<'a> Walk<'_, 'a> {
 impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
     type Saved = GroupFrame<'a>;
 
-    fn group(&mut self, key: NodeKey, mut values: GroupValues, world: Affine) -> GroupFrame<'a> {
-        let output = self.dp_to_output.then(world);
-        if self.tree.snaps_group_translation(key) {
-            values.transform = snap_translation_to_pixels(values.transform, output);
+    fn group(&mut self, mut group: PlacedGroup) -> GroupFrame<'a> {
+        let output = self.dp_to_output.then(group.world);
+        if group.snaps_translation {
+            group.values.transform = snap_translation_to_pixels(group.values.transform, output);
         }
         let placement = LeafPlacement {
             pixels_per_dp: output.stretch(),
         };
-        self.open(Some((values, placement)))
+        self.open(Some((group.values, placement)))
     }
 
     fn graft(&mut self, _: NodeKey, _: NamespaceId) -> GroupFrame<'a> {

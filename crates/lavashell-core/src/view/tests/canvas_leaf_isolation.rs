@@ -36,7 +36,7 @@ fn reactive_canvas_animation_keeps_static_sibling_packet_generations_unchanged()
     });
     let leaf_identities = |scene: &Scene| {
         (scene.snapshot().at(Duration::ZERO).paint_order().leaves())
-            .map(|leaf| (leaf.key.node, leaf.content.generation()))
+            .map(|leaf| (leaf.key.node, leaf.content.generation().clone()))
             .collect::<Vec<_>>()
     };
 

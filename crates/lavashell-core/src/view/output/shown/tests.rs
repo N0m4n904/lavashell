@@ -7,7 +7,7 @@ use crate::scene::DrawCommand;
 use crate::scene::test_sink::{Received, TestSink, TestSinkError};
 use crate::scene::tree::{
     ApplyError, GroupValues, ImageLeaf, LeafContent, NamespaceId, NamespaceIds, NodeKey,
-    PaintVisitor, PlacedLeaf,
+    PaintVisitor, PlacedGroup, PlacedLeaf,
 };
 use crate::test_error::TestResult;
 use crate::ui::NodeId;
@@ -134,8 +134,8 @@ struct Shapes(Vec<Shape>);
 impl PaintVisitor<'_> for Shapes {
     type Saved = ();
 
-    fn group(&mut self, _: NodeKey, values: GroupValues, _: Affine) {
-        self.0.push(Shape::Group(values));
+    fn group(&mut self, group: PlacedGroup) {
+        self.0.push(Shape::Group(group.values));
     }
 
     fn graft(&mut self, _: NodeKey, namespace: NamespaceId) {
@@ -269,7 +269,7 @@ fn a_new_tree_is_shown_the_whole_scene_with_new_ids_and_generations() -> TestRes
     let items = [leaf(0.0), component(7, 0.0, &card)];
     let leaves = |tree: &SceneTree| {
         (tree.snapshot().at(Duration::ZERO).paint_order().leaves())
-            .map(|leaf| (leaf.key.node, leaf.content.generation()))
+            .map(|leaf| (leaf.key.node, leaf.content.generation().clone()))
             .collect::<Vec<_>>()
     };
     let mut consumer = Consumer::default();

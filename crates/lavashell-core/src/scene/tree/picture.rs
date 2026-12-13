@@ -43,8 +43,8 @@ impl<T: PartialEq> FittedImage<T> {
     }
 
     #[must_use]
-    pub fn generation(&self) -> ContentGeneration {
-        self.generation.clone()
+    pub const fn generation(&self) -> &ContentGeneration {
+        &self.generation
     }
 
     #[must_use]

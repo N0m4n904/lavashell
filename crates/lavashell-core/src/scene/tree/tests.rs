@@ -27,8 +27,8 @@ struct Recorder(Vec<Seen>);
 impl PaintVisitor<'_> for Recorder {
     type Saved = ();
 
-    fn group(&mut self, key: NodeKey, _: GroupValues, _: Affine) {
-        self.0.push(Gr(key.node.0));
+    fn group(&mut self, group: PlacedGroup) {
+        self.0.push(Gr(group.key.node.0));
     }
 
     fn graft(&mut self, key: NodeKey, _: NamespaceId) {

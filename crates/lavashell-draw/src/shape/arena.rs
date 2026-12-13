@@ -9,6 +9,7 @@ use std::ops::Range;
 pub struct ShapeId(usize);
 
 impl ShapeId {
+    #[inline]
     pub(crate) const fn shifted(self, base: usize) -> Self {
         Self(self.0 + base)
     }
@@ -94,6 +95,7 @@ impl ClipStack {
         (self.first..self.end).map(ShapeId)
     }
 
+    #[inline]
     pub(crate) const fn shifted(self, shape_base: usize, outline_base: usize) -> Self {
         Self {
             bounds: self.bounds,
@@ -187,6 +189,7 @@ impl ShapeArena {
         }
     }
 
+    #[inline]
     pub(crate) fn append(&mut self, local: &LocalShapeArena) -> (usize, usize) {
         let shape_base = self.shape_count();
         let outline_base = self.outline_clip_count();

@@ -332,6 +332,14 @@ impl PixelRect {
     }
 
     #[must_use]
+    pub const fn encloses(self, other: Self) -> bool {
+        other.min_x >= self.min_x
+            && other.max_x <= self.max_x
+            && other.min_y >= self.min_y
+            && other.max_y <= self.max_y
+    }
+
+    #[must_use]
     pub fn covered_pixels(self) -> Self {
         Self {
             min_x: self.min_x.floor(),

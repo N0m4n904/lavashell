@@ -194,7 +194,7 @@ fn retain_live_keeps_nodes_in_scene_tree_and_evicts_dropped_removed_nodes() -> R
 {
     let kept_packet = fill_packet(Color::WHITE)?;
     let removed_packet = fill_packet(Color::rgb(0x0010_2030))?;
-    let removed_generation = removed_packet.generation();
+    let removed_generation = removed_packet.generation().clone();
     let retained = RetainedLeaf::record(|_| {})?;
     let surface = lavashell_test_fixtures::issued_surface_id(7)?;
     let placement = LeafPlacement { pixels_per_dp: 1.0 };
@@ -256,7 +256,7 @@ fn retain_live_keeps_nodes_in_scene_tree_and_evicts_dropped_removed_nodes() -> R
             .leaf(
                 removed_key,
                 &CacheKey::Packet {
-                    generation: removed_generation,
+                    generation: &removed_generation,
                     commands: replacement_packet.commands(),
                 },
                 placement,

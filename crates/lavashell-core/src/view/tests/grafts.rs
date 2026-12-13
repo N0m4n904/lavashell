@@ -3,7 +3,7 @@ use super::*;
 use crate::geometry::Axis;
 use crate::scene::Affine;
 use crate::scene::tree::{
-    GroupValues, NamespaceId, NodeKey, PaintVisitor, PlacedLeaf, SceneNodeId,
+    GroupValues, NamespaceId, NodeKey, PaintVisitor, PlacedGroup, PlacedLeaf, SceneNodeId,
 };
 use crate::shape::RoundedRect;
 use crate::ui::{InputFilter, InputPropagation};
@@ -34,8 +34,8 @@ struct WalkRecorder(Vec<Walked>);
 impl PaintVisitor<'_> for WalkRecorder {
     type Saved = ();
 
-    fn group(&mut self, _: NodeKey, values: GroupValues, _: Affine) {
-        self.0.push(Walked::Group(values));
+    fn group(&mut self, group: PlacedGroup) {
+        self.0.push(Walked::Group(group.values));
     }
 
     fn graft(&mut self, key: NodeKey, namespace: NamespaceId) {

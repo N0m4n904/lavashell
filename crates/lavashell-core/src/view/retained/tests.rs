@@ -40,7 +40,7 @@ pub(super) fn leaf_generations(scene: &Scene) -> Vec<(SceneNodeId, ContentGenera
         .at(Duration::ZERO)
         .paint_order()
         .leaves()
-        .map(|leaf| (leaf.key.node, leaf.content.generation()))
+        .map(|leaf| (leaf.key.node, leaf.content.generation().clone()))
         .collect()
 }
 

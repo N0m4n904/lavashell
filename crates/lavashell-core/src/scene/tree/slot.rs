@@ -200,14 +200,18 @@ impl Default for Group {
 }
 
 impl Group {
-    #[must_use]
-    pub fn at(&self, now: Duration) -> GroupValues {
-        GroupValues {
+    pub(super) fn at_ref(&self, now: Duration) -> GroupValuesRef<'_> {
+        GroupValuesRef {
             transform: self.transform.at(now),
             opacity: self.opacity.at(now),
             clip: self.clip.as_ref().map(|clip| clip.at(now)),
-            scope: self.scope.clone(),
+            scope: self.scope.as_ref(),
         }
+    }
+
+    #[must_use]
+    pub fn at(&self, now: Duration) -> GroupValues {
+        self.at_ref(now).to_owned()
     }
 
     pub(crate) fn moves(&self) -> bool {
@@ -234,6 +238,46 @@ impl Group {
         .into_iter()
         .flatten()
         .min()
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct GroupValuesRef<'a> {
+    pub transform: Affine,
+    pub opacity: f64,
+    pub clip: Option<RoundedRect>,
+    pub scope: Option<&'a SharedScope>,
+}
+
+impl GroupValuesRef<'_> {
+    pub(super) fn to_owned(self) -> GroupValues {
+        GroupValues {
+            transform: self.transform,
+            opacity: self.opacity,
+            clip: self.clip,
+            scope: self.scope.cloned(),
+        }
+    }
+}
+
+impl PartialEq<GroupValues> for GroupValuesRef<'_> {
+    fn eq(&self, other: &GroupValues) -> bool {
+        let Self {
+            transform,
+            opacity,
+            clip,
+            scope,
+        } = *self;
+        let GroupValues {
+            transform: other_transform,
+            opacity: other_opacity,
+            clip: other_clip,
+            scope: other_scope,
+        } = other;
+        transform == *other_transform
+            && PartialEq::eq(&opacity, other_opacity)
+            && clip == *other_clip
+            && scope == other_scope.as_ref()
     }
 }
 
@@ -291,12 +335,5 @@ impl Presented<'_> {
     #[must_use]
     pub fn contains_node(self, key: NodeKey) -> bool {
         self.namespaces.node(key).is_some()
-    }
-
-    #[must_use]
-    pub fn snaps_group_translation(self, key: NodeKey) -> bool {
-        self.namespaces
-            .group(key)
-            .is_some_and(Group::snaps_translation)
     }
 }
