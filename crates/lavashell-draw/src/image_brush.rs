@@ -7,8 +7,8 @@ use crate::image::WorkingImage;
 use lavashell_enum_values::enum_with_values;
 pub use lavashell_ids::ExternalImageId;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ImageId(u64);
@@ -40,6 +40,35 @@ impl ImageHandle {
     #[must_use]
     pub fn pixels(&self) -> &WorkingImage {
         &self.pixels
+    }
+
+    #[must_use]
+    pub fn downgrade(&self) -> WeakImageHandle {
+        WeakImageHandle {
+            id: self.id,
+            pixels: Arc::downgrade(&self.pixels),
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct WeakImageHandle {
+    id: ImageId,
+    pixels: Weak<WorkingImage>,
+}
+
+impl WeakImageHandle {
+    #[must_use]
+    pub fn upgrade(&self) -> Option<ImageHandle> {
+        self.pixels.upgrade().map(|pixels| ImageHandle {
+            id: self.id,
+            pixels,
+        })
+    }
+
+    #[must_use]
+    pub fn is_alive(&self) -> bool {
+        self.pixels.strong_count() > 0
     }
 }
 

@@ -91,6 +91,7 @@ impl View {
             ..GroupValues::default()
         };
         self.painting.canvas.nest(Painted::Scope {
+            owner: Some(id),
             values: placed,
             items: vec![Painted::Leaf(PaintedLeaf::Graft(namespace))],
         });

@@ -11,18 +11,19 @@ use std::ops::Range;
 impl TextMeasurer for SurfaceText<'_> {
     fn measure(&mut self, text: &str, style: &TextStyle<Dp>, max_width: Dp) -> Size {
         (self.paragraph(text, style, max_width))
-            .map_or(Size::ZERO, |paragraph| size_of(paragraph, max_width))
+            .map_or(Size::ZERO, |paragraph| size_of(&paragraph, max_width))
     }
 
     fn min_width(&mut self, text: &str, style: &TextStyle<Dp>) -> Dp {
         min_text_width(text, style, |text| {
-            (self.paragraph(text, style, Dp::INFINITY)).map_or(NO_WIDTHS, widths)
+            (self.paragraph(text, style, Dp::INFINITY))
+                .map_or(NO_WIDTHS, |paragraph| widths(&paragraph))
         })
     }
 
     fn geometry(&mut self, text: &str, style: &TextStyle<Dp>, width: Dp) -> TextGeometry {
         (self.paragraph(text, style, width))
-            .map(|paragraph| geometry_of(paragraph, text, width))
+            .map(|paragraph| geometry_of(&paragraph, text, width))
             .unwrap_or_default()
     }
 

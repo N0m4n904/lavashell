@@ -32,12 +32,16 @@ pub(super) fn record_run(
     };
     let Some(PlacedRun {
         glyphs,
+        paragraph,
         origin: [x, y],
         pixels_per_dp,
     }) = run(request)?
     else {
         return Ok(());
     };
+    if let Some(paragraph) = paragraph {
+        recording.retain_paragraph(paragraph);
+    }
     let device_pixel = 1.0 / pixels_per_dp.get();
     let to_dp = AffineTransform::translation(x.get(), y.get())?
         .concat(AffineTransform::scale(device_pixel, device_pixel)?)?;

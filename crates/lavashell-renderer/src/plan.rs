@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
-use crate::bridge::{self, BridgeError, LeafPlacement, Recording, TransformMapping};
+use crate::bridge::{
+    self, BridgeError, GradientPaints, LeafPlacement, Recording, TransformMapping,
+};
 use crate::cached_paths::CachedPaths;
 use crate::decoded_images::DecodedImages;
 use crate::effect_registry::EffectRegistry;
@@ -56,6 +58,7 @@ pub(crate) struct LeafRecorder<'r> {
     pub text: &'r TextPainting,
     pub images: &'r DecodedImages,
     pub paths: &'r CachedPaths,
+    pub gradients: &'r GradientPaints,
 }
 
 impl LeafRecorder<'_> {
@@ -218,7 +221,8 @@ impl<'a> Walk<'_, 'a> {
         } else {
             RecordedScale::Any
         };
-        (self.cache).keep(key, cache_key, recorded_scale, retained.clone());
+        let paragraphs = recording.into_retained_paragraphs();
+        (self.cache).keep(key, cache_key, recorded_scale, retained.clone(), paragraphs);
         Some(retained)
     }
 }

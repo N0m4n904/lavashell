@@ -11,6 +11,7 @@ use lavashell_core::surface::SurfaceId;
 use lavashell_draw_text::Paragraph;
 pub(crate) use layout::failure_of;
 use std::collections::HashMap;
+use std::sync::Arc;
 
 pub struct Shaper {
     fonts: LoadedFonts,
@@ -81,7 +82,7 @@ impl SurfaceText<'_> {
         text: &str,
         style: &TextStyle<Dp>,
         width: Dp,
-    ) -> Option<&Paragraph> {
+    ) -> Option<Arc<Paragraph>> {
         let Self {
             fonts,
             failures,

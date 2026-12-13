@@ -5,6 +5,7 @@ mod surface_planning;
 #[cfg(test)]
 mod tests;
 
+use crate::bridge::GradientPaints;
 use crate::cached_paths::CachedPaths;
 use crate::decoded_images::DecodedImages;
 use crate::failure::Failures;
@@ -50,6 +51,7 @@ pub struct Painter {
     text: TextPainting,
     images: DecodedImages,
     paths: CachedPaths,
+    gradients: GradientPaints,
     pub(crate) packet_cache: crate::packet_cache::PacketCache,
     pub(crate) gpu_timing: crate::gpu_timing::GpuTiming,
     pub(crate) failures: Failures,
@@ -71,6 +73,7 @@ impl Painter {
             text: TextPainting::new(fonts, failures.clone(), text)?,
             images: DecodedImages::default(),
             paths: CachedPaths::default(),
+            gradients: GradientPaints::default(),
             packet_cache: crate::packet_cache::PacketCache::new(),
             gpu_timing: crate::gpu_timing::GpuTiming::default(),
             failures,
@@ -102,6 +105,7 @@ impl Painter {
         let clear = crate::bridge::working_color(frame.clear).map_err(Error::ClearColor)?;
         let repainted = crate::damage::repainted_pixels(frame.damage, dp_to_output, frame.extent)
             .map_err(Error::Damage)?;
+        let gradients = self.gradients.for_frame();
         let recorder = LeafRecorder {
             surface: frame.surface,
             failures: &self.failures,
@@ -112,6 +116,7 @@ impl Painter {
             text: &self.text,
             images: &self.images,
             paths: &self.paths,
+            gradients: &gradients,
         };
         let steps = crate::plan::plan(
             recorder,
@@ -147,6 +152,7 @@ impl Painter {
             draft.time_whole_frame(label);
         }
         draft.draw(outlined);
+        drop(gradients);
         scene.map_err(Error::SceneImage)?;
         (self.planning)
             .plan_into(frame.surface, draft.finish_borrowed(), plan)

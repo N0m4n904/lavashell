@@ -90,16 +90,16 @@ impl View {
                 viewport,
                 ..
             } => {
+                let owner = Some(self.nodes[index].id);
                 let leaf = match image {
-                    NodeImage::Decoded(image) => {
-                        PaintedLeaf::Image(ImageLeaf::fitted(image.clone(), rect, *fit, *viewport))
-                    }
-                    NodeImage::Stream(image) => PaintedLeaf::Stream(StreamLeaf::fitted(
-                        image.clone(),
-                        rect,
-                        *fit,
-                        *viewport,
-                    )),
+                    NodeImage::Decoded(image) => PaintedLeaf::Image {
+                        owner,
+                        leaf: ImageLeaf::fitted(image.clone(), rect, *fit, *viewport),
+                    },
+                    NodeImage::Stream(image) => PaintedLeaf::Stream {
+                        owner,
+                        leaf: StreamLeaf::fitted(image.clone(), rect, *fit, *viewport),
+                    },
                 };
                 self.painting.canvas.nest(Painted::Leaf(leaf));
             }

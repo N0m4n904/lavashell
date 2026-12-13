@@ -144,6 +144,8 @@ impl View {
         inherited: Inherited,
         text: &mut impl TextMeasurer,
     ) {
+        let outer_owner = self.painting.canvas.owner();
+        self.painting.canvas.set_owner(Some(self.nodes[index].id));
         let around = self.routing.moving.current;
         let mut opened = self.open_layers(index, pos, presented, inherited);
         let still = self.routing.moving.current == around;
@@ -153,6 +155,7 @@ impl View {
         };
         self.paint_content(index, &mut opened, inherited, text);
         self.unwind(opened.unwind);
+        self.painting.canvas.set_owner(outer_owner);
     }
 
     fn open_layers<'a>(

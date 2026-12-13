@@ -18,6 +18,7 @@ use std::sync::Arc;
 pub(super) enum Painted {
     Leaf(PaintedLeaf),
     Scope {
+        owner: Option<NodeId>,
         values: GroupValues,
         items: Vec<Painted>,
     },
@@ -62,13 +63,22 @@ impl ComponentSlots {
 }
 
 pub(super) enum PaintedLeaf {
-    Commands(Arc<[DrawCommand]>),
+    Commands {
+        owner: Option<NodeId>,
+        commands: Arc<[DrawCommand]>,
+    },
     Canvas {
         node: NodeId,
         commands: Arc<[DrawCommand]>,
     },
-    Image(ImageLeaf),
-    Stream(StreamLeaf),
+    Image {
+        owner: Option<NodeId>,
+        leaf: ImageLeaf,
+    },
+    Stream {
+        owner: Option<NodeId>,
+        leaf: StreamLeaf,
+    },
     Graft(NamespaceId),
 }
 

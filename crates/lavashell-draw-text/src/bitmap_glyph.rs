@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::error::BitmapGlyphError;
 use lavashell_draw::{
-    DrawError, FrameCache, GlyphFaceId, ImageBrush, ImageHandle, ImageSampling, ImageSource,
-    PixelExtent, PixelRect, VectorPoint, WorkingImage, narrow_f64_to_f32,
+    DrawError, FastHashBuilder, GlyphFaceId, ImageBrush, ImageHandle, ImageSampling, ImageSource,
+    PixelExtent, PixelRect, VectorPoint, WeakImageHandle, WorkingImage, narrow_f64_to_f32,
 };
 use lavashell_draw_image::{EncodedImage, ImageSize, LargestImage, decode_premultiplied_srgb_bgra};
 use skrifa::font::Font;
 use skrifa::font::glyph::bitmap::{Bgra, BitmapGlyph, BitmapSource, BitmapStrikes, Origin, Pixels};
 use skrifa::raw::TableProvider;
 use skrifa::{GlyphId, Tag};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -20,7 +21,7 @@ struct BitmapKey {
 
 #[derive(Default)]
 pub(crate) struct BitmapImages {
-    decoded: FrameCache<BitmapKey, ImageHandle>,
+    decoded: HashMap<BitmapKey, WeakImageHandle, FastHashBuilder>,
 }
 
 pub(crate) struct FaceBitmaps<'a> {
@@ -106,7 +107,7 @@ impl BitmapMetrics {
 
 impl BitmapImages {
     pub fn start_frame(&mut self) {
-        self.decoded.start_frame();
+        self.decoded.retain(|_, handle| handle.is_alive());
     }
 
     pub fn brush(
@@ -127,9 +128,14 @@ impl BitmapImages {
             glyph,
             strike: bitmap.strike,
         };
-        let handle = (self.decoded)
-            .get_or_try_insert_with(key, |_| decoded(&bitmap))?
-            .clone();
+        let handle =
+            if let Some(existing) = self.decoded.get(&key).and_then(WeakImageHandle::upgrade) {
+                existing
+            } else {
+                let fresh = decoded(&bitmap)?;
+                self.decoded.extend([(key, fresh.downgrade())]);
+                fresh
+            };
         let extent = handle.pixels().extent();
         Ok(Some(ImageBrush {
             image: ImageSource::Decoded {

@@ -35,7 +35,7 @@ fn grayscale_key(
 
 fn run_fonts_of(instance: &FontInstance) -> Result<(GlyphFaceId, RunFonts), TestError> {
     let face = GlyphFaces::default().id_of(instance)?;
-    Ok((face, RunFonts::new(vec![(face, instance.font())])))
+    Ok((*face, RunFonts::new(vec![(face, instance.font())])))
 }
 
 #[test]
@@ -79,15 +79,19 @@ fn an_instance_keeps_its_face_id_and_another_location_gets_another() -> Result<(
 }
 
 #[test]
-fn a_face_no_frame_asked_for_since_the_last_frame_gets_a_new_id() -> Result<(), TestError> {
+fn a_live_face_keeps_its_id_across_idle_frames_and_drops_when_unreferenced() -> Result<(), TestError>
+{
     let faces = GlyphFaces::default();
     let normal = probe_instance(FaceWeight::NORMAL)?;
-    let first = faces.id_of(&normal)?;
+    let retained = faces.id_of(&normal)?;
+    let first = *retained;
     faces.start_frame();
-    assert_eq!(faces.id_of(&normal)?, first);
     faces.start_frame();
     faces.start_frame();
-    assert_ne!(faces.id_of(&normal)?, first);
+    assert_eq!(*faces.id_of(&normal)?, first);
+    drop(retained);
+    faces.start_frame();
+    assert_ne!(*faces.id_of(&normal)?, first);
     Ok(())
 }
 

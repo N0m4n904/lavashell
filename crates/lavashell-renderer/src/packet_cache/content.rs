@@ -3,8 +3,11 @@ use super::CacheKey;
 use lavashell_core::geometry::Rect;
 use lavashell_core::image::ImageLiveness;
 use lavashell_core::scene::DrawCommand;
-use lavashell_core::scene::tree::{ContentGeneration, InnerCommands};
+use lavashell_core::scene::tree::{ContentGeneration, ImageLeaf, InnerCommands, NodeKey};
+use lavashell_draw::FastHashBuilder;
 use lavashell_ids::UniqueId;
+use std::collections::HashMap;
+use std::hash::Hash;
 use std::sync::{Arc, Weak};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -28,10 +31,125 @@ impl RetainedPacketKey {
     }
 }
 
+pub(super) enum ContentKey<'a> {
+    Packet {
+        key: RetainedPacketKey,
+        commands: &'a Arc<[DrawCommand]>,
+    },
+    Image(&'a ImageLeaf),
+}
+
+impl<'a> ContentKey<'a> {
+    pub(super) fn of(wanted: &'a CacheKey<'a>) -> Self {
+        match wanted {
+            CacheKey::Packet { commands, .. } => Self::Packet {
+                key: RetainedPacketKey::new(commands, PacketSlice::Whole),
+                commands,
+            },
+            CacheKey::InnerCommands { commands, .. } => Self::Packet {
+                key: RetainedPacketKey::new(commands, PacketSlice::Inner),
+                commands,
+            },
+            CacheKey::Image(image) => Self::Image(image),
+        }
+    }
+}
+
+pub(super) fn packet_matches(
+    liveness: &Weak<[DrawCommand]>,
+    commands: &Arc<[DrawCommand]>,
+) -> bool {
+    liveness
+        .upgrade()
+        .is_some_and(|live| Arc::ptr_eq(&live, commands))
+}
+
 pub(super) struct ImageMeta {
     pub(super) liveness: ImageLiveness,
     pub(super) destination: Rect,
     pub(super) frame: Rect,
+}
+
+impl ImageMeta {
+    pub(super) fn matches_geometry(&self, image: &ImageLeaf) -> bool {
+        self.destination == image.destination() && self.frame == image.frame()
+    }
+
+    pub(super) fn matches_live(&self, image: &ImageLeaf) -> bool {
+        self.liveness.is_alive() && self.matches_geometry(image)
+    }
+}
+
+fn remove_if_owner<K: Eq + Hash>(
+    map: &mut HashMap<K, NodeKey, FastHashBuilder>,
+    key: &K,
+    owner: NodeKey,
+) {
+    if map.get(key) == Some(&owner) {
+        let removed = map.remove(key);
+        debug_assert_eq!(removed, Some(owner));
+    }
+}
+
+#[derive(Default)]
+pub(super) struct LiveIndex {
+    packets: HashMap<RetainedPacketKey, NodeKey, FastHashBuilder>,
+    images: HashMap<UniqueId, NodeKey, FastHashBuilder>,
+}
+
+impl LiveIndex {
+    pub(super) fn insert(&mut self, key: NodeKey, content: &CachedContent) {
+        match content {
+            CachedContent::Packet { key: packet, .. }
+            | CachedContent::InnerCommands { key: packet, .. } => {
+                self.packets.extend([(*packet, key)]);
+            }
+            CachedContent::Image { id, .. } => {
+                self.images.extend([(id.clone(), key)]);
+            }
+        }
+    }
+
+    pub(super) fn remove(&mut self, key: NodeKey, content: &CachedContent) {
+        match content {
+            CachedContent::Packet { key: packet, .. }
+            | CachedContent::InnerCommands { key: packet, .. } => {
+                remove_if_owner(&mut self.packets, packet, key);
+            }
+            CachedContent::Image { id, .. } => {
+                remove_if_owner(&mut self.images, id, key);
+            }
+        }
+    }
+
+    pub(super) fn update_packet(
+        &mut self,
+        key: NodeKey,
+        old: Option<RetainedPacketKey>,
+        new: Option<RetainedPacketKey>,
+    ) {
+        if old == new {
+            return;
+        }
+        if let Some(old) = old {
+            remove_if_owner(&mut self.packets, &old, key);
+        }
+        if let Some(new) = new {
+            self.packets.extend([(new, key)]);
+        }
+    }
+
+    pub(super) fn donor_of(&self, wanted: &CacheKey<'_>) -> Option<NodeKey> {
+        match ContentKey::of(wanted) {
+            ContentKey::Packet { key, .. } => self.packets.get(&key).copied(),
+            ContentKey::Image(image) => self.images.get(&image.image().id()).copied(),
+        }
+    }
+}
+
+pub(super) enum StashTarget {
+    Packet(RetainedPacketKey, Weak<[DrawCommand]>),
+    Image(UniqueId, ImageMeta),
 }
 
 pub(super) enum CachedContent {
@@ -83,6 +201,51 @@ impl CachedContent {
                     frame: image.frame(),
                 },
             },
+        }
+    }
+
+    pub(super) fn packet_key(&self) -> Option<RetainedPacketKey> {
+        match self {
+            Self::Packet { key, .. } | Self::InnerCommands { key, .. } => Some(*key),
+            Self::Image { .. } => None,
+        }
+    }
+
+    pub(super) fn into_stash_target(self) -> Option<StashTarget> {
+        match self {
+            Self::Packet { key, liveness, .. } => {
+                (liveness.strong_count() > 0).then_some(StashTarget::Packet(key, liveness))
+            }
+            Self::InnerCommands {
+                key,
+                liveness,
+                inner,
+                ..
+            } => {
+                drop(inner);
+                (liveness.strong_count() > 0).then_some(StashTarget::Packet(key, liveness))
+            }
+            Self::Image { id, meta, .. } => meta
+                .liveness
+                .is_alive()
+                .then_some(StashTarget::Image(id, meta)),
+        }
+    }
+
+    pub(super) fn matches_shifted(&self, wanted: &CacheKey<'_>) -> bool {
+        match (self, ContentKey::of(wanted)) {
+            (
+                Self::Packet { key, liveness, .. } | Self::InnerCommands { key, liveness, .. },
+                ContentKey::Packet {
+                    key: wanted_key,
+                    commands,
+                },
+            ) => *key == wanted_key && packet_matches(liveness, commands),
+            (Self::Image { id, meta, .. }, ContentKey::Image(image)) => {
+                *id == image.image().id() && meta.matches_live(image)
+            }
+            (Self::Packet { .. } | Self::InnerCommands { .. }, ContentKey::Image(_))
+            | (Self::Image { .. }, ContentKey::Packet { .. }) => false,
         }
     }
 

@@ -2,7 +2,7 @@
 use crate::bitmap_glyph::{BitmapImages, BitmapMetrics, GlyphPlacement};
 use crate::error::{GlyphMaskError, TextError};
 use lavashell_draw::{
-    DrawError, FillRule, FrameCache, GlyphFaceId, GlyphMask, GlyphMaskKey, GlyphMaskKind,
+    DrawError, FastHashBuilder, FillRule, GlyphFaceId, GlyphMask, GlyphMaskKey, GlyphMaskKind,
     GlyphMaskPixels, GlyphMasks, PathCommand, PathContour, PathData, PixelExtent, PixelRect,
     ScalarError, VectorPoint, narrow_f64_to_f32, pixel_at_or_below, whole_number_at_or_below,
 };
@@ -13,26 +13,32 @@ use skrifa::font::Font;
 use skrifa::font::glyph::bitmap::{Mask, Pixels};
 use skrifa::font::glyph::outline::{DrawMemory, DrawOptions, PathElement};
 use skrifa::font::glyph::{GlyphSource, GlyphSourceOrder};
-use std::sync::{Mutex, PoisonError};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, PoisonError, Weak};
+
+type FaceIds = HashMap<(FaceId, Vec<AxisSetting>), Weak<GlyphFaceId>, FastHashBuilder>;
 
 #[derive(Default)]
 pub struct GlyphFaces {
-    ids: Mutex<FrameCache<(FaceId, Vec<AxisSetting>), GlyphFaceId>>,
+    ids: Mutex<FaceIds>,
     bitmaps: Mutex<BitmapImages>,
 }
 
 impl GlyphFaces {
-    pub fn id_of(&self, instance: &FontInstance) -> Result<GlyphFaceId, TextError> {
+    pub fn id_of(&self, instance: &FontInstance) -> Result<Arc<GlyphFaceId>, TextError> {
         let mut ids = self.ids.lock().unwrap_or_else(PoisonError::into_inner);
         let identity = (instance.id(), instance.location().to_vec());
-        (ids.get_or_try_insert_with(identity, |_| {
-            GlyphFaceId::next().ok_or(TextError::FaceIdsUsedUp)
-        }))
-        .copied()
+        if let Some(existing) = ids.get(&identity).and_then(Weak::upgrade) {
+            return Ok(existing);
+        }
+        let id = Arc::new(GlyphFaceId::next().ok_or(TextError::FaceIdsUsedUp)?);
+        ids.extend([(identity, Arc::downgrade(&id))]);
+        Ok(id)
     }
 
     pub fn start_frame(&self) {
-        (self.ids.lock().unwrap_or_else(PoisonError::into_inner)).start_frame();
+        (self.ids.lock().unwrap_or_else(PoisonError::into_inner))
+            .retain(|_, face| face.strong_count() > 0);
         (self.bitmaps.lock().unwrap_or_else(PoisonError::into_inner)).start_frame();
     }
 
@@ -42,17 +48,17 @@ impl GlyphFaces {
 }
 
 pub(crate) struct RunFonts {
-    fonts: Vec<(GlyphFaceId, Font)>,
+    fonts: Vec<(Arc<GlyphFaceId>, Font)>,
 }
 
 impl RunFonts {
-    pub(crate) const fn new(fonts: Vec<(GlyphFaceId, Font)>) -> Self {
+    pub(crate) const fn new(fonts: Vec<(Arc<GlyphFaceId>, Font)>) -> Self {
         Self { fonts }
     }
 
     fn font(&self, face: GlyphFaceId) -> Result<&Font, ErasedFailure> {
         (self.fonts.iter())
-            .find_map(|(id, font)| (*id == face).then_some(font))
+            .find_map(|(id, font)| (**id == face).then_some(font))
             .ok_or(GlyphMaskError::UnknownFace { face })
             .map_err(ErasedFailure::of)
     }

@@ -1,13 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::BridgeError;
-use super::brush::paint;
-use crate::cached_paths::CachedPaths;
+use super::{BridgeError, Recording};
 use lavashell_core::prelude::{Brush, Dp, Point};
 use lavashell_core::scene::PathSegments;
 use lavashell_draw::{FillRule, LeafDraft, PositiveScalar, Stroke, StrokeCap, StrokeJoin};
 
 pub(super) fn record(
-    paths: &CachedPaths,
+    recording: &Recording<'_>,
     start: Point,
     segments: &PathSegments,
     closed: bool,
@@ -15,8 +13,8 @@ pub(super) fn record(
     stroke: Option<Dp>,
     leaf: &mut LeafDraft,
 ) -> Result<(), BridgeError> {
-    let path = paths.path_data(start, segments, closed)?;
-    let Some(paint) = paint(brush)? else {
+    let path = recording.paths().path_data(start, segments, closed)?;
+    let Some(paint) = recording.paint(brush)? else {
         return Ok(());
     };
     match stroke {

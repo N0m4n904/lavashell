@@ -9,6 +9,7 @@ use crate::scene::tree::{
 use crate::shape::RoundedRect;
 use crate::ui::NodeId;
 use crate::view::retained::RetainedCanvases;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -21,10 +22,12 @@ pub(super) enum NodeIdentity {
     },
     Leaf {
         enclosing: Option<GroupId>,
+        owner: Option<NodeId>,
         index: usize,
     },
     Scope {
         enclosing: Option<GroupId>,
+        owner: Option<NodeId>,
         index: usize,
     },
 }
@@ -32,8 +35,8 @@ pub(super) enum NodeIdentity {
 #[derive(Default)]
 pub(super) struct Counters {
     enclosing: Option<GroupId>,
-    leaves: usize,
-    scopes: usize,
+    leaves: HashMap<Option<NodeId>, usize>,
+    scopes: HashMap<Option<NodeId>, usize>,
 }
 
 impl Counters {
@@ -51,25 +54,30 @@ impl Counters {
                 enclosing: self.enclosing,
                 node: *node,
             },
-            PaintedLeaf::Commands(_) | PaintedLeaf::Image(_) | PaintedLeaf::Stream(_) => {
-                let index = self.leaves;
-                self.leaves += 1;
-                NodeIdentity::Leaf {
-                    enclosing: self.enclosing,
-                    index,
-                }
-            }
+            PaintedLeaf::Commands { owner, .. }
+            | PaintedLeaf::Image { owner, .. }
+            | PaintedLeaf::Stream { owner, .. } => NodeIdentity::Leaf {
+                enclosing: self.enclosing,
+                owner: *owner,
+                index: next_ordinal(&mut self.leaves, *owner),
+            },
         }
     }
 
-    pub fn scope_identity(&mut self) -> NodeIdentity {
-        let index = self.scopes;
-        self.scopes += 1;
+    pub fn scope_identity(&mut self, owner: Option<NodeId>) -> NodeIdentity {
         NodeIdentity::Scope {
             enclosing: self.enclosing,
-            index,
+            owner,
+            index: next_ordinal(&mut self.scopes, owner),
         }
     }
+}
+
+fn next_ordinal(counts: &mut HashMap<Option<NodeId>, usize>, owner: Option<NodeId>) -> usize {
+    let counter = counts.entry(owner).or_insert(0);
+    let index = *counter;
+    *counter += 1;
+    index
 }
 
 pub(super) fn replacement(
@@ -78,15 +86,19 @@ pub(super) fn replacement(
     canvases: &RetainedCanvases,
 ) -> Result<Option<Content>, UnbalancedRestore> {
     let unchanged = match (painted, shown) {
-        (PaintedLeaf::Commands(commands), Some(Content::Packet(shown))) => {
+        (PaintedLeaf::Commands { commands, .. }, Some(Content::Packet(shown))) => {
             Arc::ptr_eq(shown.commands(), commands) || shown.commands()[..] == commands[..]
         }
         (PaintedLeaf::Canvas { node, commands }, Some(Content::Packet(shown))) => {
             let current = canvases.commands(*node).unwrap_or(commands);
             Arc::ptr_eq(shown.commands(), current) || shown.commands()[..] == current[..]
         }
-        (PaintedLeaf::Image(image), Some(Content::Image(shown))) => shown.shows_same(image),
-        (PaintedLeaf::Stream(stream), Some(Content::Stream(shown))) => shown.shows_same(stream),
+        (PaintedLeaf::Image { leaf: image, .. }, Some(Content::Image(shown))) => {
+            shown.shows_same(image)
+        }
+        (PaintedLeaf::Stream { leaf: stream, .. }, Some(Content::Stream(shown))) => {
+            shown.shows_same(stream)
+        }
         (PaintedLeaf::Graft(namespace), Some(Content::Graft(shown))) => namespace == shown,
         _ => false,
     };
@@ -94,13 +106,13 @@ pub(super) fn replacement(
         return Ok(None);
     }
     let content = match painted {
-        PaintedLeaf::Commands(commands) => Content::Packet(Packet::new(commands.clone())?),
+        PaintedLeaf::Commands { commands, .. } => Content::Packet(Packet::new(commands.clone())?),
         PaintedLeaf::Canvas { node, commands } => {
             let current = canvases.commands(*node).unwrap_or(commands);
             Content::Packet(Packet::new(current.clone())?)
         }
-        PaintedLeaf::Image(image) => Content::Image(image.clone()),
-        PaintedLeaf::Stream(stream) => Content::Stream(stream.clone()),
+        PaintedLeaf::Image { leaf: image, .. } => Content::Image(image.clone()),
+        PaintedLeaf::Stream { leaf: stream, .. } => Content::Stream(stream.clone()),
         PaintedLeaf::Graft(namespace) => Content::Graft(*namespace),
     };
     Ok(Some(content))

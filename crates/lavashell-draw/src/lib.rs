@@ -87,7 +87,7 @@ pub use gradient::{
 pub use image::WorkingImage;
 pub use image_brush::{
     ExternalImageId, ImageBrush, ImageFilter, ImageHandle, ImageId, ImageSampling, ImageSource,
-    mip_level_of_detail,
+    WeakImageHandle, mip_level_of_detail,
 };
 pub use lavashell_thread_cpu_clock::{ThreadCpuClockError, ThreadCpuStamp};
 pub use paint::{Brush, Paint};

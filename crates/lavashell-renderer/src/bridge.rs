@@ -34,19 +34,22 @@ use crate::shader_fills::ShaderFills;
 use crate::source_filters::SourceFilters;
 use crate::text::{TextPainting, failure_of as text_failure};
 pub(crate) use blend::blend_mode;
+pub(crate) use brush::GradientPaints;
 pub(crate) use color::working_color;
 pub(crate) use geometry::{
     TransformMapping, clip_rect, elliptical_rect_contour, pixel_rect, point, polygon_contour,
     rounded_rect, rounded_rect_contour, transform, transform_mapping,
 };
-use lavashell_core::prelude::{BlendMode, DrawCommand, NumberError, ShaderFillId, SourceFilterId};
+use lavashell_core::prelude::{
+    BlendMode, Brush as SceneBrush, DrawCommand, NumberError, ShaderFillId, SourceFilterId,
+};
 use lavashell_core::scene::tree::{GroupScope, LeafContent};
 use lavashell_core::shape::Shape;
 use lavashell_core::surface::SurfaceId;
-use lavashell_draw::{DrawError, LeafDraft, PathData, PositiveScalar, UnionField};
-use lavashell_draw_text::TextError;
+use lavashell_draw::{DrawError, LeafDraft, Paint, PathData, PositiveScalar, UnionField};
+use lavashell_draw_text::{Paragraph, TextError};
 pub(crate) use opacity::record as record_opacity;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::slice::Iter;
 use std::sync::Arc;
 use traced_outlines::TracedOutlines;
@@ -102,10 +105,12 @@ pub(crate) struct Recording<'r> {
     text: &'r TextPainting,
     images: &'r DecodedImages,
     paths: &'r CachedPaths,
+    gradients: &'r GradientPaints,
     pixels_per_dp: f64,
     stretch_inside: Cell<f64>,
     depends_on_scale: Cell<bool>,
     traced_outlines: TracedOutlines,
+    retained_paragraphs: RefCell<Vec<Arc<Paragraph>>>,
 }
 
 impl<'r> Recording<'r> {
@@ -120,15 +125,25 @@ impl<'r> Recording<'r> {
             text: recorder.text,
             images: recorder.images,
             paths: recorder.paths,
+            gradients: recorder.gradients,
             pixels_per_dp: placement.pixels_per_dp,
             stretch_inside: Cell::new(1.0),
             depends_on_scale: Cell::new(false),
             traced_outlines: TracedOutlines::default(),
+            retained_paragraphs: RefCell::new(Vec::new()),
         }
     }
 
     pub fn depends_on_scale(&self) -> bool {
         self.depends_on_scale.get()
+    }
+
+    pub(super) fn retain_paragraph(&self, paragraph: Arc<Paragraph>) {
+        self.retained_paragraphs.borrow_mut().push(paragraph);
+    }
+
+    pub fn into_retained_paragraphs(self) -> Vec<Arc<Paragraph>> {
+        self.retained_paragraphs.into_inner()
     }
 
     pub fn device_pixels(&self, dp: f64) -> f64 {
@@ -157,6 +172,14 @@ impl<'r> Recording<'r> {
 
     pub const fn images(&self) -> &'r DecodedImages {
         self.images
+    }
+
+    pub const fn paths(&self) -> &'r CachedPaths {
+        self.paths
+    }
+
+    pub(super) fn paint(&self, brush: &SceneBrush) -> Result<Option<Paint>, BridgeError> {
+        self.gradients.paint(brush)
     }
 
     fn traced_outline(
@@ -309,14 +332,14 @@ impl<'r> Recording<'r> {
                 center,
                 radius,
                 brush,
-            } => circle::record(*center, *radius, brush, leaf),
+            } => circle::record(self, *center, *radius, brush, leaf),
             DrawCommand::Path {
                 start,
                 segments,
                 closed,
                 brush,
                 stroke,
-            } => path::record(self.paths, *start, segments, *closed, brush, *stroke, leaf),
+            } => path::record(self, *start, segments, *closed, brush, *stroke, leaf),
             DrawCommand::Text { text, rect, style } => text::record(self, text, *rect, style, leaf),
             DrawCommand::PrivateText { text, rect, style } => {
                 private_text::record(self, text, *rect, style, leaf)

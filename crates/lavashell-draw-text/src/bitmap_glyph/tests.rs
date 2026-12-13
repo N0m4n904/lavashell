@@ -242,3 +242,57 @@ fn a_bitmap_of_a_face_decodes_once_across_frames_and_a_glyph_without_one_has_non
     assert!(brush(0)?.is_none());
     Ok(())
 }
+
+#[test]
+fn retained_bitmaps_survive_animated_frames_and_sweep_once_dropped() -> Result<(), BitmapTestFailure>
+{
+    let png = encode_png(&four_by_two_bitmap()?, OutputColorSpace::SrgbRgba8)?;
+    let font = sbix_font(*b"png ", &png)?;
+    let bitmaps = FaceBitmaps::of(&font);
+    let placement = placement()?;
+    let glyph = u32::from(BITMAP_GLYPH);
+    let faces = GlyphFaces::default();
+    let static_faces: Vec<GlyphFaceId> = (0..100).map(|_| face()).collect::<Result<_, _>>()?;
+    let mut retained = Vec::with_capacity(static_faces.len());
+    for &static_face in &static_faces {
+        let brush = faces
+            .with_bitmaps(|images| images.brush(&bitmaps, static_face, glyph, &placement))?
+            .ok_or(BitmapTestFailure::Missing("static bitmap"))?;
+        retained.push(brush);
+    }
+    for _ in 0..10_u8 {
+        faces.start_frame();
+        let animated_face = face()?;
+        let animated = faces
+            .with_bitmaps(|images| images.brush(&bitmaps, animated_face, glyph, &placement))?
+            .ok_or(BitmapTestFailure::Missing("animated bitmap"))?;
+        drop(animated);
+    }
+    faces.start_frame();
+    for (&static_face, kept) in static_faces.iter().zip(&retained) {
+        let again = faces
+            .with_bitmaps(|images| images.brush(&bitmaps, static_face, glyph, &placement))?
+            .ok_or(BitmapTestFailure::Missing("cached static bitmap"))?;
+        assert_eq!(again.image, kept.image);
+    }
+    let original_images: Vec<ImageSource> = retained.into_iter().map(|brush| brush.image).collect();
+    let original_ids: Vec<_> = original_images
+        .iter()
+        .map(|source| match source {
+            ImageSource::Decoded { image, .. } => Ok(image.id()),
+            ImageSource::External { .. } => Err(BitmapTestFailure::Missing("decoded image")),
+        })
+        .collect::<Result<_, _>>()?;
+    drop(original_images);
+    faces.start_frame();
+    for (&static_face, original_id) in static_faces.iter().zip(original_ids) {
+        let reloaded = faces
+            .with_bitmaps(|images| images.brush(&bitmaps, static_face, glyph, &placement))?
+            .ok_or(BitmapTestFailure::Missing("reloaded bitmap"))?;
+        let ImageSource::Decoded { image, .. } = reloaded.image else {
+            return Err(BitmapTestFailure::Missing("decoded image"));
+        };
+        assert_ne!(image.id(), original_id);
+    }
+    Ok(())
+}

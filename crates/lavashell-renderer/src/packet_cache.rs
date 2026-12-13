@@ -3,15 +3,19 @@ mod content;
 
 use crate::Painter;
 use crate::bridge::LeafPlacement;
-use content::{CachedContent, ImageMeta, PacketSlice, RetainedPacketKey};
+use content::{
+    CachedContent, ContentKey, ImageMeta, LiveIndex, RetainedPacketKey, StashTarget, packet_matches,
+};
 use lavashell_core::frame::RenderStats;
 use lavashell_core::scene::DrawCommand;
 use lavashell_core::scene::tree::{ContentGeneration, ImageLeaf, NodeKey, OuterRigidTransform};
 use lavashell_core::surface::SurfaceId;
 use lavashell_draw::{FastHashBuilder, ResidentLeafId, RetainedLeaf};
+use lavashell_draw_text::Paragraph;
 use lavashell_ids::UniqueId;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 use std::sync::{Arc, Weak};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,29 +61,101 @@ pub(crate) enum CacheKey<'a> {
     Image(&'a ImageLeaf),
 }
 
-struct CachedLeaf {
-    content: CachedContent,
+struct RetainedEntry {
     recorded_scale: RecordedScale,
     leaf: RetainedLeaf,
+    paragraphs: Vec<Arc<Paragraph>>,
+}
+
+impl Drop for RetainedEntry {
+    fn drop(&mut self) {
+        self.paragraphs.clear();
+    }
+}
+
+struct CachedLeaf {
+    content: CachedContent,
+    entry: RetainedEntry,
     last_seen: u64,
 }
 
 struct OffscreenEntry<T> {
     meta: T,
-    recorded_scale: RecordedScale,
-    leaf: RetainedLeaf,
+    entry: RetainedEntry,
+}
+
+enum OffscreenMatch {
+    Matched,
+    MismatchKeep,
+    Dead,
+}
+
+fn take_offscreen_entry<K: Eq + Hash, T>(
+    map: &mut HashMap<K, OffscreenEntry<T>, FastHashBuilder>,
+    key: K,
+    placement: LeafPlacement,
+    classify: impl FnOnce(&T) -> OffscreenMatch,
+) -> Option<RetainedEntry> {
+    if map.is_empty() {
+        return None;
+    }
+    let Entry::Occupied(entry) = map.entry(key) else {
+        return None;
+    };
+    match classify(&entry.get().meta) {
+        OffscreenMatch::Matched => {
+            let taken = entry.remove();
+            taken
+                .entry
+                .recorded_scale
+                .fits(placement)
+                .then_some(taken.entry)
+        }
+        OffscreenMatch::Dead => {
+            drop(entry.remove());
+            None
+        }
+        OffscreenMatch::MismatchKeep => None,
+    }
 }
 
 #[derive(Default)]
 struct SurfaceLeaves {
     frame: u64,
     leaves: HashMap<NodeKey, CachedLeaf, FastHashBuilder>,
+    live_index: LiveIndex,
     offscreen_packets:
         HashMap<RetainedPacketKey, OffscreenEntry<Weak<[DrawCommand]>>, FastHashBuilder>,
     offscreen_images: HashMap<UniqueId, OffscreenEntry<ImageMeta>, FastHashBuilder>,
 }
 
 impl SurfaceLeaves {
+    fn take_shifted_live(
+        &mut self,
+        key: NodeKey,
+        wanted: &CacheKey<'_>,
+        placement: LeafPlacement,
+        frame: u64,
+    ) -> Option<(NodeKey, RetainedEntry)> {
+        let donor_key = self.live_index.donor_of(wanted)?;
+        if donor_key == key {
+            return None;
+        }
+        let Entry::Occupied(slot) = self.leaves.entry(donor_key) else {
+            return None;
+        };
+        let donor = slot.get();
+        if donor.last_seen == frame
+            || !donor.entry.recorded_scale.fits(placement)
+            || !donor.content.matches_shifted(wanted)
+        {
+            return None;
+        }
+        let donor = slot.remove();
+        self.live_index.remove(donor_key, &donor.content);
+        Some((donor_key, donor.entry))
+    }
+
     fn stash_offscreen(
         offscreen_packets: &mut HashMap<
             RetainedPacketKey,
@@ -89,49 +165,15 @@ impl SurfaceLeaves {
         offscreen_images: &mut HashMap<UniqueId, OffscreenEntry<ImageMeta>, FastHashBuilder>,
         evicted: CachedLeaf,
     ) {
-        let CachedLeaf {
-            content,
-            recorded_scale,
-            leaf,
-            ..
-        } = evicted;
-        match content {
-            CachedContent::Packet { key, liveness, .. } => {
-                if liveness.strong_count() > 0 {
-                    drop(offscreen_packets.insert(
-                        key,
-                        OffscreenEntry {
-                            meta: liveness,
-                            recorded_scale,
-                            leaf,
-                        },
-                    ));
-                }
+        let CachedLeaf { content, entry, .. } = evicted;
+        match content.into_stash_target() {
+            Some(StashTarget::Packet(key, meta)) => {
+                drop(offscreen_packets.insert(key, OffscreenEntry { meta, entry }));
             }
-            CachedContent::InnerCommands { key, liveness, .. } => {
-                if liveness.strong_count() > 1 {
-                    drop(offscreen_packets.insert(
-                        key,
-                        OffscreenEntry {
-                            meta: liveness,
-                            recorded_scale,
-                            leaf,
-                        },
-                    ));
-                }
+            Some(StashTarget::Image(id, meta)) => {
+                drop(offscreen_images.insert(id, OffscreenEntry { meta, entry }));
             }
-            CachedContent::Image { id, meta, .. } => {
-                if meta.liveness.is_alive() {
-                    drop(offscreen_images.insert(
-                        id,
-                        OffscreenEntry {
-                            meta,
-                            recorded_scale,
-                            leaf,
-                        },
-                    ));
-                }
-            }
+            None => {}
         }
     }
 
@@ -139,76 +181,41 @@ impl SurfaceLeaves {
         &mut self,
         wanted: &CacheKey<'_>,
         placement: LeafPlacement,
-    ) -> Option<(RecordedScale, RetainedLeaf)> {
-        match wanted {
-            CacheKey::Packet { commands, .. } => {
-                self.take_offscreen_packet(PacketSlice::Whole, commands, placement)
+    ) -> Option<RetainedEntry> {
+        match ContentKey::of(wanted) {
+            ContentKey::Packet { key, commands } => {
+                take_offscreen_entry(&mut self.offscreen_packets, key, placement, |liveness| {
+                    if packet_matches(liveness, commands) {
+                        OffscreenMatch::Matched
+                    } else if liveness.strong_count() == 0 {
+                        OffscreenMatch::Dead
+                    } else {
+                        OffscreenMatch::MismatchKeep
+                    }
+                })
             }
-            CacheKey::InnerCommands { commands, .. } => {
-                self.take_offscreen_packet(PacketSlice::Inner, commands, placement)
-            }
-            CacheKey::Image(image) => self.take_offscreen_image(image, placement),
+            ContentKey::Image(image) => take_offscreen_entry(
+                &mut self.offscreen_images,
+                image.image().id(),
+                placement,
+                |meta| {
+                    if !meta.liveness.is_alive() {
+                        OffscreenMatch::Dead
+                    } else if meta.matches_geometry(image) {
+                        OffscreenMatch::Matched
+                    } else {
+                        OffscreenMatch::MismatchKeep
+                    }
+                },
+            ),
         }
     }
+}
 
-    fn take_offscreen_packet(
-        &mut self,
-        slice: PacketSlice,
-        commands: &Arc<[DrawCommand]>,
-        placement: LeafPlacement,
-    ) -> Option<(RecordedScale, RetainedLeaf)> {
-        if self.offscreen_packets.is_empty() {
-            return None;
-        }
-        let packet_key = RetainedPacketKey::new(commands, slice);
-        let Entry::Occupied(entry) = self.offscreen_packets.entry(packet_key) else {
-            return None;
-        };
-        let cached = entry.get();
-        let same_commands = cached
-            .meta
-            .upgrade()
-            .is_some_and(|live| Arc::ptr_eq(&live, commands));
-        if !same_commands {
-            if cached.meta.strong_count() == 0 {
-                drop(entry.remove());
-            }
-            return None;
-        }
-        let taken = entry.remove();
-        taken
-            .recorded_scale
-            .fits(placement)
-            .then_some((taken.recorded_scale, taken.leaf))
-    }
-
-    fn take_offscreen_image(
-        &mut self,
-        image: &ImageLeaf,
-        placement: LeafPlacement,
-    ) -> Option<(RecordedScale, RetainedLeaf)> {
-        if self.offscreen_images.is_empty() {
-            return None;
-        }
-        let Entry::Occupied(entry) = self.offscreen_images.entry(image.image().id()) else {
-            return None;
-        };
-        let cached = entry.get();
-        if !cached.meta.liveness.is_alive() {
-            drop(entry.remove());
-            return None;
-        }
-        let same_geometry =
-            cached.meta.destination == image.destination() && cached.meta.frame == image.frame();
-        if !same_geometry {
-            return None;
-        }
-        let taken = entry.remove();
-        taken
-            .recorded_scale
-            .fits(placement)
-            .then_some((taken.recorded_scale, taken.leaf))
-    }
+#[derive(Clone, Copy)]
+enum ReplacedLeaf {
+    Discard,
+    StashOffscreen,
 }
 
 pub(crate) struct PacketCache {
@@ -221,6 +228,7 @@ pub(crate) struct SurfacePacketCache<'a> {
     entries: &'a mut SurfaceLeaves,
     frame: u64,
     seen_live: usize,
+    vacated: HashSet<NodeKey, FastHashBuilder>,
     caching: PacketCaching,
     pub stats: &'a mut RenderStats,
 }
@@ -230,33 +238,93 @@ impl SurfacePacketCache<'_> {
         self.caching == PacketCaching::Enabled
     }
 
+    fn store_live(
+        &mut self,
+        key: NodeKey,
+        content: CachedContent,
+        entry: RetainedEntry,
+        replaced: ReplacedLeaf,
+    ) {
+        let cached = CachedLeaf {
+            content,
+            entry,
+            last_seen: self.frame,
+        };
+        let old = match self.entries.leaves.entry(key) {
+            Entry::Occupied(mut slot) => {
+                let previous = slot.insert(cached);
+                self.entries.live_index.remove(key, &previous.content);
+                self.entries.live_index.insert(key, &slot.get().content);
+                Some(previous)
+            }
+            Entry::Vacant(slot) => {
+                let inserted = slot.insert(cached);
+                self.entries.live_index.insert(key, &inserted.content);
+                None
+            }
+        };
+        match old {
+            Some(previous) if previous.last_seen == self.frame => {}
+            Some(previous) => {
+                self.seen_live += 1;
+                if matches!(replaced, ReplacedLeaf::StashOffscreen) {
+                    SurfaceLeaves::stash_offscreen(
+                        &mut self.entries.offscreen_packets,
+                        &mut self.entries.offscreen_images,
+                        previous,
+                    );
+                }
+            }
+            None => {
+                self.seen_live += 1;
+            }
+        }
+    }
+
     pub fn leaf(
         &mut self,
         key: NodeKey,
         wanted: &CacheKey<'_>,
         placement: LeafPlacement,
     ) -> Option<RetainedLeaf> {
-        if let Some(cached) = self.entries.leaves.get_mut(&key) {
-            if cached.recorded_scale.fits(placement) && cached.content.match_and_refresh(wanted) {
-                if cached.last_seen != self.frame {
-                    cached.last_seen = self.frame;
-                    self.seen_live += 1;
+        let existing_live = if let Some(cached) = self.entries.leaves.get_mut(&key) {
+            if cached.entry.recorded_scale.fits(placement) {
+                let before = cached.content.packet_key();
+                if cached.content.match_and_refresh(wanted) {
+                    let after = cached.content.packet_key();
+                    if cached.last_seen != self.frame {
+                        cached.last_seen = self.frame;
+                        self.seen_live += 1;
+                    }
+                    let leaf = cached.entry.leaf.clone();
+                    self.entries.live_index.update_packet(key, before, after);
+                    self.stats.cache_hits += 1;
+                    return Some(leaf);
                 }
-                self.stats.cache_hits += 1;
-                return Some(cached.leaf.clone());
             }
-            self.stats.cache_misses += 1;
-            return None;
-        }
-        if let Some((recorded_scale, leaf)) = self.entries.take_offscreen(wanted, placement) {
-            let cached = CachedLeaf {
-                content: CachedContent::from_key(wanted),
-                recorded_scale,
-                leaf: leaf.clone(),
-                last_seen: self.frame,
-            };
-            drop(self.entries.leaves.insert(key, cached));
-            self.seen_live += 1;
+            true
+        } else {
+            false
+        };
+        let can_shift_live = existing_live || self.vacated.remove(&key);
+        let rescued = self.entries.take_offscreen(wanted, placement).or_else(|| {
+            if !can_shift_live {
+                return None;
+            }
+            let (donor_key, entry) = self
+                .entries
+                .take_shifted_live(key, wanted, placement, self.frame)?;
+            self.vacated.extend([donor_key]);
+            Some(entry)
+        });
+        if let Some(entry) = rescued {
+            let leaf = entry.leaf.clone();
+            self.store_live(
+                key,
+                CachedContent::from_key(wanted),
+                entry,
+                ReplacedLeaf::StashOffscreen,
+            );
             self.stats.cache_hits += 1;
             return Some(leaf);
         }
@@ -268,7 +336,7 @@ impl SurfacePacketCache<'_> {
         self.entries
             .leaves
             .get(&key)
-            .map(|cached| cached.leaf.resident_id().clone())
+            .map(|cached| cached.entry.leaf.resident_id().clone())
     }
 
     pub fn keep(
@@ -277,20 +345,21 @@ impl SurfacePacketCache<'_> {
         content: &CacheKey<'_>,
         recorded_scale: RecordedScale,
         leaf: RetainedLeaf,
+        paragraphs: Vec<Arc<Paragraph>>,
     ) {
         if self.caching == PacketCaching::Disabled {
             return;
         }
-        let cached = CachedLeaf {
-            content: CachedContent::from_key(content),
-            recorded_scale,
-            leaf,
-            last_seen: self.frame,
-        };
-        let previous = self.entries.leaves.insert(key, cached);
-        if previous.is_none_or(|old| old.last_seen != self.frame) {
-            self.seen_live += 1;
-        }
+        self.store_live(
+            key,
+            CachedContent::from_key(content),
+            RetainedEntry {
+                recorded_scale,
+                leaf,
+                paragraphs,
+            },
+            ReplacedLeaf::Discard,
+        );
     }
 
     pub fn retain_live(&mut self, mut is_live: impl FnMut(NodeKey) -> bool) {
@@ -299,12 +368,13 @@ impl SurfacePacketCache<'_> {
         }
         let frame = self.frame;
         let mut evicted_any = false;
-        for (_, cached) in self
+        for (evicted_key, cached) in self
             .entries
             .leaves
             .extract_if(|&key, cached| cached.last_seen != frame && !is_live(key))
         {
             evicted_any = true;
+            self.entries.live_index.remove(evicted_key, &cached.content);
             SurfaceLeaves::stash_offscreen(
                 &mut self.entries.offscreen_packets,
                 &mut self.entries.offscreen_images,
@@ -345,6 +415,7 @@ impl PacketCache {
             entries,
             frame,
             seen_live: 0,
+            vacated: HashSet::with_hasher(FastHashBuilder::new()),
             caching: self.caching,
             stats: &mut self.stats,
         }

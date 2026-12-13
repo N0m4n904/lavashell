@@ -21,14 +21,19 @@ fn items(painted: &[Painted]) -> Vec<Item> {
     (painted.iter())
         .map(|painted| match painted {
             Painted::Leaf(
-                PaintedLeaf::Commands(commands) | PaintedLeaf::Canvas { commands, .. },
+                PaintedLeaf::Commands { commands, .. } | PaintedLeaf::Canvas { commands, .. },
             ) => Item::Leaf(commands.to_vec()),
-            Painted::Leaf(PaintedLeaf::Image(image)) => Item::Picture(image.destination()),
-            Painted::Leaf(PaintedLeaf::Stream(stream)) => Item::Picture(stream.destination()),
+            Painted::Leaf(PaintedLeaf::Image { leaf: image, .. }) => {
+                Item::Picture(image.destination())
+            }
+            Painted::Leaf(PaintedLeaf::Stream { leaf: stream, .. }) => {
+                Item::Picture(stream.destination())
+            }
             Painted::Leaf(PaintedLeaf::Graft(namespace)) => Item::Graft(*namespace),
             Painted::Scope {
                 values,
                 items: inner,
+                ..
             } => Item::Scope(values.clone(), items(inner)),
             Painted::Group { id, .. } => Item::Group(*id),
             Painted::ComponentSlot(id) => Item::Group(GroupId::Component(*id)),
@@ -54,14 +59,18 @@ fn clip(corners: Corners<Radius>) -> Scope {
 fn picture() -> Painted {
     let image = Image::encoded(Vec::new(), 8, 8);
     let leaf = ImageLeaf::fitted(image, BOUNDS, ImageFit::Stretch, BOUNDS.size());
-    Painted::Leaf(PaintedLeaf::Image(leaf))
+    Painted::Leaf(PaintedLeaf::Image { owner: None, leaf })
 }
 
 fn component(commands: Vec<DrawCommand>) -> Painted {
     Painted::Group {
         id: GroupId::Component(NodeId(7)),
         group: placed_at(Point::new(10.dp(), 20.dp())),
-        items: [Painted::Leaf(PaintedLeaf::Commands(commands.into()))].into(),
+        items: [Painted::Leaf(PaintedLeaf::Commands {
+            owner: None,
+            commands: commands.into(),
+        })]
+        .into(),
     }
 }
 
@@ -268,4 +277,71 @@ fn a_group_contains_what_was_painted_while_it_was_open() -> TestResult {
     assert_eq!(items(inner), [Item::Leaf(vec![fill(1.0)])]);
     assert_eq!(items(&painted[..1]), [Item::Leaf(vec![fill(0.0)])]);
     Ok(())
+}
+
+#[test]
+fn a_merged_leaf_keeps_its_first_owner_and_scopes_and_appends_inherit_when_empty() {
+    let mut canvas = Canvas::default();
+    canvas.set_owner(Some(NodeId(10)));
+    canvas.push(fill(0.0));
+    canvas.set_owner(Some(NodeId(20)));
+    canvas.push(fill(1.0));
+    canvas.append(vec![Painted::Leaf(PaintedLeaf::Commands {
+        owner: Some(NodeId(30)),
+        commands: Arc::from([fill(2.0)]),
+    })]);
+    canvas.nest(picture());
+    canvas.set_owner(Some(NodeId(40)));
+    canvas.open_scope(Scope::opacity(0.5));
+    canvas.set_owner(Some(NodeId(50)));
+    canvas.push(fill(3.0));
+    canvas.close();
+    canvas.nest(picture());
+    canvas.set_owner(None);
+    canvas.open_scope(Scope::opacity(0.8));
+    canvas.set_owner(Some(NodeId(60)));
+    canvas.push(fill(4.0));
+    canvas.close();
+    canvas.nest(picture());
+    canvas.set_owner(Some(NodeId(70)));
+    canvas.append(vec![Painted::Leaf(PaintedLeaf::Commands {
+        owner: None,
+        commands: Arc::from([fill(5.0)]),
+    })]);
+    canvas.nest(picture());
+    canvas.set_owner(Some(NodeId(80)));
+    canvas.open_scope(Scope::opacity(0.6));
+    canvas.nest(picture());
+    canvas.close();
+
+    let painted = canvas.finish();
+    let owners: Vec<Option<NodeId>> = painted
+        .iter()
+        .map(|item| match item {
+            Painted::Leaf(
+                PaintedLeaf::Commands { owner, .. }
+                | PaintedLeaf::Image { owner, .. }
+                | PaintedLeaf::Stream { owner, .. },
+            )
+            | Painted::Scope { owner, .. } => *owner,
+            Painted::Leaf(PaintedLeaf::Canvas { node, .. }) => Some(*node),
+            Painted::Leaf(PaintedLeaf::Graft(_))
+            | Painted::Group { .. }
+            | Painted::ComponentSlot(_) => None,
+        })
+        .collect();
+    assert_eq!(
+        owners,
+        [
+            Some(NodeId(10)),
+            None,
+            Some(NodeId(40)),
+            None,
+            Some(NodeId(60)),
+            None,
+            Some(NodeId(70)),
+            None,
+            Some(NodeId(80)),
+        ]
+    );
 }

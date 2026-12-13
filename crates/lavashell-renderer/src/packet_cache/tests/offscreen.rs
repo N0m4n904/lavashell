@@ -37,6 +37,7 @@ fn scrolled_off_packet_and_inner_commands_hit_under_new_node_keys_and_prune_when
         &packet_key(&initial_plain),
         RecordedScale::PixelsPerDp(2.0),
         plain_leaf,
+        Vec::new(),
     );
     cache.surface(surface).keep(
         node_key(11),
@@ -47,6 +48,7 @@ fn scrolled_off_packet_and_inner_commands_hit_under_new_node_keys_and_prune_when
         },
         RecordedScale::PixelsPerDp(2.0),
         split_leaf,
+        Vec::new(),
     );
     drop(initial_plain);
     drop(split);
@@ -115,6 +117,7 @@ fn offscreen_packet_scale_change_competition_and_overwrite_maintain_distinct_lea
         &packet_key(&p1),
         RecordedScale::PixelsPerDp(1.0),
         first_leaf,
+        Vec::new(),
     );
     cache.surface(surface).retain_live(|_| false);
     cache.surface(surface).keep(
@@ -122,6 +125,7 @@ fn offscreen_packet_scale_change_competition_and_overwrite_maintain_distinct_lea
         &packet_key(&p2),
         RecordedScale::PixelsPerDp(2.0),
         second_leaf,
+        Vec::new(),
     );
     cache.surface(surface).retain_live(|_| false);
     assert!(
@@ -157,6 +161,7 @@ fn offscreen_packet_scale_change_competition_and_overwrite_maintain_distinct_lea
         &packet_key(&mismatch),
         RecordedScale::PixelsPerDp(1.0),
         re_stashed,
+        Vec::new(),
     );
     cache.surface(surface).retain_live(|_| false);
 
@@ -203,6 +208,7 @@ fn scrolled_off_image_reuses_matching_geometry_and_evicts_on_scale_change() -> R
         &CacheKey::Image(&first_leaf),
         RecordedScale::PixelsPerDp(1.0),
         retained,
+        Vec::new(),
     );
     cache.surface(surface).retain_live(|_| false);
 
@@ -273,6 +279,7 @@ fn offscreen_image_cache_cleans_up_on_forget_surface_clear_and_drop() -> Result<
         &CacheKey::Image(&first_leaf),
         RecordedScale::Any,
         RetainedLeaf::record(|_| {})?,
+        Vec::new(),
     );
     cache.surface(surface).retain_live(|_| false);
     cache.forget_surface(surface);
@@ -283,6 +290,7 @@ fn offscreen_image_cache_cleans_up_on_forget_surface_clear_and_drop() -> Result<
         &CacheKey::Image(&first_leaf),
         RecordedScale::Any,
         RetainedLeaf::record(|_| {})?,
+        Vec::new(),
     );
     cache.surface(surface).retain_live(|_| false);
     cache.clear();
@@ -301,12 +309,14 @@ fn offscreen_image_cache_cleans_up_on_forget_surface_clear_and_drop() -> Result<
         &CacheKey::Image(&transient_leaf),
         RecordedScale::Any,
         RetainedLeaf::record(|_| {})?,
+        Vec::new(),
     );
     cache.surface(surface).keep(
         node_key(31),
         &packet_key(&sentinel),
         RecordedScale::Any,
         RetainedLeaf::record(|_| {})?,
+        Vec::new(),
     );
     cache
         .surface(surface)
@@ -326,5 +336,103 @@ fn offscreen_image_cache_cleans_up_on_forget_surface_clear_and_drop() -> Result<
             .get(&surface)
             .is_some_and(|entries| entries.offscreen_images.is_empty())
     );
+    Ok(())
+}
+
+#[test]
+fn shifted_live_packets_rescue_without_misses_or_resident_aliasing() -> Result<(), TestError> {
+    let make = |hex: u32| -> Result<(Arc<[DrawCommand]>, RetainedLeaf), TestError> {
+        let commands: Arc<[DrawCommand]> = Arc::from([DrawCommand::Fill {
+            shape: Rect::new(Dp::ZERO, Dp::ZERO, Dp::new(10.0), Dp::new(10.0)).into(),
+            brush: Color::rgb(hex).into(),
+        }]);
+        Ok((commands, RetainedLeaf::record(|_| {})?))
+    };
+    let (a_cmds, a_leaf) = make(0x0011_1111)?;
+    let (b_cmds, b_leaf) = make(0x0022_2222)?;
+    let (c_cmds, c_leaf) = make(0x0033_3333)?;
+    let (a_id, b_id, c_id) = (
+        a_leaf.resident_id().clone(),
+        b_leaf.resident_id().clone(),
+        c_leaf.resident_id().clone(),
+    );
+    let surface = lavashell_test_fixtures::issued_surface_id(12)?;
+    let placement = LeafPlacement { pixels_per_dp: 1.0 };
+    let mut cache = PacketCache::new();
+    {
+        let mut frame = cache.surface(surface);
+        for (node, cmds, leaf) in [
+            (1, &a_cmds, a_leaf),
+            (2, &b_cmds, b_leaf),
+            (3, &c_cmds, c_leaf),
+        ] {
+            let packet = Packet::new(Arc::clone(cmds))?;
+            frame.keep(
+                node_key(node),
+                &packet_key(&packet),
+                RecordedScale::Any,
+                leaf,
+                Vec::new(),
+            );
+        }
+    }
+
+    let (b_shifted, c_shifted) = (
+        Packet::new(Arc::clone(&b_cmds))?,
+        Packet::new(Arc::clone(&c_cmds))?,
+    );
+    {
+        let mut frame = cache.surface(surface);
+        let hit_b = frame
+            .leaf(node_key(1), &packet_key(&b_shifted), placement)
+            .ok_or(TestError::Missing("shifted b"))?;
+        let hit_c = frame
+            .leaf(node_key(2), &packet_key(&c_shifted), placement)
+            .ok_or(TestError::Missing("shifted c"))?;
+        assert_eq!(hit_b.resident_id(), &b_id);
+        assert_eq!(hit_c.resident_id(), &c_id);
+        frame.retain_live(|key| key == node_key(1) || key == node_key(2));
+    }
+    assert_eq!((cache.stats.cache_misses, cache.stats.cache_hits), (0, 2));
+
+    let (a_back, b_back, c_back) = (
+        Packet::new(Arc::clone(&a_cmds))?,
+        Packet::new(Arc::clone(&b_cmds))?,
+        Packet::new(Arc::clone(&c_cmds))?,
+    );
+    {
+        let mut frame = cache.surface(surface);
+        let hit_a = frame
+            .leaf(node_key(1), &packet_key(&a_back), placement)
+            .ok_or(TestError::Missing("returned a"))?;
+        let hit_b = frame
+            .leaf(node_key(2), &packet_key(&b_back), placement)
+            .ok_or(TestError::Missing("returned b"))?;
+        let hit_c = frame
+            .leaf(node_key(3), &packet_key(&c_back), placement)
+            .ok_or(TestError::Missing("returned c"))?;
+        assert_eq!(hit_a.resident_id(), &a_id);
+        assert_eq!(hit_b.resident_id(), &b_id);
+        assert_eq!(hit_c.resident_id(), &c_id);
+        assert_ne!(hit_a.resident_id(), hit_b.resident_id());
+        assert_ne!(hit_b.resident_id(), hit_c.resident_id());
+        frame.retain_live(|key| key == node_key(1) || key == node_key(2) || key == node_key(3));
+    }
+    assert_eq!((cache.stats.cache_misses, cache.stats.cache_hits), (0, 5));
+
+    let duplicate_a = Packet::new(Arc::clone(&a_cmds))?;
+    {
+        let mut frame = cache.surface(surface);
+        let kept_a = frame
+            .leaf(node_key(1), &packet_key(&a_back), placement)
+            .ok_or(TestError::Missing("live a"))?;
+        assert_eq!(kept_a.resident_id(), &a_id);
+        assert!(
+            frame
+                .leaf(node_key(4), &packet_key(&duplicate_a), placement)
+                .is_none()
+        );
+    }
+    assert_eq!((cache.stats.cache_misses, cache.stats.cache_hits), (1, 6));
     Ok(())
 }

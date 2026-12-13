@@ -161,7 +161,7 @@ impl GlyphLayer {
             (placed.iter())
                 .map(|glyph| {
                     let face = glyph.face;
-                    images.brush(&face.bitmaps, face.id, glyph.glyph, &glyph.placement)
+                    images.brush(&face.bitmaps, *face.id, glyph.glyph, &glyph.placement)
                 })
                 .collect()
         });
@@ -207,7 +207,7 @@ impl GlyphLayer {
             .map_err(beyond_geometry)?;
             positioned.push(PositionedGlyph {
                 glyph: RunGlyph {
-                    face: face.id,
+                    face: *face.id,
                     glyph: glyph.glyph,
                     size: face.size,
                 },
@@ -216,7 +216,7 @@ impl GlyphLayer {
             });
         }
         let fonts = (face_keys.iter())
-            .map(|face| (face.id, face.laid_out.font.clone()))
+            .map(|face| (Arc::clone(&face.id), face.laid_out.font.clone()))
             .collect();
         let masks: Arc<dyn GlyphMasks> = Arc::new(RunFonts::new(fonts));
         Ok(ParagraphGlyphs {
@@ -229,7 +229,7 @@ impl GlyphLayer {
 }
 
 struct FaceGlyphs<'a> {
-    id: GlyphFaceId,
+    id: Arc<GlyphFaceId>,
     size: PositiveScalar,
     laid_out: &'a LaidOutFace,
     color_glyphs: ColorGlyphs<'a>,

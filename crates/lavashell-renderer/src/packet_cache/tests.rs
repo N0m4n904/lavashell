@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod offscreen;
+mod shifted;
 
 use super::*;
 use crate::test_error::TestError;
@@ -103,6 +104,7 @@ fn inner_command_hit_replaces_cached_command_buffer() -> Result<(), TestError> {
         },
         RecordedScale::Any,
         retained,
+        Vec::new(),
     );
     drop(first);
     assert_eq!(Arc::strong_count(&first_commands), 2);
@@ -146,6 +148,7 @@ fn inner_command_change_and_key_kind_switches_miss_the_cache() -> Result<(), Tes
         },
         RecordedScale::Any,
         retained.clone(),
+        Vec::new(),
     );
     assert!(
         cache
@@ -168,9 +171,13 @@ fn inner_command_change_and_key_kind_switches_miss_the_cache() -> Result<(), Tes
             .is_none()
     );
 
-    cache
-        .surface(surface)
-        .keep(key, &packet_key(&whole), RecordedScale::Any, retained);
+    cache.surface(surface).keep(
+        key,
+        &packet_key(&whole),
+        RecordedScale::Any,
+        retained,
+        Vec::new(),
+    );
     assert!(
         cache
             .surface(surface)
@@ -224,12 +231,14 @@ fn retain_live_keeps_nodes_in_scene_tree_and_evicts_dropped_removed_nodes() -> R
         &packet_key(&kept_packet),
         RecordedScale::Any,
         retained.clone(),
+        Vec::new(),
     );
     cache.surface(surface).keep(
         removed_key,
         &packet_key(&removed_packet),
         RecordedScale::Any,
         retained,
+        Vec::new(),
     );
 
     tree.apply_change(
@@ -289,12 +298,14 @@ fn retain_live_skips_liveness_checks_when_every_leaf_was_seen_and_deduplicates_h
             &packet_key(&first_packet),
             RecordedScale::Any,
             retained.clone(),
+            Vec::new(),
         );
         frame.keep(
             second_key,
             &packet_key(&second_packet),
             RecordedScale::Any,
             retained,
+            Vec::new(),
         );
     }
 
@@ -374,12 +385,14 @@ fn frame_stamp_wrap_resets_stale_stamps_before_eviction() -> Result<(), TestErro
             &packet_key(&stale_packet),
             RecordedScale::Any,
             retained.clone(),
+            Vec::new(),
         );
         frame.keep(
             live_key,
             &packet_key(&live_packet),
             RecordedScale::Any,
             retained,
+            Vec::new(),
         );
     }
     let entries = cache

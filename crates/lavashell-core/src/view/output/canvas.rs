@@ -5,10 +5,12 @@ use crate::geometry::Rect;
 use crate::scene::tree::{Group, GroupScope, GroupValues};
 use crate::scene::{Affine, DrawCommand};
 use crate::shape::{Corners, Radius, RoundedRect};
+use crate::ui::NodeId;
 use crate::units::NonNegativeDp;
 
 #[derive(Default)]
 pub(in crate::view) struct Canvas {
+    owner: Option<NodeId>,
     top: Level,
     open: Vec<OpenLevel>,
 }
@@ -17,6 +19,7 @@ pub(in crate::view) struct Canvas {
 struct Level {
     items: Vec<Painted>,
     leaf: Vec<DrawCommand>,
+    leaf_owner: Option<NodeId>,
 }
 
 struct OpenLevel {
@@ -25,7 +28,7 @@ struct OpenLevel {
 }
 
 enum LevelKind {
-    Scope(Scope),
+    Scope { owner: Option<NodeId>, scope: Scope },
     Group { id: GroupId, group: Group },
 }
 
@@ -75,16 +78,23 @@ impl Scope {
 }
 
 impl Level {
+    fn claim_leaf_owner(&mut self, owner: Option<NodeId>) {
+        if self.leaf.is_empty() {
+            self.leaf_owner = owner;
+        }
+    }
+
     fn nest(&mut self, item: Painted) {
         self.flush();
         self.items.push(item);
     }
 
     fn flush(&mut self) {
+        let owner = self.leaf_owner.take();
         if !self.leaf.is_empty() {
             let commands = std::mem::take(&mut self.leaf).into();
             self.items
-                .push(Painted::Leaf(PaintedLeaf::Commands(commands)));
+                .push(Painted::Leaf(PaintedLeaf::Commands { owner, commands }));
         }
     }
 
@@ -95,13 +105,21 @@ impl Level {
 
     fn close(&mut self, kind: LevelKind, inner: Self) {
         match kind {
-            LevelKind::Scope(Scope(values)) if inner.items.is_empty() => {
+            LevelKind::Scope {
+                owner,
+                scope: Scope(values),
+            } if inner.items.is_empty() => {
+                self.claim_leaf_owner(owner.or(inner.leaf_owner));
                 let restores = values.open(&mut self.leaf);
                 self.leaf.extend(inner.leaf);
                 restores.close(&mut self.leaf);
             }
-            LevelKind::Scope(Scope(values)) => {
+            LevelKind::Scope {
+                owner,
+                scope: Scope(values),
+            } => {
                 self.nest(Painted::Scope {
+                    owner,
                     values,
                     items: inner.finish(),
                 });
@@ -115,6 +133,14 @@ impl Level {
 }
 
 impl Canvas {
+    pub const fn owner(&self) -> Option<NodeId> {
+        self.owner
+    }
+
+    pub fn set_owner(&mut self, owner: Option<NodeId>) {
+        self.owner = owner;
+    }
+
     fn current(&mut self) -> &mut Level {
         match self.open.last_mut() {
             Some(open) => &mut open.level,
@@ -123,7 +149,10 @@ impl Canvas {
     }
 
     pub fn commands(&mut self) -> &mut Vec<DrawCommand> {
-        &mut self.current().leaf
+        let owner = self.owner;
+        let level = self.current();
+        level.claim_leaf_owner(owner);
+        &mut level.leaf
     }
 
     pub fn push(&mut self, command: DrawCommand) {
@@ -137,8 +166,11 @@ impl Canvas {
     pub fn append(&mut self, items: Vec<Painted>) {
         for item in items {
             match item {
-                Painted::Leaf(PaintedLeaf::Commands(commands)) => {
-                    self.commands().extend(commands.iter().cloned());
+                Painted::Leaf(PaintedLeaf::Commands { owner, commands }) => {
+                    let current_owner = self.owner;
+                    let level = self.current();
+                    level.claim_leaf_owner(owner.or(current_owner));
+                    level.leaf.extend(commands.iter().cloned());
                 }
                 item => self.nest(item),
             }
@@ -146,7 +178,8 @@ impl Canvas {
     }
 
     pub fn open_scope(&mut self, scope: Scope) {
-        self.open(LevelKind::Scope(scope));
+        let owner = self.owner;
+        self.open(LevelKind::Scope { owner, scope });
     }
 
     pub fn open_group(&mut self, id: GroupId, group: Group) {

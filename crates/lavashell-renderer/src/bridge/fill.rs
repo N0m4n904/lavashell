@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::brush::paint;
 use super::field::union_field;
 use super::silhouette::Silhouette;
 use super::{BridgeError, Recording, rounded_rect};
@@ -13,7 +12,7 @@ pub(super) fn record(
     brush: &Brush,
     leaf: &mut LeafDraft,
 ) -> Result<(), BridgeError> {
-    let Some(paint) = paint(brush)? else {
+    let Some(paint) = recording.paint(brush)? else {
         return Ok(());
     };
     match shape {

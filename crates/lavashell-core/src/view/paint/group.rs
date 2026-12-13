@@ -193,7 +193,10 @@ impl View {
 
 impl PaintOutput {
     pub(in crate::view) fn open_items(&mut self) -> Canvas {
-        std::mem::take(&mut self.canvas)
+        let owner = self.canvas.owner();
+        let outer = std::mem::take(&mut self.canvas);
+        self.canvas.set_owner(owner);
+        outer
     }
     pub(in crate::view) fn close_items(&mut self, outer: Canvas) -> Vec<Painted> {
         std::mem::replace(&mut self.canvas, outer).finish()

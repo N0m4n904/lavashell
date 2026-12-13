@@ -1,13 +1,20 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use lavashell_core::prelude::*;
-use lavashell_draw::FrameCache;
+use lavashell_draw::FastHashBuilder;
 use lavashell_draw_text::Paragraph;
 use std::borrow::Borrow;
+use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::Arc;
 
 #[derive(Default)]
 pub(crate) struct TextCache {
-    paragraphs: FrameCache<ParagraphKey, Option<Paragraph>>,
+    paragraphs: HashMap<ParagraphKey, CachedParagraph, FastHashBuilder>,
+}
+
+struct CachedParagraph {
+    paragraph: Option<Arc<Paragraph>>,
+    used: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -78,7 +85,13 @@ impl Hash for dyn ParagraphLookup + '_ {
 
 impl TextCache {
     pub fn start_frame(&mut self) {
-        self.paragraphs.start_frame();
+        self.paragraphs.retain(|_, cached| {
+            let used = std::mem::take(&mut cached.used);
+            used || cached
+                .paragraph
+                .as_ref()
+                .is_some_and(|paragraph| Arc::strong_count(paragraph) > 1)
+        });
     }
 
     pub fn paragraph(
@@ -87,12 +100,20 @@ impl TextCache {
         style: &TextStyle<Dp>,
         width: Dp,
         lay_out: impl FnOnce() -> Option<Paragraph>,
-    ) -> Option<&Paragraph> {
+    ) -> Option<Arc<Paragraph>> {
         let parts = ParagraphKeyRef::new(text, style, width);
         let lookup: &dyn ParagraphLookup = &parts;
-        self.paragraphs
-            .get_or_insert_by(lookup, || parts.to_owned_key(), lay_out)
-            .as_ref()
+        if let Some(cached) = self.paragraphs.get_mut(lookup) {
+            cached.used = true;
+            return cached.paragraph.clone();
+        }
+        let paragraph = lay_out().map(Arc::new);
+        let inserted = CachedParagraph {
+            paragraph: paragraph.clone(),
+            used: true,
+        };
+        self.paragraphs.extend([(parts.to_owned_key(), inserted)]);
+        paragraph
     }
 }
 

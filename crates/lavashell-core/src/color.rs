@@ -221,8 +221,10 @@ impl Color {
 
     pub fn hash_components<H: Hasher>(&self, state: &mut H) {
         self.model.hash(state);
-        self.channels.map(f64::to_bits).hash(state);
-        self.alpha.to_bits().hash(state);
+        self.channels
+            .map(|channel| (channel + 0.0).to_bits())
+            .hash(state);
+        (self.alpha + 0.0).to_bits().hash(state);
     }
 }
 

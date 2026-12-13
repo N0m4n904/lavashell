@@ -89,3 +89,61 @@ fn empty_canvas_does_not_split_static_sibling_leaves() -> TestResult {
     assert_eq!(leaf_count, 1);
     Ok(())
 }
+
+#[test]
+fn scroll_culling_earlier_painted_siblings_keeps_later_owned_leaf_identities_without_set_content()
+-> TestResult {
+    use crate::image::{Image, ImageFit};
+    use crate::scroll::ScrollState;
+    let scroll = ScrollState::new(Axis::Vertical);
+    let list = scroll.clone();
+    let image = Image::encoded(Vec::new(), 8, 8);
+    let mut scene = Scene::default();
+    let mut view = View::new(crate::platform::fixture::facts(), move |ui| {
+        let image = image.clone();
+        ui.scroll(
+            list.clone(),
+            Modifier::new().size(100.dp(), 100.dp()),
+            move |ui| {
+                for row in 0..12_u32 {
+                    let image = image.clone();
+                    ui.key(row, Modifier::new(), move |ui| {
+                        ui.image(
+                            image,
+                            Size::new(80.dp(), 30.dp()),
+                            ImageFit::Stretch,
+                            Modifier::new(),
+                        );
+                    });
+                    ui.spacer(80.dp(), 10.dp(), Modifier::new().background(Color::WHITE));
+                }
+            },
+        );
+    });
+    let leaf_identities = |scene: &Scene| {
+        (scene.snapshot().at(Duration::ZERO).paint_order().leaves())
+            .map(|leaf| (leaf.key.node, leaf.content.generation().clone()))
+            .collect::<Vec<_>>()
+    };
+
+    let size = Size::new(100.dp(), 100.dp());
+    advance(&mut scene, &mut view, size, 0)?;
+    let before = leaf_identities(&scene);
+    assert!(before.len() >= 8);
+
+    scroll.jump_to(160.dp());
+    let changes = frame(&mut scene, &mut view, size, 16)?;
+    let after = leaf_identities(&scene);
+    assert!(
+        changes
+            .iter()
+            .any(|change| matches!(change, Change::Remove { .. }))
+    );
+    assert!(
+        !changes
+            .iter()
+            .any(|change| matches!(change, Change::SetContent { .. }))
+    );
+    assert!(before.iter().skip(4).all(|kept| after.contains(kept)));
+    Ok(())
+}

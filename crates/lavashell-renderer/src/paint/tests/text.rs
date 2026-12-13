@@ -238,3 +238,125 @@ fn a_partial_repaint_of_clipped_text_matches_a_full_repaint() -> Result<(), Test
     assert_eq!(repainted.pixels(), fresh.pixels());
     Ok(())
 }
+
+#[test]
+fn text_keeps_the_same_glyph_face_id_after_multiple_packet_cache_hit_frames()
+-> Result<(), TestError> {
+    let fonts = test_font()?;
+    let style = probe_style_at(Sp::new(20.0));
+    let first_line = rect(2.0, 2.0, 70.0, 24.0);
+    let second_line = rect(2.0, 28.0, 70.0, 24.0);
+    let mut screen = Screen::showing_text(&fonts, 80, 60)?;
+    let initial = tree([leaf(1, None, vec![text(first_line, &style)])?])?;
+    screen.paint_all(&initial)?;
+    let first_glyphs = glyphs_drawn(&screen.plan);
+    assert_ne!(first_glyphs, []);
+    let hits_before = screen.painter.render_stats().cache_hits;
+    for _ in 0..4_u8 {
+        screen.paint_all(&initial)?;
+    }
+    assert_eq!(screen.painter.render_stats().cache_hits, hits_before + 4);
+    let expanded = tree([
+        leaf(1, None, vec![text(first_line, &style)])?,
+        leaf(2, None, vec![text(second_line, &style)])?,
+    ])?;
+    screen.paint_all(&expanded)?;
+    let expected: Vec<_> = first_glyphs
+        .iter()
+        .copied()
+        .chain(first_glyphs.iter().copied())
+        .collect();
+    assert_eq!(glyphs_drawn(&screen.plan), expected);
+    Ok(())
+}
+
+#[test]
+fn static_paragraphs_in_packet_cache_stay_shaped_while_an_animated_label_updates()
+-> Result<(), TestError> {
+    use crate::failure::DrawFailure;
+    use crate::failure::recorded_counts::count_recorded;
+    use lavashell_core::prelude::TextSpan;
+    use lavashell_core::scene::tree::{Change, Content, Packet, SceneNodeId, SceneTree};
+
+    let fonts = test_font()?;
+    let counted_style = |label: &str, color: Color| TextStyle {
+        color,
+        spans: vec![TextSpan {
+            range: 0..label.len() + 1,
+            weight: None,
+            italic: false,
+            family: None,
+            features: None,
+        }],
+        ..probe_style_at(Sp::new(14.0))
+    };
+    let line = rect(2.0, 2.0, 70.0, 20.0);
+    let mut screen = Screen::showing_text(&fonts, 80, 40)?;
+    let layouts =
+        |screen: &Screen| count_recorded(&screen.painter.failures, DrawFailure::MisplacedTextSpan);
+
+    let static_labels: Vec<String> = (0..100_u32).map(|i| format!("S{i}")).collect();
+    let static_leaves = |color: Color| -> Result<Vec<Change>, TestError> {
+        static_labels
+            .iter()
+            .enumerate()
+            .map(|(index, label)| {
+                let id = u64::try_from(index + 1)?;
+                leaf(
+                    id,
+                    None,
+                    vec![text_reading(label, line, &counted_style(label, color))],
+                )
+            })
+            .collect()
+    };
+
+    let mut scene_nodes = static_leaves(Color::WHITE)?;
+    scene_nodes.push(leaf(
+        101,
+        None,
+        vec![text_reading("A0", line, &counted_style("A0", Color::WHITE))],
+    )?);
+    let mut scene = tree(scene_nodes)?;
+    screen.paint_all(&scene)?;
+    assert_eq!(layouts(&screen), 101);
+
+    for frame in 1..=10_u32 {
+        let label = format!("A{frame}");
+        scene.apply_change(
+            SceneTree::ROOT,
+            Change::SetContent {
+                id: SceneNodeId(101),
+                content: Content::Packet(Packet::new(Arc::from([text_reading(
+                    &label,
+                    line,
+                    &counted_style(&label, Color::WHITE),
+                )]))?),
+            },
+        )?;
+        screen.paint_all(&scene)?;
+    }
+    assert_eq!(layouts(&screen), 111);
+
+    let recolored = tree(static_leaves(Color::rgb(0x00ff_0000))?)?;
+    screen.paint_all(&recolored)?;
+    assert_eq!(layouts(&screen), 111);
+
+    let empty = tree([])?;
+    drop(scene);
+    drop(recolored);
+    screen.paint_all(&empty)?;
+    screen.paint_all(&empty)?;
+    let recreated = tree([leaf(
+        1,
+        None,
+        vec![text_reading(
+            &static_labels[0],
+            line,
+            &counted_style(&static_labels[0], Color::WHITE),
+        )],
+    )?])?;
+    screen.paint_all(&recreated)?;
+    assert_eq!(layouts(&screen), 112);
+    Ok(())
+}

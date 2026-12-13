@@ -17,6 +17,7 @@ pub(crate) struct TextPainting {
 
 pub(crate) struct PlacedRun {
     pub glyphs: TextLayers<ParagraphGlyphs>,
+    pub paragraph: Option<Arc<Paragraph>>,
     pub origin: [Dp; 2],
     pub pixels_per_dp: PositiveScalar,
 }
@@ -59,7 +60,7 @@ impl TextPainting {
         let mut shaper = self.shaper.borrow_mut();
         (shaper.surface(request.surface))
             .paragraph(text, style, request.rect.width)
-            .map(|paragraph| self.placed(paragraph, request))
+            .map(|paragraph| self.placed(&paragraph, Some(Arc::clone(&paragraph)), request))
             .transpose()
     }
 
@@ -73,12 +74,17 @@ impl TextPainting {
         let surface_text = shaper.surface(request.surface);
         text.expose(|value| {
             (surface_text.private_paragraph(value, style, request.rect.width))
-                .map(|paragraph| self.placed(&paragraph, request))
+                .map(|paragraph| self.placed(&paragraph, None, request))
                 .transpose()
         })
     }
 
-    fn placed(&self, paragraph: &Paragraph, request: RunRequest) -> Result<PlacedRun, TextError> {
+    fn placed(
+        &self,
+        paragraph: &Paragraph,
+        retained: Option<Arc<Paragraph>>,
+        request: RunRequest,
+    ) -> Result<PlacedRun, TextError> {
         let rect = request.rect;
         let centring = ((rect.height - Dp::new(paragraph.height().get())) / 2.0).max(Dp::ZERO);
         let glyphs = paragraph.layers().as_ref().try_map(|layer| {
@@ -91,6 +97,7 @@ impl TextPainting {
         })?;
         Ok(PlacedRun {
             glyphs,
+            paragraph: retained,
             origin: [rect.x, rect.y + centring],
             pixels_per_dp: request.pixels_per_dp,
         })

@@ -1,5 +1,4 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::brush::paint;
 use super::field::{between, hollow_field, union_field};
 use super::silhouette::{Silhouette, outline_stroke};
 use super::{BridgeError, Recording, rounded_rect};
@@ -15,7 +14,7 @@ pub(super) fn record(
     stroke: &Stroke,
     leaf: &mut LeafDraft,
 ) -> Result<(), BridgeError> {
-    let Some(paint) = paint(&stroke.brush)? else {
+    let Some(paint) = recording.paint(&stroke.brush)? else {
         return Ok(());
     };
     let Range { start, end } = stroke.distances();

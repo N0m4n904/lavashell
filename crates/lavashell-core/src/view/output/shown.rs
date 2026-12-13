@@ -330,9 +330,13 @@ impl Shown {
                 }
                 Ok(PlacedItem::Placed)
             }
-            Painted::Scope { values, items } => {
+            Painted::Scope {
+                owner,
+                values,
+                items,
+            } => {
                 let id = self
-                    .id(counters.scope_identity())
+                    .id(counters.scope_identity(*owner))
                     .map_err(FrameError::NumberSceneNode)?;
                 self.scope_group(id, parent, index, values, place.sink)?;
                 self.place_children(Some(id), items, counters, place)?;
