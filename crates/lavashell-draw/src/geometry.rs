@@ -343,10 +343,10 @@ impl PixelRect {
     #[must_use]
     pub fn covered_pixels(self) -> Self {
         Self {
-            min_x: libm::floor(self.min_x),
-            min_y: libm::floor(self.min_y),
-            max_x: libm::ceil(self.max_x),
-            max_y: libm::ceil(self.max_y),
+            min_x: self.min_x.floor(),
+            min_y: self.min_y.floor(),
+            max_x: self.max_x.ceil(),
+            max_y: self.max_y.ceil(),
         }
     }
 

@@ -2,6 +2,7 @@
 use crate::DrawError;
 use crate::blend::BlendMode;
 use crate::color::{LinearRec2020, OklchColor, WorkingPixel};
+use crate::geometry::{PixelExtent, PixelRange, PixelRect};
 use crate::scalar::{ScalarError, narrow_f64_to_f32};
 
 fn largest_difference(a: WorkingPixel, b: WorkingPixel) -> f64 {
@@ -147,5 +148,88 @@ fn narrow_f64_to_f32_rounds_halfway_values_to_the_even_neighbour() -> Result<(),
     );
     assert_eq!(narrow_f64_to_f32(1e-45)?.to_bits(), 1);
     assert_eq!(narrow_f64_to_f32(1e-46)?.to_bits(), 0);
+    Ok(())
+}
+
+#[test]
+fn pixel_rect_pixel_range_and_covered_pixels_handle_boundaries_and_subpixels()
+-> Result<(), DrawError> {
+    let extent = PixelExtent::new(100, 50)?;
+    let cases = [
+        (PixelRect::from_edges(5.0, 5.0, 5.0, 10.0)?, None),
+        (PixelRect::from_edges(5.0, 10.0, 10.0, 10.0)?, None),
+        (PixelRect::from_edges(-10.0, -10.0, -1.0, -1.0)?, None),
+        (PixelRect::from_edges(-10.0, 0.0, 0.0, 10.0)?, None),
+        (PixelRect::from_edges(100.0, 0.0, 120.0, 10.0)?, None),
+        (PixelRect::from_edges(0.0, 50.0, 10.0, 70.0)?, None),
+        (
+            PixelRect::from_edges(-0.0, -0.0, 1.0, 1.0)?,
+            Some(PixelRange {
+                columns: 0..1,
+                rows: 0..1,
+            }),
+        ),
+        (
+            PixelRect::from_edges(-5.5, -2.25, 0.0001, 3.0)?,
+            Some(PixelRange {
+                columns: 0..1,
+                rows: 0..3,
+            }),
+        ),
+        (
+            PixelRect::from_edges(0.0001, 0.0001, 0.0002, 0.0002)?,
+            Some(PixelRange {
+                columns: 0..1,
+                rows: 0..1,
+            }),
+        ),
+        (
+            PixelRect::from_edges(2.0, 3.0, 5.0, 7.0)?,
+            Some(PixelRange {
+                columns: 2..5,
+                rows: 3..7,
+            }),
+        ),
+        (
+            PixelRect::from_edges(99.9999, 49.9999, 120.0, 80.0)?,
+            Some(PixelRange {
+                columns: 99..100,
+                rows: 49..50,
+            }),
+        ),
+        (
+            PixelRect::from_edges(99.9999, 0.0, 99.999_99, 0.0001)?,
+            Some(PixelRange {
+                columns: 99..100,
+                rows: 0..1,
+            }),
+        ),
+        (
+            PixelRect::from_edges(-10.0, -10.0, 200.0, 200.0)?,
+            Some(extent.pixel_range()),
+        ),
+    ];
+    for (rect, expected) in cases {
+        assert_eq!(rect.pixel_range(extent), expected, "{rect:?}");
+    }
+
+    let largest = PixelExtent::LARGEST;
+    let width = f64::from(largest.width());
+    let height = f64::from(largest.height());
+    let far_corner = PixelRect::from_edges(width - 0.0001, height - 0.0001, width + 5.0, height)?;
+    assert_eq!(
+        far_corner.pixel_range(largest),
+        Some(PixelRange {
+            columns: (largest.width() - 1)..largest.width(),
+            rows: (largest.height() - 1)..largest.height(),
+        })
+    );
+
+    let near_u32_max = f64::from(u32::MAX);
+    let large_rect = PixelRect::from_edges(-3.25, 0.0001, near_u32_max - 0.25, near_u32_max)?;
+    assert_eq!(
+        large_rect.covered_pixels(),
+        PixelRect::from_edges(-4.0, 0.0, near_u32_max, near_u32_max)?
+    );
     Ok(())
 }

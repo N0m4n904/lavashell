@@ -73,17 +73,15 @@ impl LinearRec2020 {
     }
 
     fn from_srgb_linear(linear: [f64; 3]) -> Self {
-        Self::from_channels(
-            ColorPrimaries::Srgb
-                .to_primaries(ColorPrimaries::Rec2020)
-                .mul_vec(linear),
-        )
+        const SRGB_TO_REC2020: GamutMatrix =
+            ColorPrimaries::Srgb.to_primaries(ColorPrimaries::Rec2020);
+        Self::from_channels(SRGB_TO_REC2020.mul_vec(linear))
     }
 
     pub(crate) fn to_srgb_linear(self) -> [f64; 3] {
-        ColorPrimaries::Rec2020
-            .to_primaries(ColorPrimaries::Srgb)
-            .mul_vec(self.channels())
+        const REC2020_TO_SRGB: GamutMatrix =
+            ColorPrimaries::Rec2020.to_primaries(ColorPrimaries::Srgb);
+        REC2020_TO_SRGB.mul_vec(self.channels())
     }
 
     #[must_use]
@@ -102,11 +100,7 @@ impl LinearRec2020 {
     }
 
     fn from_oklab(lab: [f64; 3]) -> Self {
-        Self::from_channels(
-            ColorPrimaries::Srgb
-                .to_primaries(ColorPrimaries::Rec2020)
-                .mul_vec(oklab_to_linear_srgb(lab)),
-        )
+        Self::from_srgb_linear(oklab_to_linear_srgb(lab))
     }
 
     #[must_use]
@@ -184,10 +178,10 @@ impl WorkingColor {
 
     #[must_use]
     pub fn from_srgb_u8(r: u8, g: u8, b: u8, a: u8) -> Self {
+        let decoded = TransferFunction::Srgb.decoded_bytes();
         Self {
             rgb: LinearRec2020::from_srgb_linear(
-                [r, g, b]
-                    .map(|channel| TransferFunction::Srgb.decoded_bytes()[usize::from(channel)]),
+                [r, g, b].map(|channel| decoded[usize::from(channel)]),
             ),
             alpha: UnitInterval::from_byte(a),
         }

@@ -127,10 +127,11 @@ pub(crate) const SMALLEST_F64_STEPPING_BY_ONE: f64 = 4_503_599_627_370_496.0;
 
 #[must_use]
 pub fn whole_number_at_or_below(value: f64, largest: u32) -> Option<u32> {
-    if !(0.0..f64::from(largest) + 1.0).contains(&value) {
+    let floored = value.floor();
+    if !(0.0..=f64::from(largest)).contains(&floored) {
         return None;
     }
-    let aligned = libm::floor(value) + SMALLEST_F64_STEPPING_BY_ONE;
+    let aligned = floored + SMALLEST_F64_STEPPING_BY_ONE;
     u32::try_from(aligned.to_bits() & u64::from(u32::MAX)).ok()
 }
 
