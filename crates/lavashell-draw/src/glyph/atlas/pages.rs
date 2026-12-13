@@ -44,10 +44,22 @@ pub(super) struct Cell {
     pub(super) room: [u32; 2],
 }
 
+fn shelf_fits_tightly(shelf_height: u32, mask_height: u32) -> bool {
+    shelf_height
+        .checked_sub(mask_height)
+        .is_some_and(|waste| waste < mask_height)
+}
+
 impl FormatPages {
     pub(super) fn cell(&mut self, width: u32, height: u32) -> Option<Cell> {
-        self.cell_on_a_shelf(width, height)
-            .or_else(|| self.cell_on_a_new_shelf(width, height))
+        let candidate = self.shelf_with_room(width, height);
+        if let Some(room) = candidate
+            && shelf_fits_tightly(room.height, height)
+        {
+            return self.place_on_shelf(room, width);
+        }
+        self.cell_on_a_new_shelf(width, height)
+            .or_else(|| candidate.and_then(|room| self.place_on_shelf(room, width)))
     }
 
     fn shelf_with_room(&self, width: u32, height: u32) -> Option<ShelfRoom> {
@@ -69,8 +81,7 @@ impl FormatPages {
         }
     }
 
-    fn cell_on_a_shelf(&mut self, width: u32, height: u32) -> Option<Cell> {
-        let room = self.shelf_with_room(width, height)?;
+    fn place_on_shelf(&mut self, room: ShelfRoom, width: u32) -> Option<Cell> {
         let page = self.pages.get_mut(room.page)?.as_mut()?;
         let chosen = page.shelves.get_mut(room.shelf)?;
         let left = chosen.filled;
@@ -94,7 +105,12 @@ impl FormatPages {
             free_height: height,
             page: 0,
         };
-        let room = *self.pages_by_room.range(from..).next()?;
+        let room = *self.pages_by_room.range(from..).find(|room| {
+            self.pages
+                .get(room.page)
+                .and_then(Option::as_ref)
+                .is_some_and(|page| page.side >= width)
+        })?;
         let page = self.pages.get_mut(room.page)?.as_mut()?;
         let top = page.side - room.free_height;
         assert!(self.pages_by_room.remove(&room));
