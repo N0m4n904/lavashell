@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod lowering_shortcut;
+mod prefix_reuse;
 
 use super::*;
 use crate::error::GpuDrawError;
@@ -287,6 +288,7 @@ fn clone_packed_with_range(
         path_mask_support: source.path_mask_support.clone(),
         inputs: source.inputs.clone(),
         pieces: source.pieces.clone(),
+        op_ends: source.op_ends.clone(),
         range,
     }))
 }
@@ -357,6 +359,8 @@ fn unmapped_header_slot_prevents_leaf_reuse() -> Result<(), LeafPackTestFailure>
         )
     };
     let mut range = RangePack::default();
+    range.words = initial.range.words.clone();
+    range.instances = initial.range.instances.clone();
     let op_placement = initial.ops[0].placement();
     range.header.push(op_placement);
     range.header.push(Placement::ROOT);

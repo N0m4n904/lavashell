@@ -137,6 +137,7 @@ fn pack_glyph_leaf(
         },
         working_space: crate::WorkingSpace::LinearRec2020,
         inputs: Vec::new(),
+        op_used_optional_fallback: false,
     };
     packing.data.leaves.clear();
     packing.place_leaves(&plan, &mut packer.space)?;

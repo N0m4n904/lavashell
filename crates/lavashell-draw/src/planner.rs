@@ -732,8 +732,7 @@ impl Planning<'_> {
             let first_shape = self.plan.shapes.shape_count();
             let first_outline = self.plan.shapes.outline_clip_count();
             let inside = scope.entering_leaf()?;
-            let lowering = if scope.leaf.is_none() && leaf_cache::is_cacheable_leaf(leaf.commands())
-            {
+            let lowering = if scope.leaf.is_none() && leaf.is_cacheable() {
                 self.leaves
                     .emit_cached(leaf, inside, self.paths, self.plan, pass)?
             } else {

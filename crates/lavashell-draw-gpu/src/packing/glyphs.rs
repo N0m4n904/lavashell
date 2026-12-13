@@ -283,7 +283,10 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                     slot
                 }
                 OptionalAtlasPlacement::Empty => return Ok(OptionalMaskPlacement::Empty),
-                OptionalAtlasPlacement::NoRoom => return Ok(OptionalMaskPlacement::Fallback),
+                OptionalAtlasPlacement::NoRoom => {
+                    self.op_used_optional_fallback = true;
+                    return Ok(OptionalMaskPlacement::Fallback);
+                }
             };
         self.read_mask(key);
         Ok(OptionalMaskPlacement::Placed(slot))

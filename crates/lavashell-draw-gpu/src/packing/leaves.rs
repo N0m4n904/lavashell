@@ -19,9 +19,11 @@ use std::sync::Arc;
 
 mod affine_update;
 mod pieces;
+mod prefix_reuse;
 mod staging;
 
 pub(super) use pieces::{LeafClipInterior, LeafPiecesCursor, OpPieces};
+use prefix_reuse::{HeldLeaf, OpPackEnd, PackedLeafOps};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlacementCompatibility {
@@ -81,22 +83,24 @@ pub(crate) struct PackedLeaf<Sampling> {
     path_mask_support: Vec<PathMaskClipSupport>,
     inputs: Vec<LeafInput<Sampling>>,
     pieces: Vec<Vec<OpPiece<Sampling>>>,
+    op_ends: Vec<OpPackEnd>,
     range: RangePack,
 }
 
-pub(super) struct PackedLeafParts<Sampling> {
-    pub(super) working_space: WorkingSpace,
-    pub(super) lowering: Option<LoweringIdentity>,
-    pub(super) ops: Vec<PrimitiveOp>,
-    pub(super) shapes: ShapeArena,
-    pub(super) path_mask_support: Vec<PathMaskClipSupport>,
-    pub(super) inputs: Vec<LeafInput<Sampling>>,
-    pub(super) pieces: Vec<Vec<OpPiece<Sampling>>>,
-    pub(super) range: RangePack,
+struct PackedLeafParts<Sampling> {
+    working_space: WorkingSpace,
+    lowering: Option<LoweringIdentity>,
+    ops: Vec<PrimitiveOp>,
+    shapes: ShapeArena,
+    path_mask_support: Vec<PathMaskClipSupport>,
+    inputs: Vec<LeafInput<Sampling>>,
+    pieces: Vec<Vec<OpPiece<Sampling>>>,
+    op_ends: Vec<OpPackEnd>,
+    range: RangePack,
 }
 
 impl<Sampling> PackedLeaf<Sampling> {
-    pub(super) fn new(parts: PackedLeafParts<Sampling>) -> Self {
+    fn new(parts: PackedLeafParts<Sampling>) -> Self {
         let mut has_placement_dependence = false;
         let mut can_fast_reuse_under_box_placement = true;
         let mut placement_check_bounds: Option<PixelRect> = None;
@@ -167,6 +171,7 @@ impl<Sampling> PackedLeaf<Sampling> {
             path_mask_support: parts.path_mask_support,
             inputs: parts.inputs,
             pieces: parts.pieces,
+            op_ends: parts.op_ends,
             range: parts.range,
         }
     }
@@ -187,7 +192,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         let mut keys = space.take_leaf_keys();
         space.keep_planned_leaves(plan.leaves(), &mut keys);
         for (index, (leaf, key)) in plan.leaves().iter().zip(keys.drain(..)).enumerate() {
-            let held_blocks = if let Some(resident) = space.leaf(&key) {
+            let held = if let Some(resident) = space.leaf(&key) {
                 let blocks = resident.blocks.clone();
                 let packed = Arc::clone(&resident.packed);
                 if let Some(header) = self.match_reused_header(&packed, plan, leaf)? {
@@ -214,51 +219,12 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                     });
                     continue;
                 }
-                Some(blocks)
+                Some(HeldLeaf { blocks, packed })
             } else {
                 None
             };
-            let first = held_blocks
-                .as_ref()
-                .map_or_else(|| space.preferred_block(), |blocks| blocks.start);
-            let mut pieces = self.pack_leaf(plan, leaf, index, first)?;
-            let blocks = self.data.leaf_range.end_block() - first;
-            let (assigned_blocks, reused_in_place) = match held_blocks {
-                Some(held) if blocks <= held.len() => (held, true),
-                outgrown => {
-                    if let Some(outgrown) = outgrown {
-                        space.release(outgrown);
-                    }
-                    let at = space.allocate_preferring(first, blocks);
-                    if at != first {
-                        pieces = self.pack_leaf(plan, leaf, index, at)?;
-                    }
-                    (at..at + blocks, false)
-                }
-            };
-            let ops = &plan.ops()[leaf.ops()];
-            let header = LeafHeader::try_from_slice(&self.data.leaf_range.header)?;
-            let path_mask_support = (ops.iter())
-                .map(|op| self.op_path_mask_support(op))
-                .collect::<Result<Vec<_>, _>>()?;
-            let inputs = std::mem::take(&mut self.inputs);
-            let packed = PackedLeaf::new(PackedLeafParts {
-                working_space: self.working_space,
-                lowering: leaf.lowering().cloned(),
-                ops: ops.to_vec(),
-                shapes: plan.shapes().snapshot(leaf.shapes(), leaf.outline_clips()),
-                path_mask_support,
-                inputs,
-                pieces,
-                range: self.data.leaf_range.take_packed_leaf(),
-            });
-            self.data.leaves.push(PlacedLeaf {
-                key,
-                blocks: assigned_blocks,
-                header,
-                packed: Arc::new(packed),
-                reused_in_place,
-            });
+            let placed = self.pack_or_repack_leaf(plan, leaf, key, index, held.as_ref(), space)?;
+            self.data.leaves.push(placed);
         }
         space.return_leaf_keys(keys);
         Ok(())
@@ -315,42 +281,10 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             {
                 return Ok(None);
             }
-            for piece in &packed.pieces[op_index] {
-                let compatible = match piece.axis_placement {
-                    AxisPlacementDependence::None => true,
-                    AxisPlacementDependence::RequiresBoxPlacementClip(region) => {
-                        self.placement_clip_shape_within(new_op.placement(), region)?
-                            == PlacementClipShape::BoxOnly
-                    }
-                    AxisPlacementDependence::BlockedByCurvedPlacementClip(region) => {
-                        self.placement_clip_shape_within(new_op.placement(), region)?
-                            == PlacementClipShape::Curved
-                    }
-                    AxisPlacementDependence::PromotedPlacementClip(region) => {
-                        self.placement_clip_matches_baked(new_op.placement(), region)?
-                            == PlacementCompatibility::Compatible
-                    }
-                };
-                if !compatible {
-                    return Ok(None);
-                }
-            }
-            if matches!(old_op.shape(), PrimitiveShape::Path(_))
-                && let Some(quad) = new_op.visible_local_bounds().map(PixelRect::covered_pixels)
+            if self.op_placement_compatible(packed, op_index, old_op, new_op)?
+                != PlacementCompatibility::Compatible
             {
-                let used_mask = packed.pieces[op_index]
-                    .iter()
-                    .any(|piece| piece.mask.is_some());
-                let clip_allows_mask = self
-                    .placement_clip_path_mask_support(new_op.placement(), quad)?
-                    == PathMaskClipSupport::Allowed;
-                if (used_mask && !clip_allows_mask)
-                    || (!used_mask
-                        && clip_allows_mask
-                        && packed.path_mask_support[op_index] != PathMaskClipSupport::Allowed)
-                {
-                    return Ok(None);
-                }
+                return Ok(None);
             }
             if let Some(slot) = old_header.iter().position(|&p| p == old_op.placement()) {
                 match mapped[slot] {
@@ -418,21 +352,83 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         }
     }
 
+    fn op_placement_compatible(
+        &self,
+        packed: &PackedLeaf<Sampling>,
+        op_index: usize,
+        old_op: &PrimitiveOp,
+        new_op: &PrimitiveOp,
+    ) -> Result<PlacementCompatibility, GpuDrawError> {
+        for piece in &packed.pieces[op_index] {
+            let compatible = match piece.axis_placement {
+                AxisPlacementDependence::None => true,
+                AxisPlacementDependence::RequiresBoxPlacementClip(region) => {
+                    self.placement_clip_shape_within(new_op.placement(), region)?
+                        == PlacementClipShape::BoxOnly
+                }
+                AxisPlacementDependence::BlockedByCurvedPlacementClip(region) => {
+                    self.placement_clip_shape_within(new_op.placement(), region)?
+                        == PlacementClipShape::Curved
+                }
+                AxisPlacementDependence::PromotedPlacementClip(region) => {
+                    self.placement_clip_matches_baked(new_op.placement(), region)?
+                        == PlacementCompatibility::Compatible
+                }
+            };
+            if !compatible {
+                return Ok(PlacementCompatibility::Repack);
+            }
+        }
+        if matches!(old_op.shape(), PrimitiveShape::Path(_))
+            && let Some(quad) = new_op.visible_local_bounds().map(PixelRect::covered_pixels)
+        {
+            let used_mask = packed.pieces[op_index]
+                .iter()
+                .any(|piece| piece.mask.is_some());
+            let clip_allows_mask = self
+                .placement_clip_path_mask_support(new_op.placement(), quad)?
+                == PathMaskClipSupport::Allowed;
+            if (used_mask && !clip_allows_mask)
+                || (!used_mask
+                    && clip_allows_mask
+                    && packed.path_mask_support[op_index] != PathMaskClipSupport::Allowed)
+            {
+                return Ok(PlacementCompatibility::Repack);
+            }
+        }
+        Ok(PlacementCompatibility::Compatible)
+    }
+
     fn pack_leaf(
         &mut self,
         plan: &ExecutionPlan,
         leaf: &PlannedLeaf,
         index: usize,
         block: usize,
-    ) -> Result<Vec<Vec<OpPiece<Sampling>>>, GpuDrawError> {
+    ) -> Result<PackedLeafOps<Sampling>, GpuDrawError> {
         self.target = RangeId::Leaf(index);
         self.inputs.clear();
-        self.range().restart_leaf(block)?;
-        let pieces = (plan.ops()[leaf.ops()].iter())
-            .map(|op| self.op_pieces(op))
-            .collect();
+        let result = self.fill_leaf(plan, leaf, block);
         self.target = RangeId::Frame;
-        pieces
+        result
+    }
+
+    fn fill_leaf(
+        &mut self,
+        plan: &ExecutionPlan,
+        leaf: &PlannedLeaf,
+        block: usize,
+    ) -> Result<PackedLeafOps<Sampling>, GpuDrawError> {
+        self.range().restart_leaf(block)?;
+        let ops = &plan.ops()[leaf.ops()];
+        let mut pieces = Vec::with_capacity(ops.len());
+        let mut op_ends = Vec::with_capacity(ops.len());
+        for op in ops {
+            let (op_pieces, op_end) = self.pack_leaf_op(op)?;
+            pieces.push(op_pieces);
+            op_ends.push(op_end);
+        }
+        Ok(PackedLeafOps { pieces, op_ends })
     }
 }
 

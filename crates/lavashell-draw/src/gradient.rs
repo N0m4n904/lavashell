@@ -10,7 +10,7 @@ use lavashell_enum_values::enum_with_values;
 use std::f64::consts::TAU;
 use std::hash::{Hash, Hasher};
 use std::iter;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 mod collapsed;
 
@@ -122,6 +122,20 @@ impl Clone for SrgbGamutCache {
     }
 }
 
+#[derive(Debug, Default)]
+struct CanonicalStopsCache(OnceLock<Arc<[CanonicalGradientStop]>>);
+
+impl Clone for CanonicalStopsCache {
+    fn clone(&self) -> Self {
+        Self(
+            self.0
+                .get()
+                .map(Arc::clone)
+                .map_or_else(OnceLock::new, OnceLock::from),
+        )
+    }
+}
+
 #[derive(Clone, Debug)]
 pub struct GradientStops {
     first: GradientStop,
@@ -130,6 +144,7 @@ pub struct GradientStops {
     all_opaque: bool,
     content_hash: u64,
     srgb_gamut: SrgbGamutCache,
+    canonical_stops: CanonicalStopsCache,
 }
 
 impl PartialEq for GradientStops {
@@ -141,6 +156,7 @@ impl PartialEq for GradientStops {
             all_opaque: _derived_from_stops_alpha,
             content_hash,
             srgb_gamut: _derived_gamut_cache,
+            canonical_stops: _derived_canonical_stops,
         } = self;
         *content_hash == other.content_hash
             && first.canonical_key() == other.first.canonical_key()
@@ -230,11 +246,28 @@ impl GradientStops {
             all_opaque,
             content_hash: hasher.finish(),
             srgb_gamut: SrgbGamutCache::default(),
+            canonical_stops: CanonicalStopsCache::default(),
         })
     }
 
     pub fn iter(&self) -> impl Iterator<Item = GradientStop> + '_ {
         iter::once(self.first).chain(self.rest.iter().copied())
+    }
+
+    pub(crate) const fn has_multiple_stops(&self) -> bool {
+        !self.rest.is_empty()
+    }
+
+    pub(crate) const fn content_hash(&self) -> u64 {
+        self.content_hash
+    }
+
+    pub(crate) fn canonical_stops(&self) -> Arc<[CanonicalGradientStop]> {
+        Arc::clone(
+            self.canonical_stops
+                .0
+                .get_or_init(|| self.iter().map(GradientStop::canonical_key).collect()),
+        )
     }
 
     fn around(&self, t: f64) -> (GradientStop, Option<GradientStop>) {

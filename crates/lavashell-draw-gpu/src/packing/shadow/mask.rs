@@ -38,7 +38,10 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                 });
                 slot
             }
-            OptionalAtlasReservation::NoRoom => return Ok(None),
+            OptionalAtlasReservation::NoRoom => {
+                self.op_used_optional_fallback = true;
+                return Ok(None);
+            }
         };
         self.read_mask(plan.key());
         let [origin_x, origin_y] = plan.origin();

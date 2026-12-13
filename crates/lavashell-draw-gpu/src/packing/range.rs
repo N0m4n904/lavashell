@@ -121,13 +121,39 @@ impl RangePack {
         self.placement_count
     }
 
-    pub(super) fn take_packed_leaf(&mut self) -> Self {
-        let placement_count = self.placement_at.len();
-        let has_geometry_tables = !self.outline_at.is_empty()
+    pub(super) fn has_geometry_tables(&self) -> bool {
+        self.has_geometry_tables
+            || !self.outline_at.is_empty()
             || !self.axis_rrect_at.is_empty()
             || !self.clips_at.is_empty()
             || !self.filtered_clips_at.is_empty()
-            || self.empty_outlines_at.is_some();
+            || self.empty_outlines_at.is_some()
+    }
+
+    pub(super) fn has_shared_geometry_tables(&self) -> bool {
+        !self.outline_at.is_empty()
+            || !self.clips_at.is_empty()
+            || !self.filtered_clips_at.is_empty()
+            || self.empty_outlines_at.is_some()
+    }
+
+    pub(super) const fn mark_geometry_tables(&mut self) {
+        self.has_geometry_tables = true;
+    }
+
+    pub(super) fn restore_header(&mut self, placements: &[Placement]) -> Result<(), GpuDrawError> {
+        let base = self.words.at();
+        for (slot, &placement) in placements.iter().enumerate() {
+            let at = word_index(base + slot * words_of::<PlacementRecord>())?;
+            self.header.push(placement);
+            self.placement_at.extend([(placement, at)]);
+        }
+        Ok(())
+    }
+
+    pub(super) fn take_packed_leaf(&mut self) -> Self {
+        let placement_count = self.placement_at.len();
+        let has_geometry_tables = self.has_geometry_tables();
         self.outline_at.clear();
         self.axis_rrect_at.clear();
         self.clips.clear();

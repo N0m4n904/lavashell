@@ -114,6 +114,7 @@ struct Packing<'frame, Sampling> {
     root: RootInputs<'frame, Sampling>,
     working_space: WorkingSpace,
     inputs: Vec<LeafInput<Sampling>>,
+    op_used_optional_fallback: bool,
 }
 
 impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
@@ -262,6 +263,7 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
             root,
             working_space,
             inputs: Vec::new(),
+            op_used_optional_fallback: false,
         };
         packing.pack_plan(plan, surface.space, progress)?;
         self.range

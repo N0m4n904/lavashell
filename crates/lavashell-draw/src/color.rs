@@ -208,7 +208,12 @@ impl WorkingColor {
     pub fn to_srgb_premultiplied(self) -> Option<[f64; 4]> {
         let alpha = self.alpha.get();
         if alpha == 0.0 {
-            return Some([0.0; 4]);
+            return self
+                .rgb
+                .channels()
+                .iter()
+                .all(|channel| channel.is_finite())
+                .then_some([0.0; 4]);
         }
         let [r, g, b] = self.rgb.to_clamped_srgb_linear()?;
         Some([r * alpha, g * alpha, b * alpha, alpha])

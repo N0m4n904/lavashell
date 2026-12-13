@@ -10,11 +10,14 @@ use crate::planner::LoweringIdentity;
 use crate::primitive::{
     PathCache, PrimitiveOp, UniformLocalPath, UniformPathStep, normalized_matrix_bits,
 };
-use crate::scene::{CommandKind, LeafId, PrimitiveCommand, SceneCommands, SceneItem, SceneScope};
+use crate::scene::{
+    CommandKind, LeafId, PrimitiveCommand, ResidentLeafId, SceneCommands, SceneItem, SceneScope,
+};
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct SimilarityLeafKey {
-    pub(super) id: LeafId,
+    pub(super) resident_id: ResidentLeafId,
+    pub(super) occurrence: u32,
     pub(super) scale: u64,
     pub(super) blend: BlendMode,
 }
@@ -64,6 +67,7 @@ pub(super) enum SimilarityLeafState {
 
 #[derive(Debug)]
 pub(super) struct CachedSimilarityLeaf {
+    pub(super) leaf_id: LeafId,
     pub(super) state: SimilarityLeafState,
     pub(super) used: bool,
 }

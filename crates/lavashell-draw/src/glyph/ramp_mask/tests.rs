@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
-use crate::color::{ColorPrimaries, HuePath, LinearRec2020, WorkingColor};
+use crate::color::{ColorPrimaries, HuePath, LinearRec2020, OklchColor, WorkingColor};
 use crate::geometry::VectorPoint;
-use crate::gradient::{GradientExtend, GradientKind, GradientSpec};
+use crate::gradient::{GradientExtend, GradientKind, GradientSpec, GradientStop};
 use crate::scalar::UnitInterval;
 
 fn rec2020_ramp(
@@ -309,6 +309,87 @@ fn opaque_oklch_srgb_ramps_clamp_gamut_excursions_while_translucent_excursions_s
             WorkingColor::from_srgb_u8(0, 0, 255, 200),
             RampEncoding::SrgbRgba8,
         )?
+        .is_none()
+    );
+    Ok(())
+}
+
+#[test]
+fn gradient_stops_caches_canonical_stops_and_hashes_consistently_for_equal_palettes()
+-> Result<(), DrawError> {
+    let stops = two_stops()?;
+    let first = RampMaskKey::of_encoding(
+        &stops,
+        InterpolationSpace::Oklab,
+        RampEncoding::LinearRec2020F16,
+    )
+    .ok_or(DrawError::GeometryOverflow)?;
+    let second =
+        RampMaskKey::of_encoding(&stops, InterpolationSpace::Srgb, RampEncoding::SrgbRgba8)
+            .ok_or(DrawError::GeometryOverflow)?;
+    assert!(Arc::ptr_eq(&first.stops, &second.stops));
+
+    let cloned = stops.clone();
+    let from_clone = RampMaskKey::of_encoding(
+        &cloned,
+        InterpolationSpace::Oklab,
+        RampEncoding::LinearRec2020F16,
+    )
+    .ok_or(DrawError::GeometryOverflow)?;
+    assert!(Arc::ptr_eq(&first.stops, &from_clone.stops));
+    assert_eq!(first, from_clone);
+    assert_eq!(first.content_hash, from_clone.content_hash);
+
+    let recreated = two_stops()?;
+    let from_recreated = RampMaskKey::of_encoding(
+        &recreated,
+        InterpolationSpace::Oklab,
+        RampEncoding::LinearRec2020F16,
+    )
+    .ok_or(DrawError::GeometryOverflow)?;
+    assert!(!Arc::ptr_eq(&first.stops, &from_recreated.stops));
+    assert_eq!(first, from_recreated);
+    assert_eq!(first.content_hash, from_recreated.content_hash);
+    Ok(())
+}
+
+#[test]
+fn non_finite_alpha_zero_stop_is_rejected_by_srgb_gamut_and_ramp_encoding() -> Result<(), DrawError>
+{
+    let non_finite_rgb = LinearRec2020::from_oklch(OklchColor::new(1.0, 1e120, 0.0)?);
+    assert!(
+        non_finite_rgb
+            .channels()
+            .iter()
+            .any(|channel| !channel.is_finite())
+    );
+    let transparent_non_finite = WorkingColor::new(non_finite_rgb, UnitInterval::ZERO);
+    let stops = GradientStops::new(
+        GradientStop::new(UnitInterval::ZERO, transparent_non_finite),
+        vec![GradientStop::new(
+            UnitInterval::ONE,
+            WorkingColor::from_srgb_u8(20, 120, 220, 255),
+        )],
+    )?;
+    assert!(!stops.all_in_srgb_gamut());
+    assert!(
+        RampMaskKey::of_encoding(
+            &stops,
+            InterpolationSpace::LinearRec2020,
+            RampEncoding::LinearRec2020F16,
+        )
+        .is_none()
+    );
+    assert!(
+        RampMaskKey::of_encoding(&stops, InterpolationSpace::Srgb, RampEncoding::SrgbRgba8)
+            .is_none()
+    );
+    assert!(
+        RampMaskKey::of_encoding(
+            &stops,
+            InterpolationSpace::Oklab,
+            RampEncoding::SrgbRgba8OpaqueClamped,
+        )
         .is_none()
     );
     Ok(())

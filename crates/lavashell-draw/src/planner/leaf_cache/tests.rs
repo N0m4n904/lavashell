@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod resident_reuse;
+
 use super::*;
 use crate::color::{InterpolationSpace, WorkingColor};
 use crate::field::{FieldArea, FieldMember, RoundedBox, UnionField};
@@ -469,42 +471,5 @@ fn lowering_identity_is_preserved_on_cache_hits_changes_on_content_update_and_cl
         plan_a.leaves()[0].resident_id()
     );
     assert_ne!(plan_repainted.leaves()[0].id(), plan_a.leaves()[0].id());
-    Ok(())
-}
-
-#[test]
-fn similarity_path_leaf_keeps_lowering_identity_at_same_angle_and_updates_on_rotation()
--> Result<(), DrawError> {
-    let icon = curved_icon()?;
-    let paint = Paint::solid(WorkingColor::from_srgb_u8(80, 170, 230, 255));
-    let leaf = RetainedLeaf::record(|draft| {
-        draft.fill_path(icon, FillRule::NonZero, paint);
-    })?;
-    let extent = PixelExtent::new(256, 256)?;
-    let mut session = FrameSession::default();
-    let mut planner = FramePlanner::default();
-
-    let mut plan_angle =
-        |angle: f64, shift_x: f64| -> Result<Option<LoweringIdentity>, DrawError> {
-            let transform = AffineTransform::translation(shift_x, 96.0)?
-                .concat(AffineTransform::rotation(angle)?)?;
-            let mut draft = session.begin(extent);
-            draft.draw(|frame| {
-                frame.transformed(transform, |rotated| rotated.place_retained(&leaf));
-            });
-            let plan = planner.plan(draft.finish_borrowed())?;
-            Ok(plan.leaves()[0].lowering().cloned())
-        };
-
-    let first = plan_angle(0.35, 96.0)?;
-    let translated_same_angle = plan_angle(0.35, 112.0)?;
-    let rotated = plan_angle(0.95, 112.0)?;
-
-    assert!(first.is_some());
-    assert_eq!(first, translated_same_angle);
-    assert!(rotated.is_some());
-    assert_ne!(first, rotated);
-    assert_eq!(planner.scratch.leaves.similarity.len(), 1);
-    assert_eq!(planner.scratch.leaves.entries.len(), 0);
     Ok(())
 }

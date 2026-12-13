@@ -11,7 +11,7 @@ use crate::image_brush::ImageBrush;
 use crate::paint::Paint;
 use crate::path::{FillRule, PathData};
 use crate::placement::Placement;
-use crate::program::{LayerProgramCall, ProgramRead, ReadsDestination, RegionProgramCall};
+use crate::program::{LayerProgramCall, ProgramRead, RegionProgramCall};
 use crate::scalar::{NonNegativeScalar, PositiveScalar, UnitInterval};
 use crate::shadow::{RoundedShadow, SHADOW_REACH_SIGMAS};
 use crate::stroke::Stroke;
@@ -20,6 +20,11 @@ use lavashell_enum_values::enum_with_values;
 use lavashell_ids::UniqueId;
 use std::ops::ControlFlow;
 use std::sync::Arc;
+
+mod flags;
+
+pub(crate) use flags::DestinationRead;
+use flags::LeafFlags;
 
 enum_with_values! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -283,82 +288,6 @@ impl<'scene> SceneCommands<'scene> {
             Ok(area.union(item.drawn_area(transform)?))
         })
     }
-
-    pub(crate) fn reach_of_destination_reads(
-        self,
-        extent: PixelExtent,
-        transform: AffineTransform,
-    ) -> Result<f64, DrawError> {
-        let mut reach = 0.0;
-        let mut add_reach =
-            |read: DestinationRead, transform| match read.reach_within(extent, transform) {
-                Ok(added) => {
-                    reach += added;
-                    ControlFlow::Continue(())
-                }
-                Err(failure) => ControlFlow::Break(failure),
-            };
-        let visited = self.visit_destination_reads(transform, &mut add_reach);
-        match visited {
-            ControlFlow::Continue(()) => Ok(reach),
-            ControlFlow::Break(failure) => Err(failure),
-        }
-    }
-
-    fn visit_destination_reads<B: From<DrawError>>(
-        self,
-        transform: AffineTransform,
-        visit: &mut impl FnMut(DestinationRead, AffineTransform) -> ControlFlow<B>,
-    ) -> ControlFlow<B> {
-        self.items().try_for_each(|item| match item {
-            SceneItem::BackdropBlur(_) | SceneItem::Primitive(_) => item
-                .destination_read()
-                .map_or(ControlFlow::Continue(()), |read| visit(read, transform)),
-            SceneItem::Scoped {
-                scope: SceneScope::Group(group),
-                ..
-            } if !group.is_plain_fade() => ControlFlow::Continue(()),
-            SceneItem::Scoped {
-                scope: SceneScope::Discarded,
-                ..
-            } => ControlFlow::Continue(()),
-            SceneItem::Scoped {
-                scope: SceneScope::Transform(inner),
-                commands,
-            } => match transform.concat(*inner) {
-                Ok(inner) => commands.visit_destination_reads(inner, visit),
-                Err(failure) => {
-                    ControlFlow::Break(DrawError::lowering(CommandKind::Transform)(failure).into())
-                }
-            },
-            SceneItem::Scoped { commands, .. } => {
-                commands.visit_destination_reads(transform, visit)
-            }
-            SceneItem::Retained(leaf) => leaf.commands().visit_destination_reads(transform, visit),
-        })
-    }
-}
-
-#[derive(Clone, Copy)]
-pub(crate) enum DestinationRead {
-    Backdrop(BackdropBlur),
-    Program(ReadsDestination),
-}
-
-impl DestinationRead {
-    pub(crate) fn reach_within(
-        self,
-        extent: PixelExtent,
-        transform: AffineTransform,
-    ) -> Result<f64, DrawError> {
-        match self {
-            Self::Backdrop(blur) => Ok(BlurPyramidPlan::plan(blur.sigma, blur.edge_mode, extent)
-                .map_err(DrawError::lowering(CommandKind::BackdropBlur))?
-                .reach()),
-            Self::Program(reads) => (reads.reach_within(extent, transform))
-                .map_err(DrawError::lowering(CommandKind::RunProgram)),
-        }
-    }
 }
 
 pub struct SceneItems<'scene> {
@@ -501,6 +430,7 @@ pub struct RetainedLeaf {
     id: LeafId,
     resident_id: ResidentLeafId,
     drawn_area: DrawnArea,
+    flags: LeafFlags,
     entries: Arc<[SceneEntry]>,
 }
 
@@ -519,10 +449,12 @@ impl RetainedLeaf {
             entries: &draft.entries,
         };
         let drawn_area = commands.drawn_area(AffineTransform::IDENTITY)?;
+        let flags = LeafFlags::of(commands);
         Ok(Self {
             id: LeafId(UniqueId::new()),
             resident_id,
             drawn_area,
+            flags,
             entries: draft.entries.into(),
         })
     }

@@ -55,7 +55,7 @@ pub(super) fn redrawn_region(
         bounds: None,
         target: ReadTarget::Frame,
     };
-    if reads_the_destination(commands) {
+    if commands.reads_destination() {
         collect_destination_reads(commands, frame, extent, &mut reads)?;
     }
     let damage = (reads.iter())
@@ -110,25 +110,6 @@ impl ReadScope {
     }
 }
 
-fn reads_the_destination(commands: SceneCommands<'_>) -> bool {
-    commands.items().any(|item| match item {
-        SceneItem::Primitive(_) | SceneItem::BackdropBlur(_) => item.destination_read().is_some(),
-        SceneItem::Retained(leaf) => reads_the_destination(leaf.commands()),
-        SceneItem::Scoped {
-            scope: SceneScope::Discarded,
-            ..
-        } => false,
-        SceneItem::Scoped {
-            scope: SceneScope::Group(group),
-            commands,
-        } => group.blur.is_some() || reads_the_destination(commands),
-        SceneItem::Scoped {
-            scope: SceneScope::Timed(_) | SceneScope::Clip(_) | SceneScope::Transform(_),
-            commands,
-        } => reads_the_destination(commands),
-    })
-}
-
 fn collect_destination_reads(
     commands: SceneCommands<'_>,
     scope: ReadScope,
@@ -145,7 +126,9 @@ fn collect_destination_reads(
                 }
             }
             SceneItem::Retained(leaf) => {
-                collect_destination_reads(leaf.commands(), scope, extent, reads)?;
+                if leaf.needs_damage_walk(scope.transform) {
+                    collect_destination_reads(leaf.commands(), scope, extent, reads)?;
+                }
             }
             SceneItem::Scoped {
                 scope: SceneScope::Discarded,

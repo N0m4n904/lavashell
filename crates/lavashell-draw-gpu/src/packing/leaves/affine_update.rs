@@ -88,6 +88,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                 path_mask_support: packed.path_mask_support.clone(),
                 inputs: packed.inputs.clone(),
                 pieces,
+                op_ends: packed.op_ends.clone(),
                 range,
             }),
             header,

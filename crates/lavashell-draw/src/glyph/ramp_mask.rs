@@ -6,10 +6,12 @@ use crate::DrawError;
 use crate::color::{
     InterpolationSpace, TransferFunction, WorkingPixel, linear_to_srgb, write_f16_texels,
 };
+use crate::fast_hash::FastHasher;
 use crate::geometry::PixelExtent;
-use crate::gradient::{CanonicalGradientStop, GradientStop, GradientStops, ValidatedSrgbStops};
+use crate::gradient::{CanonicalGradientStop, GradientStops, ValidatedSrgbStops};
 use crate::scalar::whole_number_at_or_below;
 use half::f16;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 pub const RAMP_SAMPLES: u32 = 256;
@@ -26,11 +28,29 @@ pub enum RampEncoding {
     SrgbRgba8OpaqueClamped,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug)]
 pub struct RampMaskKey {
     encoding: RampEncoding,
     interpolation: InterpolationSpace,
     stops: Arc<[CanonicalGradientStop]>,
+    content_hash: u64,
+}
+
+impl PartialEq for RampMaskKey {
+    fn eq(&self, other: &Self) -> bool {
+        self.encoding == other.encoding
+            && self.interpolation == other.interpolation
+            && self.content_hash == other.content_hash
+            && (Arc::ptr_eq(&self.stops, &other.stops) || self.stops == other.stops)
+    }
+}
+
+impl Eq for RampMaskKey {}
+
+impl Hash for RampMaskKey {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.content_hash);
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -138,7 +158,32 @@ fn srgb_ramp_encoding(opaque_clamped: bool) -> RampEncoding {
     }
 }
 
+fn ramp_key_hash(
+    encoding: RampEncoding,
+    interpolation: InterpolationSpace,
+    stops_hash: u64,
+) -> u64 {
+    let mut hasher = FastHasher::new();
+    encoding.hash(&mut hasher);
+    interpolation.hash(&mut hasher);
+    hasher.write_u64(stops_hash);
+    hasher.finish()
+}
+
 impl RampMaskKey {
+    fn from_stops(
+        stops: &GradientStops,
+        interpolation: InterpolationSpace,
+        encoding: RampEncoding,
+    ) -> Self {
+        Self {
+            encoding,
+            interpolation,
+            stops: stops.canonical_stops(),
+            content_hash: ramp_key_hash(encoding, interpolation, stops.content_hash()),
+        }
+    }
+
     #[must_use]
     pub fn of_encoding(
         stops: &GradientStops,
@@ -146,17 +191,17 @@ impl RampMaskKey {
         encoding: RampEncoding,
     ) -> Option<Self> {
         let valid_stops = match encoding {
-            RampEncoding::LinearRec2020F16 => stops
-                .iter()
-                .all(|stop| fits_f16(stop.color().to_premultiplied())),
+            RampEncoding::LinearRec2020F16 => {
+                stops.all_in_srgb_gamut()
+                    || stops
+                        .iter()
+                        .all(|stop| fits_f16(stop.color().to_premultiplied()))
+            }
             RampEncoding::SrgbRgba8 => stops.all_in_srgb_gamut(),
             RampEncoding::SrgbRgba8OpaqueClamped => stops.all_opaque() && stops.all_in_srgb_gamut(),
         };
-        (stops.iter().nth(1).is_some() && valid_stops).then(|| Self {
-            encoding,
-            interpolation,
-            stops: stops.iter().map(GradientStop::canonical_key).collect(),
-        })
+        (stops.has_multiple_stops() && valid_stops)
+            .then(|| Self::from_stops(stops, interpolation, encoding))
     }
 }
 
@@ -183,12 +228,8 @@ impl<'spec> RampMaskSpec<'spec> {
     ) -> Option<Self> {
         let raw = stops.stops();
         let valid_opacity = !opaque_clamped || raw.all_opaque();
-        (raw.iter().nth(1).is_some() && valid_opacity).then(|| Self {
-            key: RampMaskKey {
-                encoding: srgb_ramp_encoding(opaque_clamped),
-                interpolation,
-                stops: raw.iter().map(GradientStop::canonical_key).collect(),
-            },
+        (raw.has_multiple_stops() && valid_opacity).then(|| Self {
+            key: RampMaskKey::from_stops(raw, interpolation, srgb_ramp_encoding(opaque_clamped)),
             stops: raw,
             interpolation,
         })
@@ -202,6 +243,11 @@ impl<'spec> RampMaskSpec<'spec> {
     #[must_use]
     pub fn key(&self) -> AtlasMaskKey {
         AtlasMaskKey::Ramp(self.key.clone())
+    }
+
+    #[must_use]
+    pub fn into_key(self) -> AtlasMaskKey {
+        AtlasMaskKey::Ramp(self.key)
     }
 
     #[must_use]

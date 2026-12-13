@@ -117,7 +117,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         }
         let slot = match self.working_space {
             WorkingSpace::LinearSrgb => {
-                let key = ramp.key();
+                let key = ramp.into_key();
                 let slot = (self.atlas.resident_mask(&key))
                     .ok_or(GpuDrawError::MissingSrgbGradientRamp)?;
                 self.read_mask(key);
