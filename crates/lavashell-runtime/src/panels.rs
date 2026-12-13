@@ -226,6 +226,10 @@ impl Panel {
         }
     }
 
+    fn answers_applied_box(&self, size: Size) -> bool {
+        !self.awaits_compositor() && !self.content_current(size)
+    }
+
     fn requested(&self) -> PanelRequests {
         PanelRequests {
             geometry: Some(self.geometry),
@@ -245,6 +249,7 @@ impl Panel {
             self.lengths.committed(geometry);
         }
         self.applied = Some(requests);
+        self.frame_owed = false;
     }
 }
 
@@ -317,6 +322,11 @@ impl PanelRecords {
             .map_or(PanelFrames::Drawn, Panel::frames)
     }
 
+    #[must_use]
+    pub fn answers_applied_box(&self, surface: SurfaceId, size: Size) -> bool {
+        (self.records.get(&surface)).is_some_and(|panel| panel.answers_applied_box(size))
+    }
+
     pub fn configured(
         &mut self,
         surface: SurfaceId,
@@ -330,7 +340,7 @@ impl PanelRecords {
         }
         panel.lengths.configure(width, height);
         let answered = panel.answered();
-        Some((answered.width.or(width), answered.height.or(height)))
+        Some((answered.width, answered.height))
     }
 
     pub fn applied_by_compositor(&mut self, surface: SurfaceId, geometry: PanelGeometry) {
@@ -386,7 +396,6 @@ impl PanelRecords {
         if let Some(panel) = self.records.get_mut(&surface) {
             panel.apply(requests);
             panel.shown = Some(content);
-            panel.frame_owed = false;
         }
     }
 }

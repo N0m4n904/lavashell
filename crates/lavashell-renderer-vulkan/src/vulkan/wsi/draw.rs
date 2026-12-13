@@ -6,23 +6,30 @@ use ash::vk;
 use lavashell_core::frame::FrameTime;
 use lavashell_core::prelude::PixelSize;
 use lavashell_draw::{DrawError, SurfaceBackend};
-use lavashell_vulkan::{Acquisition, Fit, PresentTiming, Presented, RenderTarget};
+use lavashell_vulkan::{Acquisition, Fit, PresentTiming, Presented, RenderTarget, Submission};
+use std::num::NonZeroU32;
+use std::sync::Arc;
 
 pub type PresentingBackend = dyn SurfaceBackend<RenderTarget, vk::SurfaceFormatKHR>;
+
+#[derive(Clone, Copy)]
+pub(in crate::vulkan) struct PresentSchedule {
+    pub(in crate::vulkan) presentation_time: Option<PresentationTime>,
+    pub(in crate::vulkan) tracked_frame: Option<FrameTime>,
+}
 
 impl SurfaceTarget {
     pub(in crate::vulkan) fn draw<T>(
         &mut self,
         backend: &mut PresentingBackend,
         size: PixelSize,
-        presentation_time: Option<PresentationTime>,
-        tracked_frame: Option<FrameTime>,
+        schedule: PresentSchedule,
         draw: impl FnOnce(&mut PresentingBackend, &mut RenderTarget) -> Result<T, DrawError>,
+        before_present: impl FnOnce(),
     ) -> Result<DrawnFrame<T>, Error> {
-        super::present::before_acquisition(self.presentation, presentation_time, || {
+        super::present::before_acquisition(self.presentation, schedule.presentation_time, || {
             let mut chain = self.current_chain(backend, size)?;
-            let drawn =
-                self.draw_chain(&mut chain, backend, presentation_time, tracked_frame, draw);
+            let drawn = self.draw_chain(&mut chain, backend, schedule, draw, before_present);
             self.chain = Some(chain);
             drawn.inspect_err(|_| self.stale = true)
         })
@@ -38,15 +45,23 @@ impl SurfaceTarget {
         }
         match self.chain.take() {
             Some(chain) if !self.stale && chain.requested_size == size => Ok(chain),
-            mut old => {
-                if let Some(old) = &mut old {
-                    self.collect_feedback(old);
-                    backend.retire(&old.key);
+            old => match self.create_chain(backend, size, old.as_ref()) {
+                Ok(chain) => {
+                    if let Some(mut old) = old {
+                        self.collect_feedback(&mut old);
+                        backend.retire(&old.key);
+                        if old.presented {
+                            self.retired = Some(old);
+                        }
+                    }
+                    self.stale = false;
+                    Ok(chain)
                 }
-                let chain = self.create_chain(backend, size, old)?;
-                self.stale = false;
-                Ok(chain)
-            }
+                Err(error) => {
+                    self.chain = old;
+                    Err(error)
+                }
+            },
         }
     }
 
@@ -54,10 +69,14 @@ impl SurfaceTarget {
         &mut self,
         chain: &mut Chain,
         backend: &mut PresentingBackend,
-        presentation_time: Option<PresentationTime>,
-        tracked_frame: Option<FrameTime>,
+        schedule: PresentSchedule,
         draw: impl FnOnce(&mut PresentingBackend, &mut RenderTarget) -> Result<T, DrawError>,
+        before_present: impl FnOnce(),
     ) -> Result<DrawnFrame<T>, Error> {
+        let PresentSchedule {
+            presentation_time,
+            tracked_frame,
+        } = schedule;
         chain.wait_for_frame_slot()?;
         let acquired = match chain.swapchain.acquire().map_err(Error::Acquire)? {
             Acquisition::Image(acquired) => acquired,
@@ -97,11 +116,27 @@ impl SurfaceTarget {
         } else {
             (None, None)
         };
-        let (presented, completion) =
-            (chain.swapchain.present(finished, timing)).map_err(Error::Present)?;
+        before_present();
+        let presented = chain.swapchain.present(finished, timing);
+        let outcome = self.complete_present(chain, presented, acquired_fit, tracked)?;
+        Ok(DrawnFrame::Drawn { outcome, painted })
+    }
+
+    pub(super) fn complete_present(
+        &mut self,
+        chain: &mut Chain,
+        presented: Result<(Presented, Arc<Submission>), lavashell_vulkan::Error>,
+        acquired_fit: Fit,
+        tracked: Option<(NonZeroU32, FrameTime)>,
+    ) -> Result<FrameOutcome, Error> {
+        let (presented, completion) = presented.map_err(Error::Present)?;
         chain.frames.push_back(completion);
         let outcome = match presented {
             Presented::Shown(fit) => {
+                chain.presented = true;
+                if let Some(mut retired) = self.retired.take() {
+                    self.collect_feedback(&mut retired);
+                }
                 if let Some((present_id, frame)) = tracked {
                     chain.presentations.record(present_id, frame);
                 }
@@ -115,7 +150,7 @@ impl SurfaceTarget {
             }
         };
         self.collect_feedback(chain);
-        Ok(DrawnFrame::Drawn { outcome, painted })
+        Ok(outcome)
     }
 
     fn collect_feedback(&mut self, chain: &mut Chain) {

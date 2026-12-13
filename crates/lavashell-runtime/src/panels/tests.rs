@@ -416,3 +416,85 @@ fn a_panel_keeps_the_latest_configure_until_the_compositor_applies_its_geometry(
     assert_eq!(records.take_answered_configure(panel_surface()?), None);
     Ok(())
 }
+
+#[test]
+fn a_configure_for_unapplied_axes_never_falls_back_to_raw_configure_dimensions() -> TestResult {
+    let surface = panel_surface()?;
+    let mut view = view(&State::new(40.dp()));
+    let layout = State::new(PanelOptions::default().layout);
+    let options = PanelOptions {
+        layout_state: Some(layout.clone()),
+        ..PanelOptions::default()
+    };
+    let mut records = PanelRecords::default();
+    open(&mut records, options, &mut view)?;
+    let initial = records.configured(surface, Some(1920.dp()), Some(40.dp()), None);
+    assert_eq!(initial, Some((Some(1920.dp()), Some(40.dp()))));
+    layout.update(|layout| layout.horizontal = AxisPlacement::End(Extent::Content));
+    assert!(records.update(surface).is_none());
+    records.committed(surface, requests(&records)?);
+    let while_in_flight = records.configured(surface, Some(500.dp()), Some(40.dp()), None);
+    assert_eq!(while_in_flight, Some((None, Some(40.dp()))));
+    records.applied_by_compositor(surface, panel(&records)?.geometry());
+    assert_eq!(
+        records.resized(surface, Size::new(1920.dp(), 40.dp())),
+        Some(Size::new(500.dp(), 40.dp()))
+    );
+    Ok(())
+}
+
+#[test]
+fn a_geometry_change_while_a_frame_is_owed_still_draws_at_the_applied_size_and_ignores_stale_unapplied_configures()
+-> TestResult {
+    let surface = panel_surface()?;
+    let mut view = view(&State::new(40.dp()));
+    let layout = State::new(PanelOptions::default().layout);
+    let options = PanelOptions {
+        layout_state: Some(layout.clone()),
+        ..PanelOptions::default()
+    };
+    let mut records = PanelRecords::default();
+    open(&mut records, options, &mut view)?;
+    let applied_size = Size::new(1920.dp(), 40.dp());
+    let initial = records.configured(surface, Some(1920.dp()), Some(40.dp()), None);
+    assert_eq!(initial, Some((Some(1920.dp()), Some(40.dp()))));
+    let applied_requests = requests(&records)?;
+    show(&mut records, applied_size)?;
+
+    layout.update(|layout| layout.horizontal = AxisPlacement::End(Extent::Content));
+    assert!(records.update(surface).is_none());
+    records.awaits_frame(surface);
+    assert_eq!(records.frames(surface), PanelFrames::Drawn);
+
+    let next_top = FiniteDp::try_new(6.dp())?;
+    layout.update(|layout| layout.margins.top = next_top);
+    assert!(records.update(surface).is_none());
+    assert_eq!(records.frames(surface), PanelFrames::Drawn);
+    let stale = records.configured(surface, Some(500.dp()), Some(40.dp()), None);
+    assert_eq!(stale, Some((None, Some(40.dp()))));
+    assert_eq!(records.resized(surface, applied_size), None);
+
+    records.shown(
+        surface,
+        PanelContent {
+            size: applied_size,
+            input: true,
+        },
+        applied_requests,
+    );
+    assert_eq!(records.frames(surface), PanelFrames::Held);
+    Ok(())
+}
+
+#[test]
+fn a_committed_layout_clears_a_stale_owed_frame_bypass() -> TestResult {
+    let surface = panel_surface()?;
+    let mut view = view(&State::new(40.dp()));
+    let mut records = moved_panel(&mut view)?;
+    assert!(records.update(surface).is_none());
+    records.awaits_frame(surface);
+    assert_eq!(records.frames(surface), PanelFrames::Drawn);
+    records.committed(surface, requests(&records)?);
+    assert_eq!(records.frames(surface), PanelFrames::Held);
+    Ok(())
+}

@@ -1,328 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::frames::start_frame;
+mod status_panel;
+
 use super::*;
-use crate::renderer_actor::{Rendered, RendererInput};
-use crate::scheduler::{SchedulerInput, ViewState};
-use crate::test_host::attachment;
-use lavashell_core::panel::{
-    AxisPlacement, ContentSize, ExclusiveZone, Extent, LayerLayout, LayerMargins, PanelGeometry,
+use lavashell_core::units::FiniteDp;
+use lavashell_platform::CommitOutcome;
+use status_panel::{
+    CompositorOrder, FrameFate, StatusPanel, bar, bar_layout, grown, pill, pill_layout, requested,
 };
-use lavashell_core::prelude::Modifier;
-use lavashell_core::reactive::State;
-use lavashell_core::surface::{ConfigureToken, SurfaceChange};
-use lavashell_core::units::{Dp, FiniteDp};
-use lavashell_enum_values::enum_with_values;
-use lavashell_platform::{CommitOutcome, Drawn, FrameOutcome, SurfaceContents, SurfaceEvent};
-use lavashell_test_platform_stand_ins::NoControl;
-
-fn pill() -> Size {
-    Size::new(174.dp(), 48.dp())
-}
-
-fn grown() -> Size {
-    Size::new(300.dp(), 48.dp())
-}
-
-fn bar() -> Size {
-    Size::new(300.dp(), 36.dp())
-}
-
-fn pill_layout() -> LayerLayout {
-    LayerLayout {
-        margins: LayerMargins::default(),
-        horizontal: AxisPlacement::End(Extent::Content),
-        vertical: AxisPlacement::Start(Extent::Content),
-        exclusive_zone: ExclusiveZone::IgnoreOthers,
-    }
-}
-
-fn bar_layout() -> LayerLayout {
-    LayerLayout {
-        horizontal: AxisPlacement::Fill,
-        ..pill_layout()
-    }
-}
-
-fn geometry(layout: LayerLayout, content: Size) -> Result<PanelGeometry, TestError> {
-    Ok(PanelGeometry::of(layout, ContentSize::try_from(content)?))
-}
-
-enum_with_values! {
-    #[derive(Clone, Copy, Debug)]
-    enum CompositorOrder {
-        AppliesThenConfigures,
-        ConfiguresThenApplies,
-    }
-
-    const ALL;
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum FrameFate {
-    Drawn,
-    Abandoned,
-}
-
-struct StatusPanel {
-    surface: SurfaceId,
-    views: Views,
-    layout: State<LayerLayout>,
-    content: State<Size>,
-    sequence: u64,
-}
-
-impl StatusPanel {
-    fn open() -> Result<Self, TestError> {
-        let layout = State::new(pill_layout());
-        let content = State::new(pill());
-        let shown = content.clone();
-        let surface = LayerSurface::new("status").layout_state(layout.clone());
-        let layer = Layer::new(surface, move |ui| {
-            let size = shown.get();
-            ui.spacer(size.width, size.height, Modifier::new());
-        });
-        let views = views_of(vec![SurfaceSetup::Panel(layer)], Capability::ALL)?;
-        let renderer = (views.actor.actors.renderer()).ok_or(TestError::Missing("the renderer"))?;
-        let surface = surface_0()?;
-        renderer.send(RendererInput::Surface(attachment(surface, NoControl)))?;
-        Ok(Self {
-            surface,
-            views,
-            layout,
-            content,
-            sequence: 0,
-        })
-    }
-
-    fn configure(&mut self, width: Option<Dp>, height: Option<Dp>) -> TestResult {
-        self.configure_as(width, height, ConfigureToken::default())
-    }
-
-    fn configure_with_token(
-        &mut self,
-        width: Option<Dp>,
-        height: Option<Dp>,
-    ) -> Result<ConfigureToken, TestError> {
-        let token = ConfigureToken::default();
-        self.configure_as(width, height, token.clone())?;
-        Ok(token)
-    }
-
-    fn configure_as(
-        &mut self,
-        width: Option<Dp>,
-        height: Option<Dp>,
-        token: ConfigureToken,
-    ) -> TestResult {
-        let configured = SurfaceEvent::Configured {
-            width,
-            height,
-            token: Some(token),
-            window: None,
-        };
-        self.views
-            .play([PlatformEvent::Surface(self.surface, configured)])
-    }
-
-    fn commit_state(&mut self, outcome: CommitOutcome) -> TestResult {
-        let commit = SchedulerOutput::CommitState(self.surface);
-        self.views.actor.handle(ViewInput::Scheduler(commit))?;
-        self.views.actor.turn()?;
-        self.take_until_committed(drop)?;
-        let committed = RendererOutput::Committed(self.surface, outcome);
-        self.views.actor.handle(ViewInput::Renderer(committed))?;
-        self.views.actor.turn()?;
-        Ok(())
-    }
-
-    fn build_state(&mut self) -> TestResult {
-        self.views.play([])?;
-        loop {
-            let Arrival::Received(Received::Items(items)) = self
-                .views
-                .inputs
-                .take_until(None)
-                .map_err(ViewError::from)?
-            else {
-                return Err(TestError::Missing("the built state of the panel"));
-            };
-            if items.iter().any(|item| {
-                matches!(
-                    item,
-                    ViewInput::Builder(BuilderReport::StateChanged { surface })
-                        if *surface == self.surface
-                )
-            }) {
-                return Ok(());
-            }
-        }
-    }
-
-    fn frames_wait(&self) -> bool {
-        matches!(
-            self.views.actor.surfaces.wanted_frame(
-                self.surface,
-                false,
-                self.views.actor.clock.now()
-            ),
-            Some(SchedulerInput::Wants {
-                view: ViewState::AwaitsCompositorLayout,
-                ..
-            })
-        )
-    }
-
-    fn wants_frame(&self) -> bool {
-        matches!(
-            self.views.actor.surfaces.wanted_frame(
-                self.surface,
-                false,
-                self.views.actor.clock.now()
-            ),
-            Some(SchedulerInput::Wants {
-                view: ViewState::Changed,
-                ..
-            })
-        )
-    }
-
-    fn acknowledges(&self, token: ConfigureToken) -> bool {
-        let built = self.views.actor.actors.scene.built(self.surface);
-        built.state.contains(&SurfaceChange::Configure(token))
-    }
-
-    fn compositor_applies(&mut self, layout: LayerLayout, content: Size) -> TestResult {
-        let applied = SurfaceEvent::PanelApplied(geometry(layout, content)?);
-        self.views
-            .play([PlatformEvent::Surface(self.surface, applied)])
-    }
-
-    fn show(&mut self, layout: LayerLayout, content: Size) {
-        self.layout.set(layout);
-        self.content.set(content);
-    }
-
-    fn present_frame(&mut self) -> TestResult {
-        assert_eq!(self.compose_and_render()?, FrameFate::Drawn);
-        Ok(())
-    }
-
-    fn compose_and_render(&mut self) -> Result<FrameFate, TestError> {
-        self.sequence += 1;
-        compose_until_built(&mut self.views, self.sequence)?;
-        let time = FrameTime {
-            sequence: self.sequence,
-            ..FrameTime::default()
-        };
-        start_frame(&mut self.views, FrameKind::Render, time)?;
-        if self.fate(time)? == FrameFate::Abandoned {
-            return Ok(FrameFate::Abandoned);
-        }
-        let scaled_viewport = (self.views.actor.surfaces.records())
-            .open_scaled_viewport(self.surface)
-            .ok_or(TestError::Missing("the scaled viewport of the panel"))?;
-        let rendered = Rendered {
-            surface: self.surface,
-            time,
-            scaled_viewport,
-            drawn: Drawn::unmeasured(FrameOutcome::Shown),
-            contents: SurfaceContents::Current,
-            next_change: None,
-            cpu_time: Ok(Duration::ZERO),
-        };
-        let report = ViewInput::Renderer(RendererOutput::Rendered(Box::new(rendered)));
-        self.views.actor.handle(report)?;
-        Ok(FrameFate::Drawn)
-    }
-
-    fn fate(&mut self, time: FrameTime) -> Result<FrameFate, TestError> {
-        let renderer =
-            (self.views.actor.actors.renderer()).ok_or(TestError::Missing("the renderer"))?;
-        let built = self.views.actor.actors.scene.built(self.surface);
-        renderer.send(RendererInput::CommitState {
-            surface: self.surface,
-            built,
-        })?;
-        let mut fate = FrameFate::Abandoned;
-        self.take_until_committed(|item| {
-            if matches!(
-                item,
-                ViewInput::Renderer(RendererOutput::Rendered(frame))
-                    if frame.time.sequence == time.sequence
-            ) {
-                fate = FrameFate::Drawn;
-            }
-        })?;
-        Ok(fate)
-    }
-
-    fn take_until_committed(&mut self, mut arrived: impl FnMut(ViewInput)) -> TestResult {
-        loop {
-            let Arrival::Received(Received::Items(items)) = self
-                .views
-                .inputs
-                .take_until(None)
-                .map_err(ViewError::from)?
-            else {
-                return Err(TestError::Missing("the reply of the renderer"));
-            };
-            for item in items {
-                if matches!(
-                    item,
-                    ViewInput::Renderer(RendererOutput::Committed(surface, _))
-                        if surface == self.surface
-                ) {
-                    return Ok(());
-                }
-                arrived(item);
-            }
-        }
-    }
-
-    fn size(&self) -> Result<Size, TestError> {
-        (self
-            .views
-            .actor
-            .surfaces
-            .records()
-            .open_viewport(self.surface))
-        .map(|viewport| viewport.size)
-        .ok_or(TestError::Missing("the viewport of the panel"))
-    }
-
-    fn geometry(&self) -> Option<SurfaceChange> {
-        self.views
-            .actor
-            .surfaces
-            .panel_geometry_change(self.surface)
-    }
-
-    fn view(&self) -> Result<&View, TestError> {
-        (self.views.actor.surfaces.records().open_view(self.surface))
-            .ok_or(TestError::Missing("the view of the panel"))
-    }
-
-    fn opened(&mut self) -> TestResult {
-        self.configure(Some(174.dp()), Some(48.dp()))?;
-        self.present_frame()
-    }
-
-    fn shown_in_the_bar(&mut self) -> TestResult {
-        self.opened()?;
-        self.show(bar_layout(), bar());
-        assert_eq!(self.compose_and_render()?, FrameFate::Abandoned);
-        self.commit_state(CommitOutcome::Committed)?;
-        self.configure(Some(2036.dp()), Some(36.dp()))?;
-        self.compositor_applies(bar_layout(), bar())?;
-        self.present_frame()?;
-        assert_eq!(self.size()?, Size::new(2036.dp(), 36.dp()));
-        Ok(())
-    }
-}
-
-fn requested(layout: LayerLayout, content: Size) -> Result<Option<SurfaceChange>, TestError> {
-    Ok(Some(SurfaceChange::Panel(geometry(layout, content)?)))
-}
 
 #[test]
 fn a_panel_leaving_a_filled_axis_draws_no_frame_until_the_compositor_applies_the_requested_layout()
@@ -367,23 +51,91 @@ fn a_panel_entering_a_filled_axis_draws_no_frame_until_the_compositor_applies_th
 }
 
 #[test]
-fn a_configure_for_a_request_the_content_outgrew_meanwhile_is_answered_by_no_frame() -> TestResult {
+fn a_configure_for_an_applied_box_draws_matching_frame_and_queues_next_layout_when_content_changed()
+-> TestResult {
     let mut panel = StatusPanel::open()?;
     panel.opened()?;
     panel.show(pill_layout(), grown());
     assert_eq!(panel.compose_and_render()?, FrameFate::Abandoned);
     panel.commit_state(CommitOutcome::Committed)?;
     panel.content.set(pill());
-    let outgrown = panel.configure_with_token(Some(300.dp()), Some(48.dp()))?;
+    let applied = panel.configure_with_token(Some(300.dp()), Some(48.dp()))?;
     panel.compositor_applies(pill_layout(), grown())?;
-    assert_eq!(panel.compose_and_render()?, FrameFate::Abandoned);
-    assert!(!panel.acknowledges(outgrown));
-    panel.commit_state(CommitOutcome::Committed)?;
+    assert_eq!(panel.size()?, grown());
+    assert_eq!(panel.compose_and_render()?, FrameFate::Drawn);
+    assert!(panel.acknowledges(applied));
+    assert_eq!(panel.geometry(), requested(pill_layout(), pill())?);
+    assert!(panel.frames_wait());
     let answered = panel.configure_with_token(Some(174.dp()), Some(48.dp()))?;
     panel.compositor_applies(pill_layout(), pill())?;
     panel.present_frame()?;
     assert_eq!(panel.size()?, pill());
     assert!(panel.acknowledges(answered));
+    Ok(())
+}
+
+#[test]
+fn an_animating_collapse_from_filled_bar_draws_each_applied_width_instead_of_starving() -> TestResult
+{
+    let mut panel = StatusPanel::open()?;
+    panel.shown_in_the_bar()?;
+    let widths = [1200.dp(), 800.dp(), 400.dp(), 174.dp()];
+    let [first, .., last] = widths;
+    let step = |width| Size::new(width, 48.dp());
+    panel.show(pill_layout(), step(first));
+    assert_eq!(panel.compose_and_render()?, FrameFate::Abandoned);
+    panel.commit_state(CommitOutcome::Committed)?;
+
+    for (from, to) in widths.into_iter().zip(widths.into_iter().skip(1)) {
+        let current = step(from);
+        let next = step(to);
+        let configured = panel.configure_with_token(Some(current.width), Some(current.height))?;
+        panel.compositor_applies(pill_layout(), current)?;
+        assert_eq!(panel.size()?, current);
+        panel.content.set(next);
+        assert_eq!(panel.compose_and_render()?, FrameFate::Drawn);
+        assert!(panel.acknowledges(configured));
+        assert_eq!(panel.geometry(), requested(pill_layout(), next)?);
+        assert!(panel.frames_wait());
+    }
+
+    let final_size = step(last);
+    let settled = panel.configure_with_token(Some(final_size.width), Some(final_size.height))?;
+    panel.compositor_applies(pill_layout(), final_size)?;
+    assert_eq!(panel.size()?, final_size);
+    panel.present_frame()?;
+    assert!(panel.acknowledges(settled));
+    assert!(!panel.frames_wait());
+    Ok(())
+}
+
+#[test]
+fn a_stale_configure_and_owed_frame_do_not_shrink_the_view_before_the_compositor_applies_collapse()
+-> TestResult {
+    let mut panel = StatusPanel::open()?;
+    panel.shown_in_the_bar()?;
+    panel.show(pill_layout(), pill());
+    assert_eq!(panel.compose_and_render()?, FrameFate::Abandoned);
+    panel.commit_state(CommitOutcome::AwaitsFrame)?;
+    assert!(!panel.frames_wait());
+
+    let narrower = Size::new(160.dp(), 48.dp());
+    panel.content.set(narrower);
+    panel.configure(Some(174.dp()), Some(48.dp()))?;
+    assert_eq!(panel.size()?, Size::new(2036.dp(), 36.dp()));
+    assert_eq!(panel.compose_and_render()?, FrameFate::Drawn);
+    assert_eq!(panel.size()?, Size::new(2036.dp(), 36.dp()));
+    assert!(panel.frames_wait());
+    panel.commit_state(CommitOutcome::Committed)?;
+    panel.configure(Some(174.dp()), Some(48.dp()))?;
+    assert_eq!(panel.size()?, Size::new(2036.dp(), 36.dp()));
+    assert!(panel.frames_wait());
+    assert_eq!(panel.compose_and_render()?, FrameFate::Abandoned);
+    panel.configure(Some(160.dp()), Some(48.dp()))?;
+    panel.compositor_applies(pill_layout(), narrower)?;
+    assert_eq!(panel.size()?, narrower);
+    panel.present_frame()?;
+    assert!(!panel.frames_wait());
     Ok(())
 }
 

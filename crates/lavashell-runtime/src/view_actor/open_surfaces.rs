@@ -265,6 +265,10 @@ impl OpenSurfaces {
         self.panels.frames(id)
     }
 
+    pub(super) fn panel_answers_applied_box(&self, id: SurfaceId, size: Size) -> bool {
+        self.panels.answers_applied_box(id, size)
+    }
+
     pub(super) fn take_answered_configure(&mut self, id: SurfaceId) -> Option<SurfaceChange> {
         (self.panels.take_answered_configure(id)).map(SurfaceChange::Configure)
     }

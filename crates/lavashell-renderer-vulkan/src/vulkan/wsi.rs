@@ -20,6 +20,7 @@ mod draw;
 mod extent;
 pub(super) mod present;
 
+pub(in crate::vulkan) use draw::PresentSchedule;
 pub use draw::PresentingBackend;
 
 pub(super) use present::PresentationTime;
@@ -55,11 +56,13 @@ struct Chain {
     depth: usize,
     requested_size: PixelSize,
     info: OutputInfo,
+    presented: bool,
 }
 
 pub struct SurfaceTarget {
     surface: Arc<lavashell_vulkan::Surface>,
     chain: Option<Chain>,
+    retired: Option<Chain>,
     alpha: SurfaceAlpha,
     stale: bool,
     request: OutputRequest,
@@ -89,6 +92,7 @@ impl SurfaceTarget {
             device,
             surface,
             chain: None,
+            retired: None,
             alpha,
             stale: true,
             request: OutputRequest::default(),
@@ -178,7 +182,7 @@ impl SurfaceTarget {
         &self,
         backend: &PresentingBackend,
         size: PixelSize,
-        old: Option<Chain>,
+        old: Option<&Chain>,
     ) -> Result<Chain, Error> {
         let capabilities =
             (self.surface.capabilities(&self.device)).map_err(Error::QuerySurfaceCapabilities)?;
@@ -207,10 +211,9 @@ impl SurfaceTarget {
                 .ok_or(Error::NoCompositeAlpha)?,
             present_mode: vk::PresentModeKHR::FIFO,
         };
-        let replaced = old.as_ref().map(|old| &old.swapchain);
+        let replaced = old.map(|old| &old.swapchain);
         let mut swapchain = Swapchain::new(&self.device, &self.surface, request, replaced)
             .map_err(Error::CreateSwapchain)?;
-        drop(old);
         if selected.info.profile == OutputProfile::Hdr10
             && self.device.contains(ash::ext::hdr_metadata::NAME)
             && let Some(metadata) = self.metadata
@@ -239,6 +242,7 @@ impl SurfaceTarget {
             requested_size: size,
             info: selected.info,
             swapchain,
+            presented: false,
         })
     }
 }

@@ -166,3 +166,77 @@ fn a_state_commit_into_a_full_socket_leaves_its_requests_queued_for_the_next_flu
     assert_eq!(queued, vec![WireMessage::new(surface, COMMIT, &[])]);
     Ok(())
 }
+
+#[test]
+fn an_unknown_configure_token_does_not_drop_queued_valid_configures() -> Result<(), TestError> {
+    let mut client = LayerClient::new(4)?;
+    let layer = client.layer(top_bar(Size::ZERO)?, KeyboardMode::Off)?;
+    assert_ne!(client.flush()?, []);
+    let control = client.control.as_mut().ok_or(LayerTestError::NoLayer)?;
+    let valid_token = ConfigureToken::default();
+    control.receive(LayerConfigure {
+        token: valid_token.clone(),
+        serial: ProtocolSerial::new(11),
+    });
+    let unknown_token = ConfigureToken::default();
+    let mut unknown_state = SurfaceState::default();
+    unknown_state.apply(SurfaceChange::Configure(unknown_token));
+    let unknown_frame = PresentFrame {
+        time: FrameTime::default(),
+        scaled_viewport: ScaledViewport {
+            viewport: Viewport::new(Size::new(4.dp(), 30.dp()), Density::ONE),
+            scale: PixelScale::SQUARE,
+        },
+        present_at: None,
+        state: &unknown_state,
+    };
+    let role = layer.id().protocol_id();
+    assert!(
+        !present(&mut client, &unknown_frame)?.contains(&WireMessage::new(
+            role,
+            ACK_CONFIGURE,
+            &[11]
+        ))
+    );
+
+    let mut valid_state = SurfaceState::default();
+    valid_state.apply(SurfaceChange::Configure(valid_token));
+    let valid_frame = PresentFrame {
+        state: &valid_state,
+        ..unknown_frame
+    };
+    assert!(
+        present(&mut client, &valid_frame)?.contains(&WireMessage::new(role, ACK_CONFIGURE, &[11]))
+    );
+    Ok(())
+}
+
+#[test]
+fn sending_an_unqueued_configure_serial_emits_no_ack_configure() -> Result<(), TestError> {
+    let mut client = LayerClient::new(4)?;
+    let geometry = top_bar(Size::ZERO)?;
+    let layer = client.layer(geometry, KeyboardMode::Off)?;
+    assert_ne!(client.flush()?, []);
+    let role = layer.id().protocol_id();
+    let mut layer_control = LayerControl::new(layer, ProtocolLayout::new(geometry)?);
+
+    layer_control.send(LayerRequest::AckConfigure(ProtocolSerial::new(99)));
+    assert_eq!(client.flush()?, []);
+
+    layer_control.receive_configure(LayerConfigure {
+        token: ConfigureToken::default(),
+        serial: ProtocolSerial::new(11),
+    });
+    layer_control.send(LayerRequest::AckConfigure(ProtocolSerial::new(99)));
+    assert_eq!(client.flush()?, []);
+
+    layer_control.send(LayerRequest::AckConfigure(ProtocolSerial::new(11)));
+    assert_eq!(
+        client.flush()?,
+        vec![WireMessage::new(role, ACK_CONFIGURE, &[11])]
+    );
+
+    layer_control.send(LayerRequest::AckConfigure(ProtocolSerial::new(11)));
+    assert_eq!(client.flush()?, []);
+    Ok(())
+}

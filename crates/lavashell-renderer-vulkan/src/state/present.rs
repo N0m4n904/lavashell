@@ -2,7 +2,7 @@
 use super::scene_source::ShownScene;
 use super::targets::AttachedSurface;
 use super::{Drawn, FrameError, StateError};
-use crate::vulkan::{DrawnFrame, ForeignImport, PresentingBackend, VulkanRenderer};
+use crate::vulkan::{DrawnFrame, ForeignImport, PresentTarget, PresentingBackend, VulkanRenderer};
 use lavashell_core::prelude::SceneSnapshot;
 use lavashell_core::surface::SurfaceId;
 use lavashell_platform::{FrameOutcome, PresentFrame, SurfaceControl};
@@ -69,16 +69,18 @@ impl<C: SurfaceControl> AttachedSurface<C> {
                     let drawn = gpu.draw_in(
                         target,
                         backend,
-                        physical,
-                        frame.present_at,
-                        tracked_frame,
+                        PresentTarget {
+                            size: physical,
+                            time: frame.present_at,
+                            tracked_frame,
+                        },
                         |backend, target| {
                             for (id, image) in bound {
                                 target.bind_external(id, image);
                             }
-                            control.before_present(&frame);
                             backend.execute_plan(target, plan)
                         },
+                        || control.before_present(&frame),
                     );
                     drawn.map_err(FrameError::Draw)
                 })

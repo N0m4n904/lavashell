@@ -117,7 +117,8 @@ fn a_configure_answers_while_only_a_layout_of_the_same_lengths_waits_to_be_appli
 }
 
 #[test]
-fn an_axis_the_compositor_sizes_takes_no_length_from_an_answer() -> Result<(), TestError> {
+fn an_axis_the_compositor_sizes_takes_its_configured_length_only_once_applied()
+-> Result<(), TestError> {
     let bar = LayerLayout {
         horizontal: AxisPlacement::Fill,
         ..layout()
@@ -126,7 +127,23 @@ fn an_axis_the_compositor_sizes_takes_no_length_from_an_answer() -> Result<(), T
     let mut lengths = CompositorLengths::new(bar);
     lengths.configure(Some(2036.dp()), Some(30.dp()));
     let answered = lengths.answered(RequestedExtents::of(bar));
-    assert_eq!((answered.width, answered.height), (None, Some(30.dp())));
+    assert_eq!(
+        (answered.width, answered.height),
+        (Some(2036.dp()), Some(30.dp()))
+    );
+
+    let mut transitioning = CompositorLengths::new(pill(174.0)?);
+    transitioning.configure(Some(174.dp()), Some(48.dp()));
+    transitioning.committed(bar);
+    transitioning.configure(Some(2036.dp()), Some(36.dp()));
+    let unapplied = transitioning.answered(RequestedExtents::of(bar));
+    assert_eq!((unapplied.width, unapplied.height), (None, None));
+    transitioning.applied(bar);
+    let applied = transitioning.answered(RequestedExtents::of(bar));
+    assert_eq!(
+        (applied.width, applied.height),
+        (Some(2036.dp()), Some(36.dp()))
+    );
     Ok(())
 }
 

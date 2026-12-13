@@ -126,20 +126,26 @@ impl CompositorLengths {
     }
 
     pub(crate) fn answered(&self, requested: RequestedExtents) -> RequestedExtents {
-        let length = |axis: Axis, answer: Option<Answer>| {
-            let requested = axis.of(requested)?;
-            self.applied_along(axis, requested).then(|| {
-                (answer.and_then(|answer| answer.length_for(requested))).unwrap_or(requested)
-            })
+        let length = |axis: Axis, configured: Option<Dp>, answer: Option<Answer>| {
+            let requested = axis.of(requested);
+            if !self.applied_along(axis, requested) {
+                return None;
+            }
+            match requested {
+                Some(requested) => Some(
+                    (answer.and_then(|answer| answer.length_for(requested))).unwrap_or(requested),
+                ),
+                None => configured,
+            }
         };
         RequestedExtents {
-            width: length(Axis::Width, self.answers.0),
-            height: length(Axis::Height, self.answers.1),
+            width: length(Axis::Width, self.configured.0, self.answers.0),
+            height: length(Axis::Height, self.configured.1, self.answers.1),
         }
     }
 
-    fn applied_along(&self, axis: Axis, requested: Dp) -> bool {
-        axis.of(self.applied) == Some(requested) && self.answers_for(axis)
+    fn applied_along(&self, axis: Axis, requested: Option<Dp>) -> bool {
+        axis.of(self.applied) == requested && self.answers_for(axis)
     }
 
     fn answers_for(&self, axis: Axis) -> bool {

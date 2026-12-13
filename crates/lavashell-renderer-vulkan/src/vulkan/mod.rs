@@ -40,6 +40,13 @@ use lavashell_vulkan::{
 use std::sync::{Arc, Once};
 use std::time::Duration;
 
+#[derive(Clone, Copy)]
+pub(crate) struct PresentTarget {
+    pub(crate) size: PixelSize,
+    pub(crate) time: Option<Duration>,
+    pub(crate) tracked_frame: Option<FrameTime>,
+}
+
 pub struct VulkanRenderer {
     device: Arc<Device>,
     pub device_name: String,
@@ -108,16 +115,18 @@ impl VulkanRenderer {
         &mut self,
         target: &mut SurfaceTarget,
         backend: &mut PresentingBackend,
-        size: PixelSize,
-        time: Option<Duration>,
-        tracked_frame: Option<FrameTime>,
+        present: PresentTarget,
         draw: impl FnOnce(&mut PresentingBackend, &mut RenderTarget) -> Result<T, DrawError>,
+        before_present: impl FnOnce(),
     ) -> Result<DrawnFrame<T>, Error> {
         if !target.belongs_to(&self.device) {
             return Err(Error::ForeignTarget);
         }
-        let time = self.presentation_time(time)?;
-        let drawn = target.draw(backend, size, time, tracked_frame, draw)?;
+        let schedule = wsi::PresentSchedule {
+            presentation_time: self.presentation_time(present.time)?,
+            tracked_frame: present.tracked_frame,
+        };
+        let drawn = target.draw(backend, present.size, schedule, draw, before_present)?;
         if !self.finished_a_frame && matches!(drawn, DrawnFrame::Drawn { .. }) {
             target.finish_frames()?;
             self.finished_a_frame = true;

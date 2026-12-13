@@ -155,3 +155,33 @@ fn a_failed_frame_leaves_the_draws_left_out_of_it_to_no_later_frame() -> Result<
     );
     Ok(())
 }
+
+#[test]
+fn a_draw_failure_does_not_queue_before_present_surface_state() -> Result<(), TestError> {
+    let (frames, unimported) = unimported_stream_image()?;
+    let events = RecordedEvents::default();
+    let presentation = HeadlessPresentation::with_surfaces();
+    let mut state: RendererState<RecordingControl, UnimportedStream> = RendererState::with_streams(
+        &presentation,
+        &registered(),
+        &setup(),
+        RendererStart::Initial,
+        None,
+        |_| Ok(UnimportedStream { frames }),
+    )?;
+    attach_recording(&mut state, &events)?;
+    let surface_state = SurfaceState::default();
+    let failing = tree_of_leaves([unimported])?.snapshot();
+    let failed = state.draw(surface()?, frame(1, &surface_state), &failing);
+    assert!(
+        matches!(
+            failed,
+            Err(DrawError::Frame(FrameError::Draw(Error::DrawFrame(
+                lavashell_draw::DrawError::UnboundExternalImage(_)
+            ))))
+        ),
+        "{failed:?}"
+    );
+    assert_eq!(events.take(), [Event::Prepare(viewport())]);
+    Ok(())
+}

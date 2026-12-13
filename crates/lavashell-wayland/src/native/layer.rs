@@ -75,16 +75,18 @@ impl LayerControl {
     }
 
     pub(super) fn request(
-        &mut self,
+        &self,
         change: &SurfaceChange,
     ) -> Result<Option<LayerRequest>, LayerLayoutError> {
         Ok(match change {
             SurfaceChange::Panel(geometry) => {
                 Some(LayerRequest::Layout(ProtocolLayout::new(*geometry)?))
             }
-            SurfaceChange::Configure(token) => {
-                self.forget_until(token).map(LayerRequest::AckConfigure)
-            }
+            SurfaceChange::Configure(token) => self
+                .configures
+                .iter()
+                .find(|configure| configure.token == *token)
+                .map(|configure| LayerRequest::AckConfigure(configure.serial)),
             SurfaceChange::InputRegion(_)
             | SurfaceChange::BlurRegion(_)
             | SurfaceChange::WindowGeometry(_) => None,
@@ -97,18 +99,17 @@ impl LayerControl {
                 apply(&self.proxy, Some(self.layout), next);
                 self.layout = next;
             }
-            LayerRequest::AckConfigure(serial) => self.proxy.ack_configure(serial.get()),
-        }
-    }
-
-    fn forget_until(&mut self, token: &ConfigureToken) -> Option<ProtocolSerial> {
-        while let Some(oldest) = self.configures.front() {
-            if oldest.token == *token {
-                return Some(oldest.serial);
+            LayerRequest::AckConfigure(serial) => {
+                if let Some(position) = self
+                    .configures
+                    .iter()
+                    .position(|configure| configure.serial == serial)
+                {
+                    drop(self.configures.drain(..=position));
+                    self.proxy.ack_configure(serial.get());
+                }
             }
-            let _superseded_configure_is_not_acknowledged = self.configures.pop_front();
         }
-        None
     }
 }
 

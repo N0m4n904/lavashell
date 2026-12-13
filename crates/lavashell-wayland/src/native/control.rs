@@ -144,7 +144,7 @@ impl Control {
     }
 
     fn changes(
-        &mut self,
+        &self,
         changes: impl Iterator<Item = SurfaceChange>,
     ) -> Result<Vec<StateChange>, ControlError> {
         let unapplied: Vec<_> = changes
@@ -158,12 +158,12 @@ impl Control {
             .collect()
     }
 
-    fn request(&mut self, change: &SurfaceChange) -> Result<Option<StateRequest>, ControlError> {
+    fn request(&self, change: &SurfaceChange) -> Result<Option<StateRequest>, ControlError> {
         let region = |rects: &Option<Vec<Rect>>| rects.as_deref().map(protocol_region).transpose();
         Ok(match change {
             SurfaceChange::InputRegion(rects) => Some(StateRequest::InputRegion(region(rects)?)),
             SurfaceChange::BlurRegion(rects) => Some(StateRequest::BlurRegion(region(rects)?)),
-            role_change => match &mut self.objects.role_control {
+            role_change => match &self.objects.role_control {
                 RoleControl::Layer(layer) => layer.request(role_change)?.map(StateRequest::Layer),
                 RoleControl::Window(_) => {
                     WindowGeometryControl::request(role_change)?.map(StateRequest::WindowGeometry)

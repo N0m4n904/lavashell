@@ -164,7 +164,8 @@ impl<P: RenderedPlatform> ViewActor<P> {
             .end_state_frame()
             .map_err(|Closed| ViewError::Stopped(Stopped::Scene))?;
         self.show_changed_cursors(id)?;
-        self.record_composed_frame(id, timing, started_at, cpu, status)?;
+        let panel_frames = self.surfaces.panel_frames(id);
+        self.record_composed_frame(id, timing, started_at, cpu, status, panel_frames)?;
         self.publish_accessibility(id)?;
         if status == FrameStatus::Open {
             self.schedule(SchedulerInput::Built {
@@ -196,19 +197,30 @@ impl<P: RenderedPlatform> ViewActor<P> {
         cpu: Option<Result<ThreadCpuStamp, ThreadCpuClockError>>,
     ) -> Result<(), ViewError> {
         let (change, window) = self.compose_fitted_view(id, timing, actions)?;
+        let answers_applied = (self.surfaces.records().open_viewport(id))
+            .is_some_and(|viewport| self.surfaces.panel_answers_applied_box(id, viewport.size));
+        let answered_before_update = answers_applied
+            .then(|| self.surfaces.take_answered_configure(id))
+            .flatten();
         self.update_panel_after_compose(id, change, timing, actions)?;
         self.compose_guests(id, timing)?;
         self.show_changed_cursors(id)?;
         let shape_changes = self.update_shape(id)?;
         let window_geometry = window.map(SurfaceChange::WindowGeometry);
-        let configure = self.surfaces.take_answered_configure(id);
+        let configure =
+            answered_before_update.or_else(|| self.surfaces.take_answered_configure(id));
         let sequence = Some(FrameSequence(timing.sequence));
         let sink = self.actors.scene.sink(id, sequence);
         let changes = (shape_changes.into_iter())
             .chain(window_geometry)
             .chain(configure);
         let status = send_surface_state(sink, &self.surfaces, id, changes)?;
-        self.record_composed_frame(id, timing, started_at, cpu, status)?;
+        let panel_frames = if answers_applied {
+            PanelFrames::Drawn
+        } else {
+            self.surfaces.panel_frames(id)
+        };
+        self.record_composed_frame(id, timing, started_at, cpu, status, panel_frames)?;
         self.publish_accessibility(id)?;
         if status == FrameStatus::Open {
             self.schedule(SchedulerInput::Built {
@@ -226,8 +238,8 @@ impl<P: RenderedPlatform> ViewActor<P> {
         started_at: Duration,
         cpu: Option<Result<ThreadCpuStamp, ThreadCpuClockError>>,
         status: FrameStatus,
+        panel_frames: PanelFrames,
     ) -> Result<(), ViewError> {
-        let panel_frames = self.surfaces.panel_frames(id);
         let view_stats = self
             .surfaces
             .records()
