@@ -1,0 +1,242 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use super::*;
+
+fn linear_last_run_over_many(
+    drawn: &[(PixelRect, usize)],
+    rects: &[PixelRect],
+    extent: PixelExtent,
+) -> Option<usize> {
+    rects
+        .iter()
+        .filter_map(|&rect| linear_last_run_over(drawn, rect, extent))
+        .max()
+}
+
+fn assert_bounded_matches_truth(
+    result: Option<usize>,
+    truth: Option<usize>,
+    bounds: RunQueryBounds,
+) {
+    if truth <= bounds.after {
+        assert_eq!(
+            result, None,
+            "truth={truth:?} is at or below after={:?}",
+            bounds.after
+        );
+        return;
+    }
+    let Some(expected) = truth else {
+        return;
+    };
+    if expected < bounds.stop_at {
+        assert_eq!(
+            result,
+            Some(expected),
+            "truth={expected} within ({:?}, {})",
+            bounds.after,
+            bounds.stop_at
+        );
+    } else {
+        assert!(
+            result.is_some_and(|hit| hit >= bounds.stop_at && hit <= expected),
+            "expected hit in [{}, {}], got {result:?}",
+            bounds.stop_at,
+            expected
+        );
+    }
+}
+
+#[test]
+fn bounded_queries_handle_zero_and_candidate_boundary_cases() -> Result<(), GridTestFailure> {
+    let extent = PixelExtent::new(256, 256)?;
+    let side = cell_side(8)?;
+    let mut drawn = DrawnPixels::default();
+    drawn.add(square(10, 10, 12)?, 0);
+    drawn.add(square(40, 10, 12)?, 0);
+    drawn.add(square(40, 10, 12)?, 3);
+    drawn.add(square(70, 10, 12)?, 2);
+    drawn.add(square(70, 10, 12)?, 5);
+    drawn.add(square(70, 10, 12)?, 9);
+
+    let on_zero = [square(12, 12, 4)?];
+    let on_three = [square(42, 12, 4)?];
+    let on_nine = [square(72, 12, 4)?];
+    let empty_area = [square(200, 200, 4)?];
+
+    assert_eq!(
+        drawn.last_run_over(&on_zero, extent, side, RunQueryBounds::at_least(0))?,
+        Some(0)
+    );
+    assert_eq!(
+        drawn.last_run_over(&empty_area, extent, side, RunQueryBounds::at_least(0))?,
+        None
+    );
+    assert_eq!(
+        drawn.last_run_over(&on_zero, extent, side, RunQueryBounds::at_least(1))?,
+        None
+    );
+    assert_eq!(
+        drawn.last_run_over(&on_three, extent, side, RunQueryBounds::at_least(3))?,
+        Some(3)
+    );
+    assert_eq!(
+        drawn.last_run_over(&on_three, extent, side, RunQueryBounds::at_least(4))?,
+        None
+    );
+    assert_eq!(
+        drawn.last_run_over(&on_zero, extent, side, RunQueryBounds::between(0, 5))?,
+        None
+    );
+    assert_eq!(
+        drawn.last_run_over(&on_three, extent, side, RunQueryBounds::between(3, 5))?,
+        None
+    );
+    assert_eq!(
+        drawn.last_run_over(&on_three, extent, side, RunQueryBounds::between(2, 5))?,
+        Some(3)
+    );
+    assert_eq!(
+        drawn.last_run_over(&on_nine, extent, side, RunQueryBounds::between(1, 5))?,
+        Some(9)
+    );
+    assert_eq!(
+        drawn.last_run_over(&on_nine, extent, side, RunQueryBounds::between(1, 9))?,
+        Some(9)
+    );
+    assert_eq!(
+        drawn.last_run_over(&[], extent, side, RunQueryBounds::at_least(0))?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn multi_quad_bounded_queries_carry_best_and_short_circuit_at_stop_bound()
+-> Result<(), GridTestFailure> {
+    let extent = PixelExtent::new(256, 256)?;
+    let side = cell_side(8)?;
+    let mut drawn = DrawnPixels::default();
+    drawn.add(square(10, 10, 10)?, 4);
+    drawn.add(square(50, 10, 10)?, 2);
+    drawn.add(square(90, 10, 10)?, 6);
+    drawn.add(square(130, 10, 10)?, 11);
+
+    let descending = [square(12, 12, 4)?, square(52, 12, 4)?];
+    assert_eq!(
+        drawn.last_run_over(&descending, extent, side, RunQueryBounds::between(1, 8))?,
+        Some(4)
+    );
+
+    let ascending = [square(12, 12, 4)?, square(92, 12, 4)?];
+    assert_eq!(
+        drawn.last_run_over(&ascending, extent, side, RunQueryBounds::between(1, 8))?,
+        Some(6)
+    );
+
+    let early_stop = [
+        square(132, 12, 4)?,
+        square(92, 12, 4)?,
+        square(300, 300, 10)?,
+    ];
+    let stopped = drawn.last_run_over(&early_stop, extent, side, RunQueryBounds::between(1, 8))?;
+    assert!(stopped.is_some_and(|hit| hit >= 9));
+
+    let leading_outside = [square(300, 300, 10)?, square(92, 12, 4)?];
+    assert_eq!(
+        drawn.last_run_over(
+            &leading_outside,
+            extent,
+            side,
+            RunQueryBounds::between(1, 8)
+        )?,
+        Some(6)
+    );
+
+    let all_outside = [square(300, 300, 10)?, square(400, 400, 10)?];
+    assert_eq!(
+        drawn.last_run_over(&all_outside, extent, side, RunQueryBounds::at_least(0))?,
+        None
+    );
+    Ok(())
+}
+
+#[test]
+fn finest_cell_side_clears_reused_scratch_between_passes() -> Result<(), GridTestFailure> {
+    let extent = PixelExtent::new(1920, 1080)?;
+    let mut sides = Vec::new();
+    let large_pass = squares_in_a_row(40, 120, 4)?;
+    let small_pass = squares_in_a_row(120, 9, 4)?;
+    let first = finest_cell_side(&large_pass, extent, &mut sides)?;
+    let second = finest_cell_side(&small_pass, extent, &mut sides)?;
+    assert_eq!(first, finest_side(&large_pass, extent)?);
+    assert_eq!(second, finest_side(&small_pass, extent)?);
+    assert!(second.get() < first.get());
+    Ok(())
+}
+
+#[test]
+fn randomized_bounded_single_and_multi_quad_queries_match_candidate_selection()
+-> Result<(), GridTestFailure> {
+    let mut rng = XorShift64(0xd1b5_4a32_d192_ed03);
+    let max_sides = [3, 14, 48, 150];
+    let configs = [
+        (PixelExtent::new(256, 128)?, cell_side(2)?),
+        (PixelExtent::new(384, 192)?, cell_side(4)?),
+    ];
+    let mut drawn = DrawnPixels::default();
+    let mut expected = Vec::new();
+
+    for (extent, side) in configs {
+        for _ in 0..4_u32 {
+            drawn.clear()?;
+            expected.clear();
+            for _ in 0..100_u32 {
+                let max_side = max_sides[rng.next_usize_below(max_sides.len())?];
+                let piece = rect_at(
+                    rng.next_u32_below(extent.width() + 16)?,
+                    rng.next_u32_below(extent.height() + 16)?,
+                    rng.next_u32_below(max_side)? + 1,
+                    rng.next_u32_below(max_side)? + 1,
+                )?;
+                let run = rng.next_usize_below(48)?;
+                drawn.add(piece, run);
+                expected.push((piece, run));
+            }
+            for _ in 0..60_u32 {
+                let quad_count = rng.next_usize_below(4)? + 1;
+                let mut quads = Vec::with_capacity(quad_count);
+                for _ in 0..quad_count {
+                    quads.push(rect_at(
+                        rng.next_u32_below(extent.width() + 16)?,
+                        rng.next_u32_below(extent.height() + 16)?,
+                        rng.next_u32_below(80)? + 1,
+                        rng.next_u32_below(80)? + 1,
+                    )?);
+                }
+                let truth = linear_last_run_over_many(&expected, &quads, extent);
+                let unbounded = drawn.last_run_over(&quads, extent, side, UNBOUNDED)?;
+                assert_eq!(unbounded, truth);
+
+                let a = rng.next_usize_below(48)?;
+                let b = rng.next_usize_below(48)?;
+                let (first, last) = if a <= b { (a, b) } else { (b, a) };
+                let mid = first + (last - first) / 2;
+                let mut candidates = vec![first, mid, last];
+                candidates.dedup();
+
+                let between = RunQueryBounds::between(first, last);
+                let bounded_between = drawn.last_run_over(&quads, extent, side, between)?;
+                assert_bounded_matches_truth(bounded_between, truth, between);
+                assert_eq!(
+                    candidates.partition_point(|&idx| idx < bounded_between.unwrap_or(0)),
+                    candidates.partition_point(|&idx| idx < truth.unwrap_or(0)),
+                );
+
+                let at_least = RunQueryBounds::at_least(last);
+                let bounded_at_least = drawn.last_run_over(&quads, extent, side, at_least)?;
+                assert_bounded_matches_truth(bounded_at_least, truth, at_least);
+            }
+        }
+    }
+    Ok(())
+}

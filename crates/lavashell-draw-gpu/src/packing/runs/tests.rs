@@ -172,7 +172,7 @@ fn planned_by_in(
             u32::try_from(order.len()).map_err(GpuDrawError::range(CountedValue::InstanceCount))
         };
         let first = count(&order)?;
-        order.extend(pieces.into_iter().flat_map(|(_, instances)| instances));
+        order.extend(pieces.iter().flat_map(|(_, instances)| instances.clone()));
         Ok(first..count(&order)?)
     })?;
     Ok(PlannedPass { runs, order })
@@ -328,7 +328,7 @@ fn assert_every_reading_run_copies_the_pixels_its_pieces_draw_within_its_batch_a
             .filter_map(|rect| rect.pixel_range(extent))
             .collect();
         for piece in &drawn {
-            let read = batch_reads.and_then(|batch| common_pixels(piece, batch));
+            let read = batch_reads.and_then(|batch| drawn_pixels::common_pixels(piece, batch));
             assert!(
                 read.is_none_or(|read| run
                     .reads

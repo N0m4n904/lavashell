@@ -58,3 +58,44 @@ fn fractional_bounds_expand_to_covered_pixels_and_disjoint_or_undrawn_runs_are_s
     assert_eq!(planned.order, [0]);
     Ok(())
 }
+
+#[test]
+fn recycled_open_runs_clear_pieces_bounds_and_workload_pieces_across_passes()
+-> Result<(), RunTestFailure> {
+    let extent = PixelExtent::new(400, 400)?;
+    let pass_scissor = pixels(0..100, 0..100);
+    let plain = ShaderFeatures::default();
+    let edged = ShaderFeatures::new([ShaderFeature::Edges]);
+    let partition = Partition::full();
+    let mut pass = PassPieces::default();
+
+    let first_batch = pass.start_batch(BlendMode::SrcOver, None);
+    pass.add(first_batch, glyph(0, 0, [200, 200, 240, 240])?);
+    pass.add(first_batch, shape(1, edged, [10, 10, 30, 30])?);
+    let mut first_workload = WorkloadTracker::default();
+    let mut first_routing = PieceRouting {
+        partition: &partition,
+        workload: Some(&mut first_workload),
+    };
+    let first = planned_by_in(&mut pass, extent, &pass_scissor, &mut first_routing)?;
+    assert_eq!(first.drawn()?, pieces(&[&[1]]));
+    assert_eq!(
+        first_workload.pixels().collect::<Vec<_>>(),
+        [(plain, 1600), (edged, 400)]
+    );
+
+    let second_batch = pass.start_batch(BlendMode::SrcOver, None);
+    pass.add(second_batch, shape(2, plain, [40, 40, 60, 60])?);
+    let mut second_workload = WorkloadTracker::default();
+    let mut second_routing = PieceRouting {
+        partition: &partition,
+        workload: Some(&mut second_workload),
+    };
+    let second = planned_by_in(&mut pass, extent, &pass_scissor, &mut second_routing)?;
+    assert_eq!(second.drawn()?, pieces(&[&[2]]));
+    let draw_runs: Vec<&DrawRun<StandInSampling>> = second.draw_runs().collect();
+    assert_eq!(draw_runs.len(), 1);
+    assert_eq!(draw_runs[0].scissor, pixels(40..60, 40..60));
+    assert_eq!(second_workload.pixels().collect::<Vec<_>>(), [(plain, 400)]);
+    Ok(())
+}

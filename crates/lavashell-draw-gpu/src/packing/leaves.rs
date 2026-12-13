@@ -394,12 +394,12 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
 
     pub(super) fn stage_leaves<Buffer: Clone>(
         &mut self,
-        leaves: Vec<PlacedLeaf<Sampling>>,
+        leaves: &mut Vec<PlacedLeaf<Sampling>>,
         headers: Vec<LeafHeaderRecords>,
         space: &mut InstanceSpace<Sampling, Buffer>,
         progress: FramesInFlight,
     ) -> Result<(), GpuDrawError> {
-        for (leaf, header) in leaves.into_iter().zip(headers) {
+        for (leaf, header) in leaves.drain(..).zip(headers) {
             let PlacedLeaf {
                 key,
                 blocks,

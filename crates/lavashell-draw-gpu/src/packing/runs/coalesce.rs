@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{PieceSource, RunKey};
+use super::PieceSource;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::glyph_pages::AtlasPage;
 use crate::steps::{ImageTexture, Shading};
@@ -92,6 +92,13 @@ impl AxisShapeRuns {
     }
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub(super) struct RunKey<Sampling> {
+    pub(super) route: BlendRoute,
+    pub(super) source: PieceSource<Sampling>,
+    pub(super) shading: Shading<Sampling>,
+}
+
 #[derive(Debug)]
 pub(super) enum RunState<Sampling> {
     AxisShape {
@@ -123,10 +130,10 @@ impl<Sampling: ExternalSamplingKey> RunState<Sampling> {
         }
     }
 
-    pub(super) fn into_textures(self) -> (Option<AtlasPage>, Option<ImageTexture<Sampling>>) {
+    pub(super) fn take_textures(&mut self) -> (Option<AtlasPage>, Option<ImageTexture<Sampling>>) {
         match self {
             Self::AxisShape { .. } => (None, None),
-            Self::Exact(key) => key.source.textures(),
+            Self::Exact(key) => key.source.take_textures(),
         }
     }
 

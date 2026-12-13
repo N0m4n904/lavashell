@@ -13,6 +13,12 @@ pub(super) struct CellSide {
     shift: u32,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub(super) struct RunQueryBounds {
+    after: Option<usize>,
+    stop_at: usize,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct DrawnPixels {
     drawn: Vec<(PixelRect, usize)>,
@@ -116,11 +122,28 @@ impl CellSide {
     }
 }
 
+impl RunQueryBounds {
+    pub(super) const fn at_least(run: usize) -> Self {
+        Self {
+            after: run.checked_sub(1),
+            stop_at: run,
+        }
+    }
+
+    pub(super) const fn between(first: usize, last: usize) -> Self {
+        Self {
+            after: Some(first),
+            stop_at: last.saturating_add(1),
+        }
+    }
+}
+
 pub(super) fn finest_cell_side(
     drawn_in_the_pass: &[PixelRect],
     extent: PixelExtent,
+    sides: &mut Vec<NonZeroU32>,
 ) -> Result<CellSide, GpuDrawError> {
-    let mut sides = Vec::new();
+    sides.clear();
     let mut pixels_drawn = 0_u64;
     for pixels in (drawn_in_the_pass.iter()).filter_map(|rect| rect.pixel_range(extent)) {
         sides.extend(NonZeroU32::new(longest_side(&pixels)));
@@ -181,16 +204,18 @@ impl DrawnPixels {
 
     pub(super) fn last_run_over(
         &mut self,
-        rect: PixelRect,
+        rects: &[PixelRect],
         extent: PixelExtent,
         finest_cell_side: CellSide,
+        mut bounds: RunQueryBounds,
     ) -> Result<Option<usize>, GpuDrawError> {
-        if self.drawn.is_empty() {
+        let mut ranges = rects
+            .iter()
+            .filter_map(|rect| rect.pixel_range(extent))
+            .peekable();
+        if self.drawn.is_empty() || ranges.peek().is_none() {
             return Ok(None);
         }
-        let Some(pixels) = rect.pixel_range(extent) else {
-            return Ok(None);
-        };
         let grid = match &mut self.grid {
             Some(grid) if grid.covers(extent, finest_cell_side) => grid,
             unfit => unfit.insert(CellGrid::new(extent, finest_cell_side)?),
@@ -201,7 +226,17 @@ impl DrawnPixels {
             }
         }
         grid.added = self.drawn.len();
-        grid.last_run_over(&pixels)
+        let mut last = None;
+        for pixels in ranges {
+            if let Some(run) = grid.last_run_over(&pixels, bounds)? {
+                last = Some(run);
+                if run >= bounds.stop_at {
+                    return Ok(last);
+                }
+                bounds.after = Some(run);
+            }
+        }
+        Ok(last)
     }
 
     pub(super) fn clear(&mut self) -> Result<(), GpuDrawError> {
@@ -258,10 +293,15 @@ impl CellGrid {
         Ok(())
     }
 
-    fn last_run_over(&self, pixels: &PixelRange) -> Result<Option<usize>, GpuDrawError> {
-        let mut last = None;
+    fn last_run_over(
+        &self,
+        pixels: &PixelRange,
+        bounds: RunQueryBounds,
+    ) -> Result<Option<usize>, GpuDrawError> {
+        let mut best = None;
+        let mut threshold = bounds.after;
         for level in self.levels.iter().rev() {
-            if level.max_run <= last {
+            if level.max_run <= threshold {
                 continue;
             }
             let (rows, columns) = level.cells_of(pixels)?;
@@ -282,19 +322,23 @@ impl CellGrid {
                         let cell = word_cell + index(word.trailing_zeros())?;
                         word &= word - 1;
                         let cell_max = level.cell_max_run[cell];
-                        if last.is_some_and(|best| cell_max <= best) {
+                        if threshold.is_some_and(|min| cell_max <= min) {
                             continue;
                         }
                         let mut link = level.heads[cell];
                         while let Some(id) = link {
                             let CellLink { indexed, next, run } = self.links[id.link()?];
                             link = next;
-                            if last.is_some_and(|best| run <= best) {
+                            if threshold.is_some_and(|min| run <= min) {
                                 continue;
                             }
                             if share_a_pixel(&self.indexed[index(indexed)?], pixels) {
-                                last = Some(run);
-                                if level.max_run <= last {
+                                best = Some(run);
+                                threshold = best;
+                                if run >= bounds.stop_at {
+                                    return Ok(best);
+                                }
+                                if level.max_run <= threshold {
                                     break 'level;
                                 }
                                 if run == cell_max {
@@ -306,7 +350,7 @@ impl CellGrid {
                 }
             }
         }
-        Ok(last)
+        Ok(best)
     }
 
     fn clear(&mut self) -> Result<(), GpuDrawError> {

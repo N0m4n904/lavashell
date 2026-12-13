@@ -34,7 +34,7 @@ struct ClusteredPassPieces<Sampling> {
 }
 
 enum CollectorKind<Sampling> {
-    Single(PassPieces<Sampling>),
+    Single(Box<PassPieces<Sampling>>),
     Clustered(ClusteredPassPieces<Sampling>),
 }
 
@@ -53,6 +53,14 @@ enum BatchSinkKind<'collector, Sampling> {
 
 pub(super) struct BatchSink<'collector, Sampling>(BatchSinkKind<'collector, Sampling>);
 
+fn take_pass_pieces<Sampling>(packing: &mut Packing<'_, Sampling>) -> Box<PassPieces<Sampling>> {
+    packing
+        .data
+        .pass_pieces
+        .take()
+        .unwrap_or_else(|| Box::new(PassPieces::default()))
+}
+
 fn plan_pieces<Sampling: ExternalSamplingKey>(
     pieces: &mut PassPieces<Sampling>,
     packing: &mut Packing<'_, Sampling>,
@@ -63,7 +71,7 @@ fn plan_pieces<Sampling: ExternalSamplingKey>(
         written,
         packing.dual_source,
         &mut packing.routing,
-        |ordered| order_pieces(&mut packing.data.order, ordered),
+        |ordered| order_pieces(&mut packing.data.order, ordered.iter().cloned()),
     )
 }
 
@@ -74,7 +82,7 @@ impl<Sampling: ExternalSamplingKey> PassPieceCollector<Sampling> {
     ) -> Self {
         Self(match backdrop_regions {
             Some(regions) => CollectorKind::Clustered(ClusteredPassPieces::new(regions)),
-            None => CollectorKind::Single(std::mem::take(&mut packing.data.pass_pieces)),
+            None => CollectorKind::Single(take_pass_pieces(packing)),
         })
     }
 
@@ -103,7 +111,7 @@ impl<Sampling: ExternalSamplingKey> PassPieceCollector<Sampling> {
         match self.0 {
             CollectorKind::Single(mut pieces) => {
                 let runs = plan_pieces(&mut pieces, packing, written)?;
-                packing.data.pass_pieces = pieces;
+                packing.data.pass_pieces = Some(pieces);
                 Ok(runs)
             }
             CollectorKind::Clustered(pass) => pass.finish(packing, written),
@@ -218,7 +226,7 @@ impl<Sampling: ExternalSamplingKey> ClusteredPassPieces<Sampling> {
         packing: &mut Packing<'_, Sampling>,
         written: &PixelRange,
     ) -> Result<(), GpuDrawError> {
-        let mut pieces = std::mem::take(&mut packing.data.pass_pieces);
+        let mut pieces = take_pass_pieces(packing);
         for cluster in self.clusters.take_all() {
             if cluster.items.is_empty() {
                 continue;
@@ -238,7 +246,7 @@ impl<Sampling: ExternalSamplingKey> ClusteredPassPieces<Sampling> {
             )?;
             self.runs.extend(counted);
         }
-        packing.data.pass_pieces = pieces;
+        packing.data.pass_pieces = Some(pieces);
         Ok(())
     }
 

@@ -18,6 +18,28 @@ enum GridTestFailure {
     MissingGrid,
 }
 
+const UNBOUNDED: RunQueryBounds = RunQueryBounds {
+    after: None,
+    stop_at: usize::MAX,
+};
+
+fn finest_side(
+    drawn_in_the_pass: &[PixelRect],
+    extent: PixelExtent,
+) -> Result<CellSide, GpuDrawError> {
+    let mut sides = Vec::new();
+    finest_cell_side(drawn_in_the_pass, extent, &mut sides)
+}
+
+fn query(
+    drawn: &mut DrawnPixels,
+    rect: PixelRect,
+    extent: PixelExtent,
+    side: CellSide,
+) -> Result<Option<usize>, GpuDrawError> {
+    drawn.last_run_over(&[rect], extent, side, UNBOUNDED)
+}
+
 fn rect_at(left: u32, top: u32, width: u32, height: u32) -> Result<PixelRect, DrawError> {
     let [left, top, width, height] = [left, top, width, height].map(f64::from);
     PixelRect::from_edges(left, top, left + width, top + height)
@@ -54,7 +76,7 @@ fn the_finest_cells_of_a_pass_of_one_pixel_pieces_on_a_large_surface_are_no_more
 -> Result<(), GridTestFailure> {
     let extent = PixelExtent::new(7680, 4320)?;
     let drawn = squares_in_a_row(1000, 1, 6)?;
-    let side = finest_cell_side(&drawn, extent)?;
+    let side = finest_side(&drawn, extent)?;
     assert!(
         side.get().is_power_of_two(),
         "{} is no power of two",
@@ -67,8 +89,8 @@ fn the_finest_cells_of_a_pass_of_one_pixel_pieces_on_a_large_surface_are_no_more
 #[test]
 fn passes_of_pieces_of_similar_sides_take_one_finest_cell_side() -> Result<(), GridTestFailure> {
     let extent = PixelExtent::new(1920, 1080)?;
-    let smaller = finest_cell_side(&squares_in_a_row(120, 9, 4)?, extent)?;
-    let larger = finest_cell_side(&squares_in_a_row(120, 13, 2)?, extent)?;
+    let smaller = finest_side(&squares_in_a_row(120, 9, 4)?, extent)?;
+    let larger = finest_side(&squares_in_a_row(120, 13, 2)?, extent)?;
     assert_eq!(smaller, larger);
     assert!(
         smaller.get() >= 13,
@@ -82,7 +104,7 @@ fn passes_of_pieces_of_similar_sides_take_one_finest_cell_side() -> Result<(), G
 fn the_finest_cells_of_a_pass_without_a_pixel_drawn_cover_the_surface_in_one_cell()
 -> Result<(), GridTestFailure> {
     let extent = PixelExtent::new(300, 200)?;
-    let side = finest_cell_side(&[square(400, 0, 10)?], extent)?;
+    let side = finest_side(&[square(400, 0, 10)?], extent)?;
     assert_eq!(cells_at(extent, side), 1);
     Ok(())
 }
@@ -100,18 +122,18 @@ fn a_grid_built_for_a_smaller_surface_finds_the_run_over_pixels_beyond_it()
     drawn.add(square(0, 0, 10)?, 0);
     let small = PixelExtent::new(64, 64)?;
     assert_eq!(
-        drawn.last_run_over(square(5, 5, 10)?, small, cell_side(16)?)?,
+        query(&mut drawn, square(5, 5, 10)?, small, cell_side(16)?)?,
         Some(0)
     );
     drawn.clear()?;
     drawn.add(square(3000, 20, 10)?, 1);
     let wide = PixelExtent::new(4000, 40)?;
     assert_eq!(
-        drawn.last_run_over(square(3005, 25, 10)?, wide, cell_side(16)?)?,
+        query(&mut drawn, square(3005, 25, 10)?, wide, cell_side(16)?)?,
         Some(1)
     );
     assert_eq!(
-        drawn.last_run_over(square(5, 5, 10)?, wide, cell_side(16)?)?,
+        query(&mut drawn, square(5, 5, 10)?, wide, cell_side(16)?)?,
         None
     );
     Ok(())
@@ -123,18 +145,18 @@ fn a_grid_rebuilt_for_coarser_cells_finds_the_run_over_a_pixel() -> Result<(), G
     let mut drawn = DrawnPixels::default();
     drawn.add(square(100, 100, 2)?, 0);
     assert_eq!(
-        drawn.last_run_over(square(101, 101, 2)?, extent, cell_side(2)?)?,
+        query(&mut drawn, square(101, 101, 2)?, extent, cell_side(2)?)?,
         Some(0)
     );
     drawn.clear()?;
     drawn.add(square(200, 200, 60)?, 1);
     drawn.add(square(300, 300, 2)?, 2);
     assert_eq!(
-        drawn.last_run_over(square(250, 250, 2)?, extent, cell_side(64)?)?,
+        query(&mut drawn, square(250, 250, 2)?, extent, cell_side(64)?)?,
         Some(1)
     );
     assert_eq!(
-        drawn.last_run_over(square(100, 100, 2)?, extent, cell_side(64)?)?,
+        query(&mut drawn, square(100, 100, 2)?, extent, cell_side(64)?)?,
         None
     );
     Ok(())
@@ -151,18 +173,18 @@ fn a_cleared_grid_finds_no_run_over_pixels_drawn_before_it_was_cleared()
     }
     let across_the_row = PixelRect::from_edges(0.0, 0.0, 1024.0, 64.0)?;
     assert_eq!(
-        drawn.last_run_over(across_the_row, extent, cell_side(2)?)?,
+        query(&mut drawn, across_the_row, extent, cell_side(2)?)?,
         Some(99)
     );
     drawn.clear()?;
     drawn.add(square(500, 30, 2)?, 0);
     assert_eq!(
-        drawn.last_run_over(across_the_row, extent, cell_side(2)?)?,
+        query(&mut drawn, across_the_row, extent, cell_side(2)?)?,
         Some(0)
     );
     drawn.clear()?;
     assert_eq!(
-        drawn.last_run_over(across_the_row, extent, cell_side(2)?)?,
+        query(&mut drawn, across_the_row, extent, cell_side(2)?)?,
         None
     );
     Ok(())
@@ -185,9 +207,9 @@ fn drawn_quads_rejects_hollow_middle_overlap_and_detects_strip_overlap()
     let middle = PixelRect::from_edges(30.0, 30.0, 90.0, 90.0)?;
     let edge = PixelRect::from_edges(15.0, 30.0, 50.0, 90.0)?;
     let outside = PixelRect::from_edges(120.0, 10.0, 140.0, 40.0)?;
-    assert_eq!(drawn.last_run_over(middle, extent, cell_side(16)?)?, None);
-    assert_eq!(drawn.last_run_over(edge, extent, cell_side(16)?)?, Some(0));
-    assert_eq!(drawn.last_run_over(outside, extent, cell_side(16)?)?, None);
+    assert_eq!(query(&mut drawn, middle, extent, cell_side(16)?)?, None);
+    assert_eq!(query(&mut drawn, edge, extent, cell_side(16)?)?, Some(0));
+    assert_eq!(query(&mut drawn, outside, extent, cell_side(16)?)?, None);
     Ok(())
 }
 
@@ -240,21 +262,12 @@ fn out_of_order_run_insertions_into_the_same_cell_return_the_maximum_overlapping
     drawn.add(square(40, 40, 4)?, 0);
 
     let side = cell_side(16)?;
+    assert_eq!(query(&mut drawn, square(0, 0, 2)?, extent, side)?, Some(10));
+    assert_eq!(query(&mut drawn, square(3, 3, 2)?, extent, side)?, Some(10));
+    assert_eq!(query(&mut drawn, square(6, 6, 2)?, extent, side)?, Some(7));
+    assert_eq!(query(&mut drawn, square(11, 11, 2)?, extent, side)?, None);
     assert_eq!(
-        drawn.last_run_over(square(0, 0, 2)?, extent, side)?,
-        Some(10)
-    );
-    assert_eq!(
-        drawn.last_run_over(square(3, 3, 2)?, extent, side)?,
-        Some(10)
-    );
-    assert_eq!(
-        drawn.last_run_over(square(6, 6, 2)?, extent, side)?,
-        Some(7)
-    );
-    assert_eq!(drawn.last_run_over(square(11, 11, 2)?, extent, side)?, None);
-    assert_eq!(
-        drawn.last_run_over(square(40, 40, 2)?, extent, side)?,
+        query(&mut drawn, square(40, 40, 2)?, extent, side)?,
         Some(0)
     );
     Ok(())
@@ -269,7 +282,7 @@ fn multi_level_coarse_and_fine_queries_prune_without_missing_higher_runs()
     drawn.add(square(0, 0, 128)?, 5);
     drawn.add(square(10, 10, 4)?, 2);
     assert_eq!(
-        drawn.last_run_over(square(10, 10, 4)?, extent, side)?,
+        query(&mut drawn, square(10, 10, 4)?, extent, side)?,
         Some(5)
     );
 
@@ -277,20 +290,28 @@ fn multi_level_coarse_and_fine_queries_prune_without_missing_higher_runs()
     drawn.add(square(200, 10, 4)?, 12);
     drawn.add(square(200, 100, 4)?, 4);
     assert_eq!(
-        drawn.last_run_over(square(10, 10, 4)?, extent, side)?,
+        query(&mut drawn, square(10, 10, 4)?, extent, side)?,
         Some(5)
     );
     assert_eq!(
-        drawn.last_run_over(square(20, 20, 4)?, extent, side)?,
+        query(&mut drawn, square(20, 20, 4)?, extent, side)?,
         Some(9)
     );
+    assert_eq!(query(&mut drawn, square(250, 250, 4)?, extent, side)?, None);
     assert_eq!(
-        drawn.last_run_over(square(250, 250, 4)?, extent, side)?,
-        None
-    );
-    assert_eq!(
-        drawn.last_run_over(rect_at(196, 0, 16, 128)?, extent, side)?,
+        query(&mut drawn, rect_at(196, 0, 16, 128)?, extent, side)?,
         Some(12)
+    );
+    Ok(())
+}
+
+fn assert_grid_cleared(drawn: &DrawnPixels) -> Result<(), GridTestFailure> {
+    let grid = grid_of(drawn)?;
+    assert!(grid.levels.iter().all(|level| level.max_run.is_none()));
+    assert!(
+        grid.levels
+            .iter()
+            .all(|level| level.occupied.iter().all(|&word| word == 0))
     );
     Ok(())
 }
@@ -299,6 +320,7 @@ fn multi_level_coarse_and_fine_queries_prune_without_missing_higher_runs()
 fn clear_resets_level_and_cell_max_runs_for_both_dense_and_sparse_grids()
 -> Result<(), GridTestFailure> {
     let dense_extent = PixelExtent::new(64, 64)?;
+    let dense_side = cell_side(8)?;
     let mut dense = DrawnPixels::default();
     for run in 0..80 {
         dense.add(
@@ -307,7 +329,7 @@ fn clear_resets_level_and_cell_max_runs_for_both_dense_and_sparse_grids()
         );
     }
     assert_eq!(
-        dense.last_run_over(square(0, 0, 64)?, dense_extent, cell_side(8)?)?,
+        query(&mut dense, square(0, 0, 64)?, dense_extent, dense_side)?,
         Some(129)
     );
     let dense_words: usize = (grid_of(&dense)?.levels.iter())
@@ -316,75 +338,49 @@ fn clear_resets_level_and_cell_max_runs_for_both_dense_and_sparse_grids()
         .sum();
     assert!(grid_of(&dense)?.links.len() >= dense_words);
     dense.clear()?;
-    assert!(
-        grid_of(&dense)?
-            .levels
-            .iter()
-            .all(|level| level.max_run.is_none())
-    );
-    assert!(
-        grid_of(&dense)?
-            .levels
-            .iter()
-            .all(|level| level.occupied.iter().all(|&word| word == 0))
-    );
+    assert_grid_cleared(&dense)?;
     dense.add(square(0, 0, 8)?, 2);
     assert_eq!(
-        dense.last_run_over(square(0, 0, 64)?, dense_extent, cell_side(8)?)?,
+        query(&mut dense, square(0, 0, 64)?, dense_extent, dense_side)?,
         Some(2)
     );
     assert_eq!(grid_of(&dense)?.levels[0].max_run, Some(2));
     assert_eq!(grid_of(&dense)?.levels[0].cell_max_run[0], 2);
     dense.add(square(8, 0, 8)?, 0);
     assert_eq!(
-        dense.last_run_over(square(8, 0, 8)?, dense_extent, cell_side(8)?)?,
+        query(&mut dense, square(8, 0, 8)?, dense_extent, dense_side)?,
         Some(0)
     );
     assert_eq!(grid_of(&dense)?.levels[0].cell_max_run[1], 0);
 
-    let sparse_extent = PixelExtent::new(1024, 1024)?;
+    let extent = PixelExtent::new(1024, 1024)?;
+    let side = cell_side(2)?;
     let mut sparse = DrawnPixels::default();
     sparse.add(square(100, 100, 2)?, 42);
     sparse.add(square(500, 500, 2)?, 17);
     assert_eq!(
-        sparse.last_run_over(square(100, 100, 2)?, sparse_extent, cell_side(2)?)?,
+        query(&mut sparse, square(100, 100, 2)?, extent, side)?,
         Some(42)
     );
     assert!(grid_of(&sparse)?.links.len() < grid_of(&sparse)?.levels[0].occupied.len());
     sparse.clear()?;
-    assert!(
-        grid_of(&sparse)?
-            .levels
-            .iter()
-            .all(|level| level.max_run.is_none())
-    );
-    assert!(
-        grid_of(&sparse)?
-            .levels
-            .iter()
-            .all(|level| level.occupied.iter().all(|&word| word == 0))
-    );
+    assert_grid_cleared(&sparse)?;
     sparse.add(square(100, 100, 2)?, 2);
     assert_eq!(
-        sparse.last_run_over(square(100, 100, 2)?, sparse_extent, cell_side(2)?)?,
+        query(&mut sparse, square(100, 100, 2)?, extent, side)?,
         Some(2)
     );
     let sparse_level = &grid_of(&sparse)?.levels[0];
     assert_eq!(sparse_level.max_run, Some(2));
     assert_eq!(sparse_level.cell_max_run[50 * sparse_level.columns + 50], 2);
     assert_eq!(
-        sparse.last_run_over(square(500, 500, 2)?, sparse_extent, cell_side(2)?)?,
+        query(&mut sparse, square(500, 500, 2)?, extent, side)?,
         None
     );
     sparse.clear()?;
-    assert!(
-        grid_of(&sparse)?
-            .levels
-            .iter()
-            .all(|level| level.max_run.is_none())
-    );
+    assert_grid_cleared(&sparse)?;
     assert_eq!(
-        sparse.last_run_over(square(100, 100, 2)?, sparse_extent, cell_side(2)?)?,
+        query(&mut sparse, square(100, 100, 2)?, extent, side)?,
         None
     );
     Ok(())
@@ -417,10 +413,10 @@ fn cell_side_rejects_non_power_of_two_values_and_multi_word_rows_match_linear_sc
     for side_value in [1, 2, 4, 8, 16] {
         let side = cell_side(side_value)?;
         for start in [0_u32, 60, 126, 190, 250, 330] {
-            let query = rect_at(start, 0, 140, 32)?;
+            let query_rect = rect_at(start, 0, 140, 32)?;
             assert_eq!(
-                drawn.last_run_over(query, extent, side)?,
-                linear_last_run_over(&expected, query, extent)
+                query(&mut drawn, query_rect, extent, side)?,
+                linear_last_run_over(&expected, query_rect, extent)
             );
         }
     }
@@ -461,10 +457,10 @@ fn randomized_out_of_order_inserts_queries_and_clears_match_linear_scan()
                     let q_top = rng.next_u32_below(extent.height() + 10)?;
                     let q_width = rng.next_u32_below(96)? + 1;
                     let q_height = rng.next_u32_below(96)? + 1;
-                    let query = rect_at(q_left, q_top, q_width, q_height)?;
+                    let query_rect = rect_at(q_left, q_top, q_width, q_height)?;
                     assert_eq!(
-                        drawn.last_run_over(query, extent, side)?,
-                        linear_last_run_over(&expected, query, extent)
+                        query(&mut drawn, query_rect, extent, side)?,
+                        linear_last_run_over(&expected, query_rect, extent)
                     );
                 }
             }
@@ -474,13 +470,15 @@ fn randomized_out_of_order_inserts_queries_and_clears_match_linear_scan()
                 let q_top = rng.next_u32_below(extent.height() + 10)?;
                 let q_width = rng.next_u32_below(span)? + 1;
                 let q_height = rng.next_u32_below(span)? + 1;
-                let query = rect_at(q_left, q_top, q_width, q_height)?;
+                let query_rect = rect_at(q_left, q_top, q_width, q_height)?;
                 assert_eq!(
-                    drawn.last_run_over(query, extent, side)?,
-                    linear_last_run_over(&expected, query, extent)
+                    query(&mut drawn, query_rect, extent, side)?,
+                    linear_last_run_over(&expected, query_rect, extent)
                 );
             }
         }
     }
     Ok(())
 }
+
+mod bounded;

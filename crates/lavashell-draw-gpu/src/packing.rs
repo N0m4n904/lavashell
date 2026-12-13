@@ -69,7 +69,7 @@ pub struct FrameData<Sampling> {
     leaf_range: RangePack,
     leaves: Vec<PlacedLeaf<Sampling>>,
     order: Vec<OrderEntry>,
-    pass_pieces: PassPieces<Sampling>,
+    pass_pieces: Option<Box<PassPieces<Sampling>>>,
     mask_staging: MaskStaging,
     rejected_ramps: FrameCache<RampMaskKey, ()>,
     rejected_srgb_ramps: FrameCache<RampMaskKey, ()>,
@@ -120,7 +120,7 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
             leaf_range: RangePack::default(),
             leaves: Vec::new(),
             order: Vec::new(),
-            pass_pieces: PassPieces::default(),
+            pass_pieces: Some(Box::new(PassPieces::default())),
             mask_staging,
             rejected_ramps: FrameCache::default(),
             rejected_srgb_ramps: FrameCache::default(),
@@ -270,10 +270,12 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
             let steps = first..packing.data.steps.len();
             packing.data.time(pass.timing_labels(), steps);
         }
-        let leaves = std::mem::take(&mut packing.data.leaves);
+        let mut leaves = std::mem::take(&mut packing.data.leaves);
         let headers = packing.leaf_headers(&leaves)?;
         packing.data.resolve_instance_order(&leaves)?;
-        packing.stage_leaves(leaves, headers, surface.space, progress)?;
+        let staged = packing.stage_leaves(&mut leaves, headers, surface.space, progress);
+        packing.data.leaves = leaves;
+        staged?;
         stage_words(
             &mut self.staged_bytes,
             &mut self.space_writes,
