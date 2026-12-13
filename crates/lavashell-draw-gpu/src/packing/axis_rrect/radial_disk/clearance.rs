@@ -108,7 +108,9 @@ fn corner_spandrel_distance(corner: CornerSpec, gx: f64, gy: f64) -> f64 {
             (false, false) => (r - ug).hypot(vg).min(ug.hypot(r - vg)),
         }
     } else if ug >= 0.0 && vg >= 0.0 {
-        (rx.min(ry) * (1.0 - (ug / rx).hypot(vg / ry))).max(0.0)
+        let u = ug / rx;
+        let v = vg / ry;
+        (rx.min(ry) * (1.0 - (u * u + v * v).sqrt())).max(0.0)
     } else {
         (-ug).max(0.0).hypot((-vg).max(0.0))
     }

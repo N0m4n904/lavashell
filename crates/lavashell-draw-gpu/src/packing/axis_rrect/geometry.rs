@@ -112,9 +112,9 @@ impl AxisRrectGeometry {
                 }
                 let center_x = (outer_rx - inset_x - inner_rx).max(0.0);
                 let center_y = (outer_ry - inset_y - inner_ry).max(0.0);
-                (center_x / outer_rx).hypot(center_y / outer_ry)
-                    + (inner_rx / outer_rx).max(inner_ry / outer_ry)
-                    <= 1.0
+                let u = center_x / outer_rx;
+                let v = center_y / outer_ry;
+                (u * u + v * v).sqrt() + (inner_rx / outer_rx).max(inner_ry / outer_ry) <= 1.0
             },
         )
     }

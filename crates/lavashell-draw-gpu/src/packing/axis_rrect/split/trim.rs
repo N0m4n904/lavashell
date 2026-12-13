@@ -91,7 +91,12 @@ pub(in crate::packing::axis_rrect) fn is_strictly_outside(
             CornerEdge::Low => (cy1 <= cy, cy - cy1),
             CornerEdge::High => (cy0 >= cy, cy0 - cy),
         };
-        in_x && in_y && (dx / rx).hypot(dy / ry) >= 1.0
+        if !in_x || !in_y {
+            return false;
+        }
+        let u = dx / rx;
+        let v = dy / ry;
+        u * u + v * v >= 1.0
     })
 }
 

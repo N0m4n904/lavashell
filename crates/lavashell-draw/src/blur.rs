@@ -5,6 +5,7 @@ use crate::scalar::{NonNegativeScalar, PositiveScalar, whole_number_at_or_below}
 use lavashell_enum_values::enum_with_values;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::LazyLock;
 
 const DOWNSAMPLE_TAPS: [(i8, f64); 4] = [(-1, 0.125), (0, 0.375), (1, 0.375), (2, 0.125)];
 const DOWNSAMPLE_CENTER: f64 = 0.5;
@@ -61,12 +62,35 @@ fn upsample4_variance() -> f64 {
     upsample4_phase_variances().iter().sum::<f64>() / 4.0
 }
 
+struct BlurPyramidConstants {
+    two_x_level_variance: f64,
+    four_x_level_variance: f64,
+    phase_ripple_base: f64,
+}
+
+static BLUR_PYRAMID_CONSTANTS: LazyLock<BlurPyramidConstants> =
+    LazyLock::new(|| BlurPyramidConstants {
+        two_x_level_variance: downsample_variance() + upsample_variance(),
+        four_x_level_variance: downsample4_variance() + upsample4_variance(),
+        phase_ripple_base: box4_phase_variance_swing()
+            * gaussian_corner_variance_sensitivity()
+            * f64::from(u8::MAX),
+    });
+
+fn power_of_two(exponent: u32) -> f64 {
+    i32::try_from(exponent).map_or(f64::INFINITY, |exp| libm::ldexp(1.0, exp))
+}
+
+fn power_of_four(exponent: u32) -> f64 {
+    exponent.checked_mul(2).map_or(f64::INFINITY, power_of_two)
+}
+
 fn variance_added_by_level(level: u32) -> f64 {
-    (downsample_variance() + upsample_variance()) * libm::pow(4.0, f64::from(level))
+    BLUR_PYRAMID_CONSTANTS.two_x_level_variance * power_of_four(level)
 }
 
 fn variance_added_by_4x_level(level: u32) -> f64 {
-    (downsample4_variance() + upsample4_variance()) * libm::pow(4.0, f64::from(level))
+    BLUR_PYRAMID_CONSTANTS.four_x_level_variance * power_of_four(level)
 }
 
 fn paired_bilinear_taps(taps: [(i8, f64); 4]) -> [(f64, f64); 2] {
@@ -153,11 +177,7 @@ fn gaussian_corner_variance_sensitivity() -> f64 {
 }
 
 fn minimum_variance_for_4x_level(level: u32, pyramid_variance: f64) -> f64 {
-    let scale = libm::pow(4.0, f64::from(level));
-    let phase_ripple_floor = box4_phase_variance_swing()
-        * scale
-        * gaussian_corner_variance_sensitivity()
-        * f64::from(u8::MAX);
+    let phase_ripple_floor = BLUR_PYRAMID_CONSTANTS.phase_ripple_base * power_of_four(level);
     let cascade_floor = pyramid_variance
         + variance_added_by_4x_level(level)
         + variance_added_by_4x_level(level + 2);
@@ -213,8 +233,7 @@ impl BlurPyramidPlan {
             two_x_levels += 1;
             downsample_levels += 1;
         }
-        let residual_variance =
-            (variance - pyramid_variance) / libm::pow(4.0, f64::from(downsample_levels));
+        let residual_variance = (variance - pyramid_variance) / power_of_four(downsample_levels);
         let residual_radius = whole_number_at_or_below(
             libm::ceil(KERNEL_REACH_SIGMAS * libm::sqrt(residual_variance)),
             PixelExtent::LARGEST.width(),
@@ -294,7 +313,7 @@ impl BlurPyramidPlan {
     }
 
     fn coarsest_pixel(self) -> f64 {
-        libm::pow(2.0, f64::from(self.downsample_levels()))
+        power_of_two(self.downsample_levels())
     }
 
     #[must_use]
