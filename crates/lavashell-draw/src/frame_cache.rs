@@ -33,8 +33,17 @@ impl<Key: Eq + Hash, Value> FrameCache<Key, Value> {
     where
         Key: Borrow<Lookup>,
     {
-        self.promote_to_this_frame(lookup)
-            .then(|| &self.this_frame[lookup])
+        self.get_mut(lookup).map(|value| &*value)
+    }
+
+    pub fn get_mut<Lookup: Hash + Eq + ?Sized>(&mut self, lookup: &Lookup) -> Option<&mut Value>
+    where
+        Key: Borrow<Lookup>,
+    {
+        if let Some((key, value)) = self.last_frame.remove_entry(lookup) {
+            return Some(self.this_frame.entry(key).or_insert(value));
+        }
+        self.this_frame.get_mut(lookup)
     }
 
     pub fn insert(&mut self, key: Key, value: Value) {

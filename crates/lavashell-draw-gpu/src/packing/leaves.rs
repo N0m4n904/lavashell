@@ -5,7 +5,7 @@ use super::geometry::OpPiece;
 use super::leaf_inputs::LeafInput;
 use super::outlines::{ClipRegion, PlacementClipShape};
 use super::path_mask::PathMaskClipSupport;
-use super::range::{HEADER_RECORDS, RangePack, stage_words};
+use super::range::{HEADER_RECORDS, RangePack, stage_word_slice};
 use super::{Packing, RangeId};
 use crate::error::{CountedValue, GpuDrawError};
 use crate::frame_inputs::ExternalSamplingKey;
@@ -14,7 +14,7 @@ use lavashell_draw::{
     ExecutionPlan, FramesInFlight, LoweringIdentity, PixelRect, Placement, PlannedLeaf,
     PrimitiveOp, PrimitiveShape, ShapeArena,
 };
-use lavashell_draw_shaders::records::{BLOCK_WORDS, PlacementRecord, Words, words_of};
+use lavashell_draw_shaders::records::{BLOCK_WORDS, PlacementRecord, words_of};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -413,11 +413,11 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                     });
                     for (slot, record) in moved {
                         let at = at + slot * words_of::<PlacementRecord>();
-                        stage_words(
+                        stage_word_slice(
                             staged,
                             writes,
                             at,
-                            record_words(std::slice::from_ref(record)),
+                            bytemuck::cast_slice(std::slice::from_ref(record)),
                         )?;
                     }
                     if same_arc {
@@ -431,10 +431,9 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                         );
                     }
                 } else {
-                    let header_words = (record_words(header.as_slice()))
-                        .chain(std::iter::repeat([0; 4]))
-                        .take(BLOCK_WORDS);
-                    stage_words(staged, writes, at, header_words.chain(packed.range.body()))?;
+                    packed
+                        .range
+                        .stage_with_header(staged, writes, at, &header)?;
                     let body_written_in =
                         resident.next_body_written_in(body_kept, progress.drawing());
                     if same_arc {
@@ -451,10 +450,9 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                     }
                 }
             } else {
-                let header_words = (record_words(header.as_slice()))
-                    .chain(std::iter::repeat([0; 4]))
-                    .take(BLOCK_WORDS);
-                stage_words(staged, writes, at, header_words.chain(packed.range.body()))?;
+                packed
+                    .range
+                    .stage_with_header(staged, writes, at, &header)?;
                 space.hold_leaf(
                     key,
                     ResidentLeaf::with_body(blocks, header, packed, Some(progress.drawing())),
@@ -463,10 +461,6 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         }
         Ok(())
     }
-}
-
-fn record_words(records: &[PlacementRecord]) -> impl Iterator<Item = Words> {
-    bytemuck::cast_slice(records).iter().copied()
 }
 
 #[cfg(test)]

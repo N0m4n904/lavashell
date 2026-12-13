@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{RangePack, stage_words};
+use super::{RangePack, stage_word_slice};
 use crate::error::{CountedValue, GpuDrawError};
+use crate::instance_space::LeafHeaderRecords;
 use crate::staged_bytes::{StagedBytes, TexelStaging};
-use lavashell_draw_shaders::records::{InstanceRecord, Words};
+use lavashell_draw_shaders::records::{BLOCK_WORDS, InstanceRecord, PlacementRecord, Words};
 use std::num::NonZeroUsize;
 
 const ODD_GLYPH_MASK_BYTES_AND_WORD_SOURCE: [(usize, u64); 4] =
@@ -30,7 +31,7 @@ fn assert_words_copy_from_after_the_glyph_mask(
 ) -> Result<(), GpuDrawError> {
     let (mut staged, mask) = staged_glyph_mask(mask_bytes)?;
     let mut writes = Vec::new();
-    stage_words(&mut staged, &mut writes, 5, WORDS)?;
+    stage_word_slice(&mut staged, &mut writes, 5, &WORDS)?;
     let copies: Vec<(u64, u64, u64)> = (writes.iter())
         .map(|copy| (copy.source_offset, copy.destination_offset, copy.size.get()))
         .collect();
@@ -64,7 +65,7 @@ fn staging_no_words_after_an_odd_sized_glyph_mask_adds_no_copy_and_no_padding()
 -> Result<(), GpuDrawError> {
     let (mut staged, mask) = staged_glyph_mask(13)?;
     let mut writes = Vec::new();
-    stage_words(&mut staged, &mut writes, 0, std::iter::empty())?;
+    stage_word_slice(&mut staged, &mut writes, 0, &[])?;
     assert!(writes.is_empty(), "{writes:?}");
     assert_eq!(staged.as_bytes(), mask.as_slice());
     Ok(())
@@ -107,11 +108,12 @@ fn bulk_range_staging_matches_word_by_word_image_staging_after_odd_masks()
         let mut writes_bulk = Vec::new();
         let mut writes_iter = Vec::new();
         range.stage(&mut staged_bulk, &mut writes_bulk)?;
-        stage_words(
+        let expected_words: Vec<Words> = range.image().collect();
+        stage_word_slice(
             &mut staged_iter,
             &mut writes_iter,
             range.words.at(),
-            range.image(),
+            &expected_words,
         )?;
         assert_eq!(writes_bulk, writes_iter, "{mask_bytes} mask bytes");
         assert_eq!(
@@ -155,5 +157,87 @@ fn range_body_eq_ignores_header_and_detects_word_and_instance_differences()
     second.instances[0].shape[0] = 7;
     second.words.append([[99, 98, 97, 96]])?;
     assert!(!first.body_eq(&second));
+    Ok(())
+}
+
+#[test]
+fn bulk_leaf_header_staging_matches_word_by_word_staging_after_odd_masks()
+-> Result<(), GpuDrawError> {
+    let mut range = RangePack::default();
+    range.restart_leaf(2)?;
+    range.words.append(WORDS)?;
+    range.instances.push(sample_instance(17));
+    range.instances.push(sample_instance(23));
+    let mut header = LeafHeaderRecords::EMPTY;
+    header.try_push(PlacementRecord {
+        offset: [10, 20, 0, 0],
+        clip_bounds: [0.0, 0.0, 100.0, 100.0],
+        clips: [1, 2, 3, 4],
+    })?;
+    header.try_push(PlacementRecord {
+        offset: [-4, 8, 0, 0],
+        clip_bounds: [1.0, 2.0, 50.0, 60.0],
+        clips: [5, 6, 7, 8],
+    })?;
+    let at = 2 * BLOCK_WORDS;
+
+    for mask_bytes in [0, 1, 13, 16] {
+        let mut staged_bulk = if mask_bytes == 0 {
+            StagedBytes::new()
+        } else {
+            staged_glyph_mask(mask_bytes)?.0
+        };
+        let mut staged_iter = if mask_bytes == 0 {
+            StagedBytes::new()
+        } else {
+            staged_glyph_mask(mask_bytes)?.0
+        };
+        let mut writes_bulk = Vec::new();
+        let mut writes_iter = Vec::new();
+        range.stage_with_header(&mut staged_bulk, &mut writes_bulk, at, &header)?;
+        let header_words = bytemuck::cast_slice::<PlacementRecord, Words>(header.as_slice())
+            .iter()
+            .copied()
+            .chain(std::iter::repeat([0; 4]))
+            .take(BLOCK_WORDS);
+        let expected_words: Vec<Words> = header_words.chain(range.body()).collect();
+        stage_word_slice(&mut staged_iter, &mut writes_iter, at, &expected_words)?;
+        assert_eq!(writes_bulk, writes_iter, "{mask_bytes} mask bytes");
+        assert_eq!(
+            staged_bulk.as_bytes(),
+            staged_iter.as_bytes(),
+            "{mask_bytes} mask bytes"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn stage_with_header_handles_ranges_shorter_than_one_block_without_panicking()
+-> Result<(), GpuDrawError> {
+    let mut short = RangePack::default();
+    short.restart(0);
+    short.words.append(WORDS)?;
+    short.instances.push(sample_instance(5));
+    let mut header = LeafHeaderRecords::EMPTY;
+    header.try_push(PlacementRecord {
+        offset: [3, 4, 0, 0],
+        clip_bounds: [0.0, 0.0, 10.0, 20.0],
+        clips: [9, 8, 7, 6],
+    })?;
+    let mut staged_bulk = StagedBytes::new();
+    let mut staged_iter = StagedBytes::new();
+    let mut writes_bulk = Vec::new();
+    let mut writes_iter = Vec::new();
+    short.stage_with_header(&mut staged_bulk, &mut writes_bulk, 0, &header)?;
+    let header_words = bytemuck::cast_slice::<PlacementRecord, Words>(header.as_slice())
+        .iter()
+        .copied()
+        .chain(std::iter::repeat([0; 4]))
+        .take(BLOCK_WORDS);
+    let expected_words: Vec<Words> = header_words.chain(short.body()).collect();
+    stage_word_slice(&mut staged_iter, &mut writes_iter, 0, &expected_words)?;
+    assert_eq!(writes_bulk, writes_iter);
+    assert_eq!(staged_bulk.as_bytes(), staged_iter.as_bytes());
     Ok(())
 }

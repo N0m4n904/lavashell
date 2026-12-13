@@ -2,7 +2,8 @@
 use super::axis_rrect::PackedAxisRrect;
 use super::outlines::{ClipLists, PackedOutline};
 use crate::error::{CountedValue, GpuDrawError};
-use crate::staged_bytes::{SpaceWrite, StagedBytes};
+use crate::instance_space::LeafHeaderRecords;
+use crate::staged_bytes::{SpaceWrite, StagedBytes, WordChunk};
 use crate::word_space::{WordSpace, word_index};
 use lavashell_draw::{ClipStack, FastHashBuilder, Placement, ShapeId};
 use lavashell_draw_shaders::records::{
@@ -184,12 +185,51 @@ impl RangePack {
         staged: &mut StagedBytes,
         writes: &mut Vec<SpaceWrite>,
     ) -> Result<(), GpuDrawError> {
-        let bytes = staged.append_word_slices(
-            self.words.as_slice(),
-            self.padding(),
-            bytemuck::cast_slice(&self.instances),
-        )?;
+        let bytes = staged.append_word_chunks(&[
+            WordChunk::Words(self.words.as_slice()),
+            WordChunk::Zeros(self.padding()),
+            WordChunk::Words(bytemuck::cast_slice(&self.instances)),
+        ])?;
         push_space_write(writes, self.words.at(), bytes)
+    }
+
+    pub(super) fn stage_with_header(
+        &self,
+        staged: &mut StagedBytes,
+        writes: &mut Vec<SpaceWrite>,
+        at: usize,
+        header: &LeafHeaderRecords,
+    ) -> Result<(), GpuDrawError> {
+        let header_words: &[Words] = bytemuck::cast_slice(header.as_slice());
+        let header_padding =
+            BLOCK_WORDS
+                .checked_sub(header_words.len())
+                .ok_or(GpuDrawError::TooLarge {
+                    value: CountedValue::RecordEntries,
+                })?;
+        let words = self.words.as_slice();
+        let instances: &[Words] = bytemuck::cast_slice(&self.instances);
+        let (body_words, body_padding, body_instances) =
+            if let Some(rest) = words.get(BLOCK_WORDS..) {
+                (rest, self.padding(), instances)
+            } else {
+                let skip_padding = BLOCK_WORDS.saturating_sub(words.len());
+                let padding = self.padding();
+                if let Some(remaining_padding) = padding.checked_sub(skip_padding) {
+                    (&[][..], remaining_padding, instances)
+                } else {
+                    let skip_instances = skip_padding.saturating_sub(padding);
+                    (&[][..], 0, instances.get(skip_instances..).unwrap_or(&[]))
+                }
+            };
+        let bytes = staged.append_word_chunks(&[
+            WordChunk::Words(header_words),
+            WordChunk::Zeros(header_padding),
+            WordChunk::Words(body_words),
+            WordChunk::Zeros(body_padding),
+            WordChunk::Words(body_instances),
+        ])?;
+        push_space_write(writes, at, bytes)
     }
 }
 
@@ -210,13 +250,13 @@ fn push_space_write(
     Ok(())
 }
 
-pub(super) fn stage_words(
+pub(super) fn stage_word_slice(
     staged: &mut StagedBytes,
     writes: &mut Vec<SpaceWrite>,
     at: usize,
-    words: impl IntoIterator<Item = Words>,
+    words: &[Words],
 ) -> Result<(), GpuDrawError> {
-    let bytes = staged.append_words(words)?;
+    let bytes = staged.append_word_chunks(&[WordChunk::Words(words)])?;
     push_space_write(writes, at, bytes)
 }
 

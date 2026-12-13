@@ -35,6 +35,11 @@ pub struct StagedTexels {
     pub offset: u64,
 }
 
+pub(crate) enum WordChunk<'a> {
+    Words(&'a [Words]),
+    Zeros(usize),
+}
+
 pub struct StagedBytes {
     storage: Vec<u64>,
     len: usize,
@@ -112,43 +117,21 @@ impl StagedBytes {
         self.len
     }
 
-    pub(crate) fn append_words(
+    pub(crate) fn append_word_chunks(
         &mut self,
-        words: impl IntoIterator<Item = Words>,
-    ) -> Result<Range<usize>, GpuDrawError> {
-        let mut words = words.into_iter();
-        let Some(first) = words.next() else {
-            return Ok(self.len..self.len);
-        };
-        let start = self.align_for_words()?;
-        let (lower, _) = words.size_hint();
-        let additional = lower.saturating_add(1).saturating_mul(U64S_PER_WORD);
-        self.storage.reserve(additional);
-        let storage = &mut self.storage;
-        let first_pair: [u64; U64S_PER_WORD] = bytemuck::cast(first);
-        storage.extend_from_slice(&first_pair);
-        words.for_each(|word| {
-            let pair: [u64; U64S_PER_WORD] = bytemuck::cast(word);
-            storage.extend_from_slice(&pair);
-        });
-        self.len = storage.len() * size_of::<u64>();
-        Ok(start..self.len)
-    }
-
-    pub(crate) fn append_word_slices(
-        &mut self,
-        prefix: &[Words],
-        zero_words: usize,
-        suffix: &[Words],
+        chunks: &[WordChunk<'_>],
     ) -> Result<Range<usize>, GpuDrawError> {
         let overflow = || GpuDrawError::TooLarge {
             value: CountedValue::BufferBytes,
         };
-        let total_words = prefix
-            .len()
-            .checked_add(zero_words)
-            .and_then(|count| count.checked_add(suffix.len()))
-            .ok_or_else(overflow)?;
+        let mut total_words = 0_usize;
+        for chunk in chunks {
+            let count = match chunk {
+                WordChunk::Words(words) => words.len(),
+                WordChunk::Zeros(zeros) => *zeros,
+            };
+            total_words = total_words.checked_add(count).ok_or_else(overflow)?;
+        }
         if total_words == 0 {
             return Ok(self.len..self.len);
         }
@@ -161,13 +144,23 @@ impl StagedBytes {
         let start = self.align_for_words()?;
         let end = start.checked_add(total_bytes).ok_or_else(overflow)?;
         self.storage.reserve(total_u64s);
-        self.push_word_slice(prefix);
-        if zero_words > 0 {
-            self.storage
-                .resize(self.storage.len() + zero_words * U64S_PER_WORD, 0);
-            self.len = self.storage.len() * size_of::<u64>();
+        for chunk in chunks {
+            match chunk {
+                WordChunk::Words(words) => self.push_word_slice(words)?,
+                WordChunk::Zeros(zeros) => {
+                    let zero_u64s = zeros.checked_mul(U64S_PER_WORD).ok_or_else(overflow)?;
+                    let new_u64s = self
+                        .storage
+                        .len()
+                        .checked_add(zero_u64s)
+                        .ok_or_else(overflow)?;
+                    self.storage.resize(new_u64s, 0);
+                    self.len = new_u64s
+                        .checked_mul(size_of::<u64>())
+                        .ok_or_else(overflow)?;
+                }
+            }
         }
-        self.push_word_slice(suffix);
         debug_assert_eq!(self.len, end);
         Ok(start..end)
     }
@@ -182,19 +175,27 @@ impl StagedBytes {
         Ok(start)
     }
 
-    fn push_word_slice(&mut self, words: &[Words]) {
+    fn push_word_slice(&mut self, words: &[Words]) -> Result<(), GpuDrawError> {
         if words.is_empty() {
-            return;
+            return Ok(());
         }
+        let overflow = || GpuDrawError::TooLarge {
+            value: CountedValue::BufferBytes,
+        };
         if let Ok(packed) = bytemuck::try_cast_slice::<Words, u64>(words) {
             self.storage.extend_from_slice(packed);
-            self.len = self.storage.len() * size_of::<u64>();
+            self.len = self
+                .storage
+                .len()
+                .checked_mul(size_of::<u64>())
+                .ok_or_else(overflow)?;
         } else {
             let start = self.len;
-            let end = start + size_of_val(words);
+            let end = start.checked_add(size_of_val(words)).ok_or_else(overflow)?;
             self.occupy(start..end)
                 .copy_from_slice(bytemuck::cast_slice(words));
         }
+        Ok(())
     }
 
     pub(crate) fn stage_texels(

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{StagedBytes, StagedTexels, TexelStaging};
+use super::{StagedBytes, StagedTexels, TexelStaging, WordChunk};
 use crate::error::{CountedValue, GpuDrawError};
 use lavashell_draw_shaders::records::Words;
 use std::num::NonZeroUsize;
@@ -37,8 +37,7 @@ fn staged_mask_offsets(
     (0_u8..)
         .zip(ODD_GRAYSCALE_MASKS)
         .map(|(index, sides)| {
-            let between =
-                staged.append_words(std::iter::repeat_n([0xEEEE_EEEE; 4], words_between))?;
+            let between = staged.append_word_chunks(&[WordChunk::Zeros(words_between)])?;
             assert_eq!(between.len(), words_between * size_of::<Words>());
             let texels = mask(index, sides);
             let staged_texels = staged.stage_texels(mask_staging, sides, &texels)?;

@@ -21,6 +21,7 @@ use lavashell_draw::{
 use lavashell_draw_shaders::records::{InstanceRecord, Words};
 use lavashell_draw_shaders::shader_codes::{BrushKind, LayerTint, ShaderCode, ShapeKind};
 use lavashell_draw_shaders::{BlendRoute, Brushing, Coverage};
+use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 struct BackdropSurface {
@@ -436,11 +437,12 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         plan: BlurPyramidPlan,
         written: &PixelRange,
     ) -> Result<BlurJob, GpuDrawError> {
-        let weights = symmetric_kernel(plan)?;
-        let kernel_at = self.range().words.next()?;
-        for word in &weights {
-            self.range().words.append_record(word)?;
-        }
+        let weights = Arc::clone(
+            self.data
+                .blur_kernels
+                .get_or_try_insert_with(plan.kernel_key(), |_| symmetric_kernel(plan))?,
+        );
+        let kernel_at = self.range().words.extend(weights.iter().copied())?;
         Ok(BlurJob {
             read: plan.read_region(written, self.extent)?,
             written: written.clone(),
@@ -466,19 +468,19 @@ fn is_foldable_backdrop<Sampling>(
         && blurs.iter().all(|backdrop| !backdrop.reads_destination())
 }
 
-fn symmetric_kernel(plan: BlurPyramidPlan) -> Result<Vec<[f32; 4]>, GpuDrawError> {
+fn symmetric_kernel(plan: BlurPyramidPlan) -> Result<Arc<[Words]>, GpuDrawError> {
     let kernel = plan.residual_kernel();
     let radius = usize::try_from(plan.residual_radius())
         .map_err(GpuDrawError::range(CountedValue::PixelCoordinate))?;
     kernel[radius..]
         .chunks(4)
         .map(|chunk| {
-            Ok(narrow_to_f32([
+            Ok(bytemuck::cast(narrow_to_f32([
                 chunk[0],
                 chunk.get(1).copied().unwrap_or(0.0),
                 chunk.get(2).copied().unwrap_or(0.0),
                 chunk.get(3).copied().unwrap_or(0.0),
-            ])?)
+            ])?))
         })
         .collect()
 }

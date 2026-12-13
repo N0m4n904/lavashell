@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::mask_keys::{AtlasMaskKey, canonical_bits};
+use super::mask_keys::AtlasMaskKey;
 use super::{GlyphMask, GlyphMaskPixels};
 use crate::DrawError;
 use crate::color::{
     InterpolationSpace, TransferFunction, WorkingPixel, linear_to_srgb, write_f16_texels,
 };
 use crate::geometry::PixelExtent;
-use crate::gradient::{GradientStop, GradientStops, ValidatedSrgbStops};
+use crate::gradient::{CanonicalGradientStop, GradientStop, GradientStops, ValidatedSrgbStops};
 use crate::scalar::whole_number_at_or_below;
 use half::f16;
 use std::sync::Arc;
@@ -25,17 +25,11 @@ pub enum RampEncoding {
     SrgbRgba8OpaqueClamped,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct RampStopKey {
-    position_bits: u64,
-    rgba_bits: [u64; 4],
-}
-
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub struct RampMaskKey {
     encoding: RampEncoding,
     interpolation: InterpolationSpace,
-    stops: Arc<[RampStopKey]>,
+    stops: Arc<[CanonicalGradientStop]>,
 }
 
 #[derive(Clone, Debug)]
@@ -55,15 +49,6 @@ fn fits_f16(pixel: WorkingPixel) -> bool {
 fn encode_unit_byte(value: f64) -> Option<u8> {
     let scaled = value.clamp(0.0, 1.0) * f64::from(u8::MAX) + 0.5;
     whole_number_at_or_below(scaled, u32::from(u8::MAX)).and_then(|code| u8::try_from(code).ok())
-}
-
-fn stop_key(stop: GradientStop) -> RampStopKey {
-    let [red, green, blue] = stop.color().rgb().channels();
-    let alpha = stop.color().alpha().get();
-    RampStopKey {
-        position_bits: canonical_bits(stop.position().get()),
-        rgba_bits: [red, green, blue, alpha].map(canonical_bits),
-    }
 }
 
 fn decoded_texel(texel: [u16; 4]) -> [f64; 4] {
@@ -169,7 +154,7 @@ impl RampMaskKey {
         (stops.iter().nth(1).is_some() && valid_stops).then(|| Self {
             encoding,
             interpolation,
-            stops: stops.iter().map(stop_key).collect(),
+            stops: stops.iter().map(GradientStop::canonical_key).collect(),
         })
     }
 }
@@ -201,7 +186,7 @@ impl<'spec> RampMaskSpec<'spec> {
             key: RampMaskKey {
                 encoding: srgb_ramp_encoding(opaque_clamped),
                 interpolation,
-                stops: raw.iter().map(stop_key).collect(),
+                stops: raw.iter().map(GradientStop::canonical_key).collect(),
             },
             stops: raw,
             interpolation,

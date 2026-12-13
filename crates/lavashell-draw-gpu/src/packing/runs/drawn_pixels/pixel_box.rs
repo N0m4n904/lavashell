@@ -8,12 +8,34 @@ pub(in super::super) struct PassPixelBoxes {
     ends: Vec<usize>,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(in super::super) struct PixelBox {
     pub(super) left: u32,
     pub(super) right: u32,
     pub(super) top: u32,
     pub(super) bottom: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) struct PixelBoxQuery<'a> {
+    boxes: &'a [PixelBox],
+    union: PixelBox,
+}
+
+impl<'a> PixelBoxQuery<'a> {
+    pub(super) fn from_boxes(boxes: &'a [PixelBox]) -> Option<Self> {
+        let (&first, rest) = boxes.split_first()?;
+        let union = rest.iter().copied().fold(first, PixelBox::union);
+        Some(Self { boxes, union })
+    }
+
+    pub(super) const fn boxes(self) -> &'a [PixelBox] {
+        self.boxes
+    }
+
+    pub(super) const fn union(self) -> PixelBox {
+        self.union
+    }
 }
 
 pub(in super::super) fn common_pixels(one: &PixelRange, other: &PixelRange) -> Option<PixelRange> {
@@ -75,10 +97,29 @@ impl PixelBox {
             * u64::from(self.bottom.saturating_sub(self.top))
     }
 
-    pub(super) const fn overlaps(self, other: Self) -> bool {
-        self.left < other.right
-            && other.left < self.right
-            && self.top < other.bottom
-            && other.top < self.bottom
+    pub(super) fn overlaps(self, other: Self) -> bool {
+        self.intersection(other).is_some()
+    }
+
+    pub(super) fn union(self, other: Self) -> Self {
+        Self {
+            left: self.left.min(other.left),
+            right: self.right.max(other.right),
+            top: self.top.min(other.top),
+            bottom: self.bottom.max(other.bottom),
+        }
+    }
+
+    pub(super) fn intersection(self, other: Self) -> Option<Self> {
+        let left = self.left.max(other.left);
+        let right = self.right.min(other.right);
+        let top = self.top.max(other.top);
+        let bottom = self.bottom.min(other.bottom);
+        (left < right && top < bottom).then_some(Self {
+            left,
+            right,
+            top,
+            bottom,
+        })
     }
 }

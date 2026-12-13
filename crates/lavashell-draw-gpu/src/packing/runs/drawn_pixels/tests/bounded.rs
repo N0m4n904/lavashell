@@ -1,17 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 
-fn linear_last_run_over_many(
-    drawn: &[(PixelRect, usize)],
-    rects: &[PixelRect],
-    extent: PixelExtent,
-) -> Option<usize> {
-    rects
-        .iter()
-        .filter_map(|&rect| linear_last_run_over(drawn, rect, extent))
-        .max()
-}
-
 fn assert_bounded_matches_truth(
     result: Option<usize>,
     truth: Option<usize>,
@@ -193,8 +182,7 @@ fn randomized_bounded_single_and_multi_quad_queries_match_candidate_selection()
                     rng.next_u32_below(max_side)? + 1,
                 )?;
                 let run = rng.next_usize_below(48)?;
-                add_rect(&mut drawn, piece, extent, run);
-                expected.push((piece, run));
+                record_rect(&mut drawn, &mut expected, piece, extent, run);
             }
             for _ in 0..60_u32 {
                 let quad_count = rng.next_usize_below(4)? + 1;
@@ -207,7 +195,7 @@ fn randomized_bounded_single_and_multi_quad_queries_match_candidate_selection()
                         rng.next_u32_below(80)? + 1,
                     )?);
                 }
-                let truth = linear_last_run_over_many(&expected, &quads, extent);
+                let truth = linear_last_run_over_many(&expected, &boxes_of(&quads, extent));
                 let unbounded = query_many(&mut drawn, &quads, extent, side, UNBOUNDED)?;
                 assert_eq!(unbounded, truth);
 

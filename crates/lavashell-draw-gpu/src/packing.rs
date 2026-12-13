@@ -29,12 +29,12 @@ use crate::staged_bytes::{MaskStaging, SpaceWrite, StagedBytes};
 use crate::steps::{PassClear, PassStart, RootStart, Step};
 use crate::uploaded_images::ImageUse;
 use lavashell_draw::{
-    AtlasMaskKey, AtlasPlacement, AtlasSlot, ExecutionPlan, ExternalImageId, FrameCache,
-    FramesInFlight, GlyphAtlas, GlyphMask, GlyphMaskPixels, OutputColorSpace, PassKind,
+    AtlasMaskKey, AtlasPlacement, AtlasSlot, BlurKernelKey, ExecutionPlan, ExternalImageId,
+    FrameCache, FramesInFlight, GlyphAtlas, GlyphMask, GlyphMaskPixels, OutputColorSpace, PassKind,
     PixelExtent, PixelRange, Placement, RampMaskKey, ShapeArena, TimingLabel,
 };
 use lavashell_draw_shaders::DualSource;
-use lavashell_draw_shaders::records::InstanceRecord;
+use lavashell_draw_shaders::records::{InstanceRecord, Words};
 use leaf_inputs::LeafInput;
 pub(crate) use leaves::PackedLeaf;
 use leaves::PlacedLeaf;
@@ -44,6 +44,7 @@ use range::RangePack;
 use runs::PassPieces;
 pub use runs::PieceRouting;
 use std::ops::Range;
+use std::sync::Arc;
 pub use working_space::WorkingSpace;
 use working_space::{PreparedSrgbRamps, premultiplied_in, prepare_srgb_working_space};
 
@@ -75,6 +76,7 @@ pub struct FrameData<Sampling> {
     rejected_ramps: FrameCache<RampMaskKey, ()>,
     rejected_srgb_ramps: FrameCache<RampMaskKey, ()>,
     prepared_ramps: PreparedSrgbRamps,
+    blur_kernels: FrameCache<BlurKernelKey, Arc<[Words]>>,
     pub instance_order: Vec<u32>,
     pub steps: Vec<Step<Sampling>>,
     pub staged_bytes: StagedBytes,
@@ -127,6 +129,7 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
             rejected_ramps: FrameCache::default(),
             rejected_srgb_ramps: FrameCache::default(),
             prepared_ramps: PreparedSrgbRamps::default(),
+            blur_kernels: FrameCache::default(),
             instance_order: Vec::new(),
             steps: Vec::new(),
             staged_bytes: StagedBytes::new(),
@@ -233,6 +236,7 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
         self.external_uses.clear();
         self.timed_spans.clear();
         self.rejected_ramps.start_frame();
+        self.blur_kernels.start_frame();
         if working_space == WorkingSpace::LinearSrgb {
             for (key, slot) in self.prepared_ramps.take_uploaded() {
                 let mask = self

@@ -45,7 +45,7 @@ pub use backend::{
     BackendPreparation, BackendPreparer, prepare_backends, register_backend_preparer,
 };
 pub use blend::BlendMode;
-pub use blur::{BlurEdgeMode, BlurPyramidPlan};
+pub use blur::{BlurEdgeMode, BlurKernelKey, BlurPyramidPlan};
 pub use bytemuck::{Pod, Zeroable};
 pub use clip::{Clip, ClipShape, ClipSide};
 pub use color::{

@@ -6,12 +6,14 @@ use crate::packing::FrameData;
 use crate::packing::test_support::{NoExternalImages, SurfacePacker};
 use crate::steps::{Shading, Step};
 use lavashell_draw::{
-    AffineTransform, BackdropBlur, BlendMode, BlurEdgeMode, CornerRadii, FramePlanner,
-    FrameSession, Group, LeafDraft, OutputColorSpace, Paint, PixelExtent, PixelRect,
-    PositiveScalar, RetainedLeaf, RoundedRect, TimingLabel, UnitInterval, WorkingColor,
+    AffineTransform, BackdropBlur, BlendMode, BlurEdgeMode, BlurPyramidPlan, CornerRadii,
+    ExecutionPlan, FramePlanner, FrameSession, Group, LeafDraft, OutputColorSpace, Paint,
+    PixelExtent, PixelRect, PositiveScalar, RetainedLeaf, RoundedRect, TimingLabel, UnitInterval,
+    WorkingColor,
 };
 use lavashell_draw_shaders::{BlendRoute, Brushing, DualSource, MenuGroup, Partition};
 use lavashell_test_draw_gpu::StandInSampling;
+use std::sync::Arc;
 
 fn pack_specialized_frame(
     width: u32,
@@ -343,5 +345,108 @@ fn axis_rounded_backdrop_without_dual_source_orders_destination_reading_rim_befo
             ),
         ]
     );
+    Ok(())
+}
+
+fn pack_srgb_plan(packer: &mut SurfacePacker, plan: &ExecutionPlan) -> Result<(), GpuDrawError> {
+    packer.pack_plan(
+        plan,
+        &NoExternalImages,
+        OutputColorSpace::SrgbRgba8.headroom(),
+        true,
+    )
+}
+
+#[test]
+fn cached_blur_kernels_reuse_entries_distinguish_sigma_and_radius_and_match_fresh_packing()
+-> Result<(), GpuDrawError> {
+    let extent = PixelExtent::new(400, 400)?;
+    let background = sharp_rect(0.0, 0.0, 400.0, 400.0)?;
+    let paint = Paint::solid(WorkingColor::from_srgb_u8(180, 200, 230, 255));
+    let plan_base = BlurPyramidPlan::plan(PositiveScalar::new(1.0)?, BlurEdgeMode::Clamp, extent)?;
+    let plan_diff_sigma =
+        BlurPyramidPlan::plan(PositiveScalar::new(1.1)?, BlurEdgeMode::Clamp, extent)?;
+    let plan_diff_radius =
+        BlurPyramidPlan::plan(PositiveScalar::new(1.5)?, BlurEdgeMode::Clamp, extent)?;
+    assert_eq!(
+        plan_base.residual_radius(),
+        plan_diff_sigma.residual_radius()
+    );
+    assert_ne!(plan_base.residual_sigma(), plan_diff_sigma.residual_sigma());
+    assert_ne!(plan_base.kernel_key(), plan_diff_sigma.kernel_key());
+    assert_ne!(
+        plan_base.residual_radius(),
+        plan_diff_radius.residual_radius()
+    );
+    assert_ne!(plan_base.kernel_key(), plan_diff_radius.kernel_key());
+
+    let keys = [
+        plan_base.kernel_key(),
+        plan_diff_sigma.kernel_key(),
+        plan_diff_radius.kernel_key(),
+    ];
+    let blurs = [
+        blur_box(sharp_rect(20.0, 20.0, 100.0, 100.0)?, 1.0)?,
+        blur_box(sharp_rect(140.0, 20.0, 220.0, 100.0)?, 1.1)?,
+        blur_box(sharp_rect(260.0, 20.0, 340.0, 100.0)?, 1.5)?,
+    ];
+    let mut session = FrameSession::default();
+    let mut draft = session.begin(extent);
+    draft.draw(|leaf| {
+        leaf.fill_rounded_rect(background, paint.clone());
+        for blur in blurs {
+            leaf.backdrop_blur(blur);
+        }
+    });
+    let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
+    let mut empty_draft = session.begin(extent);
+    empty_draft.draw(|leaf| leaf.fill_rounded_rect(background, paint));
+    let empty_plan = FramePlanner::default().plan(empty_draft.finish_borrowed())?;
+
+    let mut reused = SurfacePacker::new(400)?;
+    pack_srgb_plan(&mut reused, &plan)?;
+    let first_entries = keys.map(|key| reused.frame.blur_kernels.get(&key).cloned());
+    for (left, right) in [(0, 1), (0, 2), (1, 2)] {
+        assert!(
+            first_entries[left]
+                .as_ref()
+                .zip(first_entries[right].as_ref())
+                .is_some_and(|(a, b)| !Arc::ptr_eq(a, b) && a != b)
+        );
+    }
+
+    pack_srgb_plan(&mut reused, &plan)?;
+    let second_entries = keys.map(|key| reused.frame.blur_kernels.get(&key).cloned());
+    for index in 0..keys.len() {
+        assert!(
+            first_entries[index]
+                .as_ref()
+                .zip(second_entries[index].as_ref())
+                .is_some_and(|(first, second)| Arc::ptr_eq(first, second))
+        );
+    }
+
+    let mut fresh = SurfacePacker::new(400)?;
+    pack_srgb_plan(&mut fresh, &plan)?;
+    assert_eq!(
+        reused.frame.staged_bytes.as_bytes(),
+        fresh.frame.staged_bytes.as_bytes()
+    );
+    for (index, key) in keys.into_iter().enumerate() {
+        let fresh_entry = fresh.frame.blur_kernels.get(&key).cloned();
+        assert!(
+            first_entries[index]
+                .as_ref()
+                .zip(fresh_entry.as_ref())
+                .is_some_and(|(cached, built)| !Arc::ptr_eq(cached, built) && cached == built)
+        );
+    }
+
+    for _ in 0..2 {
+        pack_srgb_plan(&mut reused, &empty_plan)?;
+    }
+    for key in keys {
+        assert!(reused.frame.blur_kernels.get(&key).is_none());
+    }
     Ok(())
 }

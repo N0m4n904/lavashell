@@ -309,3 +309,38 @@ fn stays_in_srgb_gamut_caches_results_across_interpolations_and_clones() -> Resu
     }
     Ok(())
 }
+
+#[test]
+fn gradient_stops_hash_and_eq_treat_negative_and_positive_zero_identically() -> Result<(), DrawError>
+{
+    use std::hash::{DefaultHasher, Hash, Hasher};
+
+    let positive = GradientStops::new(
+        GradientStop::new(
+            UnitInterval::ZERO,
+            WorkingColor::new(LinearRec2020::new(0.0, 0.25, 0.0)?, UnitInterval::ONE),
+        ),
+        vec![GradientStop::new(
+            UnitInterval::ONE,
+            WorkingColor::new(LinearRec2020::new(0.5, 0.0, 0.75)?, UnitInterval::ONE),
+        )],
+    )?;
+    let negative = GradientStops::new(
+        GradientStop::new(
+            UnitInterval::ZERO,
+            WorkingColor::new(LinearRec2020::new(-0.0, 0.25, -0.0)?, UnitInterval::ONE),
+        ),
+        vec![GradientStop::new(
+            UnitInterval::ONE,
+            WorkingColor::new(LinearRec2020::new(0.5, -0.0, 0.75)?, UnitInterval::ONE),
+        )],
+    )?;
+    assert_eq!(positive, negative);
+    let hash_of = |stops: &GradientStops| {
+        let mut hasher = DefaultHasher::new();
+        stops.hash(&mut hasher);
+        hasher.finish()
+    };
+    assert_eq!(hash_of(&positive), hash_of(&negative));
+    Ok(())
+}

@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::error::{CountedValue, GpuDrawError};
-use lavashell_draw::{PixelExtent, widen_u32_to_usize};
+use cell_grid::CellGrid;
+use lavashell_draw::PixelExtent;
+use pixel_box::PixelBoxQuery;
 pub(super) use pixel_box::{PassPixelBoxes, PixelBox, common_pixels};
 use std::num::NonZeroU32;
-use std::ops::Range;
 
+mod cell_grid;
 mod pixel_box;
 
-const WORD_SHIFT: u32 = u64::BITS.trailing_zeros();
-const WORD_BITS: usize = 1_usize << WORD_SHIFT;
-const WORD_MASK: usize = WORD_BITS - 1;
+#[cfg(test)]
+mod test_support;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct CellSide {
@@ -25,46 +26,9 @@ pub(super) struct RunQueryBounds {
 #[derive(Debug, Default)]
 pub(super) struct DrawnPixels {
     drawn: Vec<(PixelBox, usize)>,
-    grid: Option<CellGrid>,
-}
-
-#[derive(Debug)]
-struct CellGrid {
-    extent: PixelExtent,
-    levels: Vec<GridLevel>,
-    start_level: usize,
-    links: Vec<CellLink>,
-    added: usize,
-}
-
-#[derive(Debug)]
-struct GridLevel {
-    cell_side: CellSide,
-    columns: usize,
-    words_per_row: u32,
+    all_bounds: Option<PixelBox>,
     max_run: Option<usize>,
-    occupied: Vec<u64>,
-    word_max_run: Vec<usize>,
-    touched_words: Vec<u32>,
-    heads: Vec<Option<LinkId>>,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct LinkId(NonZeroU32);
-
-#[derive(Clone, Copy, Debug)]
-struct CellLink {
-    pixels: PixelBox,
-    next: Option<LinkId>,
-    run: usize,
-    tail_max_run: usize,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct CellSlot {
-    cell: usize,
-    word: u32,
-    bit: u64,
+    grid: Option<CellGrid>,
 }
 
 fn too_many() -> GpuDrawError {
@@ -149,36 +113,14 @@ pub(super) fn finest_cell_side(
         .ok_or_else(too_many)
 }
 
-fn level_holding(levels: &[GridLevel], pixels: PixelBox) -> usize {
-    let needed_shift = pixels.longest_side().saturating_sub(1).bit_width();
-    let offset = needed_shift.saturating_sub(levels[0].cell_side.shift);
-    widen_u32_to_usize(offset).min(levels.len() - 1)
-}
-
-fn bits_below(bit: usize) -> u64 {
-    if bit < WORD_BITS {
-        (1_u64 << bit) - 1
-    } else {
-        u64::MAX
-    }
-}
-
-impl LinkId {
-    fn of(link: usize) -> Result<Self, GpuDrawError> {
-        (u32::try_from(link).ok())
-            .and_then(|link| NonZeroU32::MIN.checked_add(link))
-            .map(Self)
-            .ok_or_else(too_many)
-    }
-
-    const fn link(self) -> usize {
-        widen_u32_to_usize(self.0.get() - 1)
-    }
-}
-
 impl DrawnPixels {
     pub(super) fn add(&mut self, pixels: PixelBox, run: usize) {
         self.drawn.push((pixels, run));
+        self.all_bounds = Some(match self.all_bounds {
+            Some(bounds) => bounds.union(pixels),
+            None => pixels,
+        });
+        self.max_run = self.max_run.max(Some(run));
     }
 
     pub(super) fn last_run_over(
@@ -186,240 +128,45 @@ impl DrawnPixels {
         boxes: &[PixelBox],
         extent: PixelExtent,
         finest_cell_side: CellSide,
-        mut bounds: RunQueryBounds,
+        bounds: RunQueryBounds,
     ) -> Result<Option<usize>, GpuDrawError> {
-        if self.drawn.is_empty() || boxes.is_empty() {
+        let Some(query) = PixelBoxQuery::from_boxes(boxes) else {
+            return Ok(None);
+        };
+        let Some(all_bounds) = self.all_bounds else {
+            return Ok(None);
+        };
+        if self.max_run <= bounds.after {
             return Ok(None);
         }
+        if !all_bounds.overlaps(query.union()) {
+            return Ok(None);
+        }
+        if let &[(pixels, run)] = self.drawn.as_slice() {
+            return Ok(query
+                .boxes()
+                .iter()
+                .any(|&box_query| pixels.overlaps(box_query))
+                .then_some(run));
+        }
         let grid = match &mut self.grid {
-            Some(grid) if grid.extent == extent => {
+            Some(grid) if grid.extent() == extent => {
                 grid.ensure_finest(finest_cell_side)?;
                 grid
             }
             unfit => unfit.insert(CellGrid::new(extent, finest_cell_side)?),
         };
-        for &(pixels, run) in &self.drawn[grid.added..] {
-            grid.insert(pixels, run)?;
-        }
-        grid.added = self.drawn.len();
-        let mut last = None;
-        for &query_box in boxes {
-            if let Some(run) = grid.last_run_over(query_box, bounds) {
-                last = Some(run);
-                if run >= bounds.stop_at {
-                    return Ok(last);
-                }
-                bounds.after = Some(run);
-            }
-        }
-        Ok(last)
+        grid.sync_from(&self.drawn)?;
+        Ok(grid.last_run_over_many(query, bounds))
     }
 
     pub(super) fn clear(&mut self) {
         self.drawn.clear();
+        self.all_bounds = None;
+        self.max_run = None;
         if let Some(grid) = &mut self.grid {
             grid.clear();
         }
-    }
-}
-
-impl CellGrid {
-    fn new(extent: PixelExtent, finest_cell_side: CellSide) -> Result<Self, GpuDrawError> {
-        let longest = extent.width().max(extent.height());
-        let levels = std::iter::successors(Some(finest_cell_side), |side| {
-            (side.get() < longest).then(|| side.doubled())?
-        })
-        .map(|cell_side| GridLevel::new(extent, cell_side))
-        .collect::<Result<_, _>>()?;
-        Ok(Self {
-            extent,
-            levels,
-            start_level: 0,
-            links: Vec::new(),
-            added: 0,
-        })
-    }
-
-    fn ensure_finest(&mut self, finest_cell_side: CellSide) -> Result<(), GpuDrawError> {
-        let existing_finest = self.levels[0].cell_side;
-        if finest_cell_side.shift < existing_finest.shift {
-            let mut extra = std::iter::successors(Some(finest_cell_side), |side| {
-                side.doubled()
-                    .filter(|next| next.shift < existing_finest.shift)
-            })
-            .map(|cell_side| GridLevel::new(self.extent, cell_side))
-            .collect::<Result<Vec<_>, _>>()?;
-            extra.append(&mut self.levels);
-            self.levels = extra;
-            self.start_level = 0;
-        } else {
-            let requested = widen_u32_to_usize(finest_cell_side.shift - existing_finest.shift)
-                .min(self.levels.len() - 1);
-            self.start_level = if self.added == 0 {
-                requested
-            } else {
-                self.start_level.min(requested)
-            };
-        }
-        Ok(())
-    }
-
-    fn insert(&mut self, pixels: PixelBox, run: usize) -> Result<(), GpuDrawError> {
-        let active = &mut self.levels[self.start_level..];
-        let holding = level_holding(active, pixels);
-        let level = &mut active[holding];
-        let (rows, columns) = level.cells_of(pixels);
-        level.max_run = level.max_run.max(Some(run));
-        for row in rows {
-            let row_cell = widen_u32_to_usize(row) * level.columns;
-            let row_word = row * level.words_per_row;
-            for column in columns.clone() {
-                let link = LinkId::of(self.links.len())?;
-                let slot = CellSlot {
-                    cell: row_cell + widen_u32_to_usize(column),
-                    word: row_word + (column >> WORD_SHIFT),
-                    bit: 1_u64 << (widen_u32_to_usize(column) & WORD_MASK),
-                };
-                let next = level.link_cell(slot, link, run);
-                let tail_max_run =
-                    next.map_or(run, |prev| self.links[prev.link()].tail_max_run.max(run));
-                self.links.push(CellLink {
-                    pixels,
-                    next,
-                    run,
-                    tail_max_run,
-                });
-            }
-        }
-        Ok(())
-    }
-
-    fn last_run_over(&self, pixels: PixelBox, bounds: RunQueryBounds) -> Option<usize> {
-        let mut best = None;
-        let mut threshold = bounds.after;
-        for level in self.levels[self.start_level..].iter().rev() {
-            if level.max_run <= threshold {
-                continue;
-            }
-            let (rows, columns) = level.cells_of(pixels);
-            let (col_start, col_end) = (
-                widen_u32_to_usize(columns.start),
-                widen_u32_to_usize(columns.end),
-            );
-            let words = (col_start >> WORD_SHIFT)..col_end.div_ceil(WORD_BITS);
-            let words_per_row = widen_u32_to_usize(level.words_per_row);
-            'level: for row in widen_u32_to_usize(rows.start)..widen_u32_to_usize(rows.end) {
-                let row_word = row * words_per_row;
-                let row_cell = row * level.columns;
-                for word_at in words.clone() {
-                    let first = word_at << WORD_SHIFT;
-                    let within =
-                        bits_below(col_end - first) & !bits_below(col_start.saturating_sub(first));
-                    let word_index = row_word + word_at;
-                    let mut word = level.occupied[word_index] & within;
-                    if word == 0 {
-                        continue;
-                    }
-                    let word_max = level.word_max_run[word_index];
-                    if threshold.is_some_and(|min| word_max <= min) {
-                        continue;
-                    }
-                    let word_cell = row_cell + first;
-                    'word: while word != 0 {
-                        let cell = word_cell + widen_u32_to_usize(word.trailing_zeros());
-                        word &= word - 1;
-                        let mut link = level.heads[cell];
-                        while let Some(id) = link {
-                            let entry = self.links[id.link()];
-                            if threshold.is_some_and(|min| entry.tail_max_run <= min) {
-                                break;
-                            }
-                            link = entry.next;
-                            if threshold.is_some_and(|min| entry.run <= min) {
-                                continue;
-                            }
-                            if entry.pixels.overlaps(pixels) {
-                                best = Some(entry.run);
-                                threshold = best;
-                                if entry.run >= bounds.stop_at {
-                                    return best;
-                                }
-                                if level.max_run <= threshold {
-                                    break 'level;
-                                }
-                                if word_max <= entry.run {
-                                    break 'word;
-                                }
-                                if entry.run == entry.tail_max_run {
-                                    break;
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        best
-    }
-
-    fn clear(&mut self) {
-        for level in &mut self.levels {
-            if level.max_run.take().is_some() {
-                for word in level.touched_words.drain(..) {
-                    level.occupied[widen_u32_to_usize(word)] = 0;
-                }
-            }
-        }
-        self.links.clear();
-        self.added = 0;
-    }
-}
-
-impl GridLevel {
-    fn new(extent: PixelExtent, cell_side: CellSide) -> Result<Self, GpuDrawError> {
-        let columns_u32 = cell_side.div_ceil(extent.width());
-        let rows_u32 = cell_side.div_ceil(extent.height());
-        let words_per_row = columns_u32.div_ceil(u64::BITS);
-        let word_count =
-            widen_u32_to_usize(words_per_row.checked_mul(rows_u32).ok_or_else(too_many)?);
-        let columns = widen_u32_to_usize(columns_u32);
-        let rows = widen_u32_to_usize(rows_u32);
-        let cell_count = columns.checked_mul(rows).ok_or_else(too_many)?;
-        Ok(Self {
-            cell_side,
-            columns,
-            words_per_row,
-            max_run: None,
-            occupied: vec![0; word_count],
-            word_max_run: vec![0; word_count],
-            touched_words: Vec::new(),
-            heads: vec![None; cell_count],
-        })
-    }
-
-    fn cells_of(&self, pixels: PixelBox) -> (Range<u32>, Range<u32>) {
-        let rows = self.cell_side.div_floor(pixels.top)..self.cell_side.div_ceil(pixels.bottom);
-        let columns = self.cell_side.div_floor(pixels.left)..self.cell_side.div_ceil(pixels.right);
-        (rows, columns)
-    }
-
-    fn link_cell(&mut self, slot: CellSlot, link: LinkId, run: usize) -> Option<LinkId> {
-        let word_index = widen_u32_to_usize(slot.word);
-        let previous = self.occupied[word_index];
-        if previous == 0 {
-            self.touched_words.push(slot.word);
-            self.word_max_run[word_index] = run;
-        } else {
-            self.word_max_run[word_index] = self.word_max_run[word_index].max(run);
-        }
-        let earlier = if previous & slot.bit == 0 {
-            self.occupied[word_index] = previous | slot.bit;
-            None
-        } else {
-            self.heads[slot.cell]
-        };
-        self.heads[slot.cell] = Some(link);
-        earlier
     }
 }
 

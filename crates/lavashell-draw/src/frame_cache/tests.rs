@@ -57,3 +57,20 @@ fn a_borrowed_lookup_builds_an_owned_key_only_on_a_miss() {
     assert_eq!(ask(&mut cache, "kept"), first + 1);
     assert_eq!((keys_built.get(), values_made.get()), (2, 2));
 }
+
+#[test]
+fn get_mut_promotes_entries_from_last_frame_and_mutates_in_place() {
+    let mut cache: FrameCache<String, usize> = FrameCache::default();
+    cache.insert("kept".to_owned(), 1);
+    cache.start_frame();
+    if let Some(value) = cache.get_mut("kept") {
+        *value = 2;
+    }
+    if let Some(value) = cache.get_mut("kept") {
+        *value = 3;
+    }
+    assert_eq!(cache.get("kept"), Some(&3));
+    cache.start_frame();
+    assert_eq!(cache.get("kept"), Some(&3));
+    assert_eq!(cache.get_mut("missing"), None);
+}

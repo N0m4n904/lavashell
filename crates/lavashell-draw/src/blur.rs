@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::DrawError;
 use crate::geometry::{PixelExtent, PixelRange, PixelRect};
-use crate::scalar::{NonNegativeScalar, PositiveScalar, whole_number_at_or_below};
+use crate::scalar::{NonNegativeScalar, PositiveScalar, canonical_bits, whole_number_at_or_below};
 use lavashell_enum_values::enum_with_values;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -194,6 +194,12 @@ fn halvings_to_one_pixel(extent: PixelExtent) -> u32 {
     halvings
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct BlurKernelKey {
+    residual_sigma_bits: u64,
+    residual_radius: u32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct BlurPyramidPlan {
     sigma: PositiveScalar,
@@ -345,6 +351,14 @@ impl BlurPyramidPlan {
             columns: aligned(read.columns.start)?..read.columns.end,
             rows: aligned(read.rows.start)?..read.rows.end,
         })
+    }
+
+    #[must_use]
+    pub const fn kernel_key(self) -> BlurKernelKey {
+        BlurKernelKey {
+            residual_sigma_bits: canonical_bits(self.residual_sigma),
+            residual_radius: self.residual_radius,
+        }
     }
 
     #[must_use]

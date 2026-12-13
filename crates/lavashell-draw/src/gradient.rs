@@ -1,10 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::DrawError;
 use crate::color::{HuePath, InterpolationSpace, WorkingColor, WorkingPixel, interpolate_colors};
+use crate::fast_hash::FastHasher;
 use crate::geometry::VectorPoint;
-use crate::scalar::{FiniteScalar, NonNegativeScalar, PositiveScalar, UnitInterval};
+use crate::scalar::{
+    FiniteScalar, NonNegativeScalar, PositiveScalar, UnitInterval, canonical_bits,
+};
 use lavashell_enum_values::enum_with_values;
 use std::f64::consts::TAU;
+use std::hash::{Hash, Hasher};
 use std::iter;
 use std::sync::OnceLock;
 
@@ -55,6 +59,12 @@ impl SweepDirection {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(crate) struct CanonicalGradientStop {
+    position_bits: u64,
+    rgba_bits: [u64; 4],
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct GradientStop {
     position: UnitInterval,
@@ -75,6 +85,14 @@ impl GradientStop {
     #[must_use]
     pub const fn color(self) -> WorkingColor {
         self.color
+    }
+
+    pub(crate) fn canonical_key(self) -> CanonicalGradientStop {
+        let [red, green, blue] = self.color.rgb().channels();
+        CanonicalGradientStop {
+            position_bits: canonical_bits(self.position.get()),
+            rgba_bits: [red, green, blue, self.color.alpha().get()].map(canonical_bits),
+        }
     }
 }
 
@@ -110,6 +128,7 @@ pub struct GradientStops {
     rest: Vec<GradientStop>,
     all_in_srgb_gamut: bool,
     all_opaque: bool,
+    content_hash: u64,
     srgb_gamut: SrgbGamutCache,
 }
 
@@ -120,9 +139,23 @@ impl PartialEq for GradientStops {
             rest,
             all_in_srgb_gamut: _derived_from_stops_gamut,
             all_opaque: _derived_from_stops_alpha,
+            content_hash,
             srgb_gamut: _derived_gamut_cache,
         } = self;
-        *first == other.first && *rest == other.rest
+        *content_hash == other.content_hash
+            && first.canonical_key() == other.first.canonical_key()
+            && rest.len() == other.rest.len()
+            && (rest.iter())
+                .zip(&other.rest)
+                .all(|(left, right)| left.canonical_key() == right.canonical_key())
+    }
+}
+
+impl Eq for GradientStops {}
+
+impl Hash for GradientStops {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.content_hash);
     }
 }
 
@@ -140,38 +173,37 @@ impl<'stops> ValidatedSrgbStops<'stops> {
     #[must_use]
     pub fn stays_in_srgb_gamut(self, interpolation: InterpolationSpace) -> bool {
         let slot = interpolation_cache_slot(interpolation);
-        *self.stops.srgb_gamut.0[slot]
-            .get_or_init(|| self.compute_stays_in_srgb_gamut(interpolation))
+        *self.stops.srgb_gamut.0[slot].get_or_init(|| match interpolation {
+            InterpolationSpace::LinearRec2020 | InterpolationSpace::Srgb => true,
+            InterpolationSpace::Oklab | InterpolationSpace::Oklch(_) => {
+                self.compute_stays_in_srgb_gamut(interpolation)
+            }
+        })
     }
 
     fn compute_stays_in_srgb_gamut(self, interpolation: InterpolationSpace) -> bool {
         const INTERVAL_SAMPLES: u32 = 32;
-        match interpolation {
-            InterpolationSpace::LinearRec2020 | InterpolationSpace::Srgb => true,
-            InterpolationSpace::Oklab | InterpolationSpace::Oklch(_) => {
-                let mut previous = self.stops.first;
-                for next in &self.stops.rest {
-                    let start = previous.position.get();
-                    let span = next.position.get() - start;
-                    if span > 0.0 {
-                        for step in 1..INTERVAL_SAMPLES {
-                            let fraction = f64::from(step) / f64::from(INTERVAL_SAMPLES);
-                            let t = start + span * fraction;
-                            if self
-                                .stops
-                                .color_at(t, interpolation)
-                                .to_clamped_srgb_channels()
-                                .is_none()
-                            {
-                                return false;
-                            }
-                        }
+        let mut previous = self.stops.first;
+        for next in &self.stops.rest {
+            let start = previous.position.get();
+            let span = next.position.get() - start;
+            if span > 0.0 {
+                for step in 1..INTERVAL_SAMPLES {
+                    let fraction = f64::from(step) / f64::from(INTERVAL_SAMPLES);
+                    let t = start + span * fraction;
+                    if self
+                        .stops
+                        .color_at(t, interpolation)
+                        .to_clamped_srgb_channels()
+                        .is_none()
+                    {
+                        return false;
                     }
-                    previous = *next;
                 }
-                true
             }
+            previous = *next;
         }
+        true
     }
 }
 
@@ -180,6 +212,8 @@ impl GradientStops {
         let mut previous = first.position;
         let mut all_in_srgb_gamut = first.color.to_srgb_premultiplied().is_some();
         let mut all_opaque = first.color.alpha() == UnitInterval::ONE;
+        let mut hasher = FastHasher::new();
+        first.canonical_key().hash(&mut hasher);
         for stop in &rest {
             if stop.position < previous {
                 return Err(DrawError::UnsortedGradientStops);
@@ -187,12 +221,14 @@ impl GradientStops {
             previous = stop.position;
             all_in_srgb_gamut &= stop.color.to_srgb_premultiplied().is_some();
             all_opaque &= stop.color.alpha() == UnitInterval::ONE;
+            stop.canonical_key().hash(&mut hasher);
         }
         Ok(Self {
             first,
             rest,
             all_in_srgb_gamut,
             all_opaque,
+            content_hash: hasher.finish(),
             srgb_gamut: SrgbGamutCache::default(),
         })
     }

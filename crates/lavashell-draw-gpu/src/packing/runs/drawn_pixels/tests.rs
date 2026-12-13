@@ -1,40 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::test_support::{
+    GridTestFailure, UNBOUNDED, add_rect, boxes_of, cell_side, linear_last_run_over,
+    linear_last_run_over_many, rect_at, square,
+};
 use super::*;
 use crate::packing::drawn_quads::DrawnQuads;
 use lavashell_draw::{DrawError, PixelRange, PixelRect};
 use std::num::TryFromIntError;
-
-#[derive(Debug, thiserror::Error)]
-enum GridTestFailure {
-    #[error(transparent)]
-    Backend(#[from] GpuDrawError),
-    #[error(transparent)]
-    Draw(#[from] DrawError),
-    #[error("a test value is outside the integer range of the type it is converted to")]
-    IntegerRange(#[from] TryFromIntError),
-    #[error("test cell side {0} is not a power of two")]
-    NonPowerOfTwoSide(u32),
-    #[error("expected an initialized cell grid")]
-    MissingGrid,
-}
-
-const UNBOUNDED: RunQueryBounds = RunQueryBounds {
-    after: None,
-    stop_at: usize::MAX,
-};
-
-fn boxes_of(rects: &[PixelRect], extent: PixelExtent) -> Vec<PixelBox> {
-    rects
-        .iter()
-        .filter_map(|&rect| PixelBox::from_rect(rect, extent))
-        .collect()
-}
-
-fn add_rect(drawn: &mut DrawnPixels, rect: PixelRect, extent: PixelExtent, run: usize) {
-    if let Some(pixels) = PixelBox::from_rect(rect, extent) {
-        drawn.add(pixels, run);
-    }
-}
 
 fn finest_side(
     drawn_in_the_pass: &[PixelRect],
@@ -65,13 +37,25 @@ fn query(
     query_many(drawn, &[rect], extent, side, UNBOUNDED)
 }
 
-fn rect_at(left: u32, top: u32, width: u32, height: u32) -> Result<PixelRect, DrawError> {
-    let [left, top, width, height] = [left, top, width, height].map(f64::from);
-    PixelRect::from_edges(left, top, left + width, top + height)
+fn record_rect(
+    drawn: &mut DrawnPixels,
+    expected: &mut Vec<(PixelBox, usize)>,
+    rect: PixelRect,
+    extent: PixelExtent,
+    run: usize,
+) {
+    if let Some(pixels) = PixelBox::from_rect(rect, extent) {
+        drawn.add(pixels, run);
+        expected.push((pixels, run));
+    }
 }
 
-fn square(left: u32, top: u32, side: u32) -> Result<PixelRect, DrawError> {
-    rect_at(left, top, side, side)
+fn linear_last_run_over_rect(
+    expected: &[(PixelBox, usize)],
+    rect: PixelRect,
+    extent: PixelExtent,
+) -> Option<usize> {
+    PixelBox::from_rect(rect, extent).and_then(|query| linear_last_run_over(expected, query))
 }
 
 fn squares_in_a_row(count: u32, side: u32, gap: u32) -> Result<Vec<PixelRect>, DrawError> {
@@ -82,10 +66,6 @@ fn squares_in_a_row(count: u32, side: u32, gap: u32) -> Result<Vec<PixelRect>, D
 
 fn cells_at(extent: PixelExtent, side: CellSide) -> u64 {
     u64::from(side.div_ceil(extent.width())) * u64::from(side.div_ceil(extent.height()))
-}
-
-fn grid_of(drawn: &DrawnPixels) -> Result<&CellGrid, GridTestFailure> {
-    drawn.grid.as_ref().ok_or(GridTestFailure::MissingGrid)
 }
 
 fn pixels_of(rects: &[PixelRect], extent: PixelExtent) -> Result<u64, GridTestFailure> {
@@ -132,12 +112,6 @@ fn the_finest_cells_of_a_pass_without_a_pixel_drawn_cover_the_surface_in_one_cel
     let side = finest_side(&[square(400, 0, 10)?], extent)?;
     assert_eq!(cells_at(extent, side), 1);
     Ok(())
-}
-
-fn cell_side(side: u32) -> Result<CellSide, GridTestFailure> {
-    NonZeroU32::new(side)
-        .and_then(CellSide::from_power_of_two)
-        .ok_or(GridTestFailure::NonPowerOfTwoSide(side))
 }
 
 #[test]
@@ -259,21 +233,6 @@ impl XorShift64 {
     }
 }
 
-fn linear_last_run_over(
-    drawn: &[(PixelRect, usize)],
-    rect: PixelRect,
-    extent: PixelExtent,
-) -> Option<usize> {
-    let query = rect.pixel_range(extent)?;
-    drawn
-        .iter()
-        .filter_map(|&(piece, run)| {
-            let pixels = piece.pixel_range(extent)?;
-            common_pixels(&pixels, &query).is_some().then_some(run)
-        })
-        .max()
-}
-
 #[test]
 fn out_of_order_run_insertions_into_the_same_cell_return_the_maximum_overlapping_run()
 -> Result<(), GridTestFailure> {
@@ -351,8 +310,7 @@ fn cell_side_rejects_non_power_of_two_values_and_multi_word_rows_match_linear_sc
     for step in 0..40_u32 {
         let piece = rect_at(step * 10, (step % 4) * 7, 5, 6)?;
         let run = usize::try_from((step * 13) % 29)?;
-        add_rect(&mut drawn, piece, extent, run);
-        expected.push((piece, run));
+        record_rect(&mut drawn, &mut expected, piece, extent, run);
     }
     for side_value in [1, 2, 4, 8, 16] {
         let side = cell_side(side_value)?;
@@ -360,7 +318,7 @@ fn cell_side_rejects_non_power_of_two_values_and_multi_word_rows_match_linear_sc
             let query_rect = rect_at(start, 0, 140, 32)?;
             assert_eq!(
                 query(&mut drawn, query_rect, extent, side)?,
-                linear_last_run_over(&expected, query_rect, extent)
+                linear_last_run_over_rect(&expected, query_rect, extent)
             );
         }
     }
@@ -393,8 +351,7 @@ fn randomized_out_of_order_inserts_queries_and_clears_match_linear_scan()
                 let height = rng.next_u32_below(max_side)? + 1;
                 let piece = rect_at(left, top, width, height)?;
                 let run = rng.next_usize_below(64)?;
-                add_rect(&mut drawn, piece, extent, run);
-                expected.push((piece, run));
+                record_rect(&mut drawn, &mut expected, piece, extent, run);
 
                 if step % 4 == 0 {
                     let q_left = rng.next_u32_below(extent.width() + 10)?;
@@ -404,7 +361,7 @@ fn randomized_out_of_order_inserts_queries_and_clears_match_linear_scan()
                     let query_rect = rect_at(q_left, q_top, q_width, q_height)?;
                     assert_eq!(
                         query(&mut drawn, query_rect, extent, side)?,
-                        linear_last_run_over(&expected, query_rect, extent)
+                        linear_last_run_over_rect(&expected, query_rect, extent)
                     );
                 }
             }
@@ -417,7 +374,7 @@ fn randomized_out_of_order_inserts_queries_and_clears_match_linear_scan()
                 let query_rect = rect_at(q_left, q_top, q_width, q_height)?;
                 assert_eq!(
                     query(&mut drawn, query_rect, extent, side)?,
-                    linear_last_run_over(&expected, query_rect, extent)
+                    linear_last_run_over_rect(&expected, query_rect, extent)
                 );
             }
         }
@@ -425,5 +382,74 @@ fn randomized_out_of_order_inserts_queries_and_clears_match_linear_scan()
     Ok(())
 }
 
+#[test]
+fn pixel_box_handles_u32_coordinates_beyond_u16_max() {
+    let wide = PixelBox::from_range(&PixelRange {
+        columns: 70_000..70_012,
+        rows: 80_000..80_025,
+    });
+    assert_eq!(wide.longest_side(), 25);
+    assert!(wide.overlaps(PixelBox::from_range(&PixelRange {
+        columns: 70_010..70_020,
+        rows: 80_020..80_030,
+    })));
+    assert!(!wide.overlaps(PixelBox::from_range(&PixelRange {
+        columns: 70_012..70_020,
+        rows: 80_020..80_030,
+    })));
+}
+
+#[test]
+fn disjoint_bounds_low_max_run_and_single_box_queries_skip_building_grid()
+-> Result<(), GridTestFailure> {
+    let extent = PixelExtent::new(512, 512)?;
+    let side = cell_side(16)?;
+    let mut drawn = DrawnPixels::default();
+    add_rect(&mut drawn, square(20, 20, 40)?, extent, 5);
+
+    assert_eq!(
+        query(&mut drawn, square(200, 200, 10)?, extent, side)?,
+        None
+    );
+    assert!(drawn.grid.is_none());
+    assert_eq!(
+        query_many(
+            &mut drawn,
+            &[square(25, 25, 10)?],
+            extent,
+            side,
+            RunQueryBounds::between(5, 10),
+        )?,
+        None
+    );
+    assert!(drawn.grid.is_none());
+    assert_eq!(
+        query_many(
+            &mut drawn,
+            &[square(400, 400, 10)?, square(25, 25, 10)?],
+            extent,
+            side,
+            RunQueryBounds::between(2, 10),
+        )?,
+        Some(5)
+    );
+    assert!(drawn.grid.is_none());
+
+    add_rect(&mut drawn, square(100, 100, 20)?, extent, 8);
+    assert_eq!(
+        query(&mut drawn, square(300, 300, 10)?, extent, side)?,
+        None
+    );
+    assert!(drawn.grid.is_none());
+    assert_eq!(
+        query(&mut drawn, square(105, 105, 10)?, extent, side)?,
+        Some(8)
+    );
+    assert!(drawn.grid.is_some());
+
+    drawn.clear();
+    assert_eq!(query(&mut drawn, square(25, 25, 10)?, extent, side)?, None);
+    Ok(())
+}
+
 mod bounded;
-mod reuse_and_pruning;
