@@ -6,11 +6,11 @@ use crate::packing::Packing;
 use crate::packing::drawn_quads::DrawnQuads;
 use crate::packing::path_mask::{PathMaskClipSupport, affine_mask_record};
 use crate::packing::range::HEADER_RECORDS;
-use crate::word_space::{RecordWrite, narrow_to_f32, rect_edges, word_index};
+use crate::word_space::{RecordWrite, narrow_to_f32, rect_edges};
 use lavashell_draw::{
     ExecutionPlan, PathMaskSpec, PixelRect, Placement, PlannedLeaf, PrimitiveOp, PrimitiveShape,
 };
-use lavashell_draw_shaders::records::{AffineMaskRecord, PlacementRecord, words_of};
+use lavashell_draw_shaders::records::AffineMaskRecord;
 use lavashell_draw_shaders::shader_codes::{MaskSampling, ShaderCode, ShapeKind};
 
 struct AffineOpUpdate {
@@ -37,8 +37,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             return Ok(None);
         }
         let old_header = &packed.range.header;
-        if old_header.len() > HEADER_RECORDS || packed.range.placement_at.len() != old_header.len()
-        {
+        if old_header.len() > HEADER_RECORDS || packed.range.placement_count() != old_header.len() {
             return Ok(None);
         }
         let mut mapped = [None; HEADER_RECORDS];
@@ -66,13 +65,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         let Some(mut range) = packed.range.clone_without_geometry_tables() else {
             return Ok(None);
         };
-        range.header.clear();
-        range.header.extend_from_slice(header.as_slice());
-        range.placement_at.clear();
-        for (slot, &placement) in header.as_slice().iter().enumerate() {
-            let at = word_index(range.words.at() + slot * words_of::<PlacementRecord>())?;
-            range.placement_at.extend([(placement, at)]);
-        }
+        range.replace_header_placements(header.as_slice());
         let mut pieces = packed.pieces.clone();
         for update in updates {
             if matches!(

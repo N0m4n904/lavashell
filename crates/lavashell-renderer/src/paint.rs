@@ -53,6 +53,7 @@ pub struct Painter {
     pub(crate) packet_cache: crate::packet_cache::PacketCache,
     pub(crate) gpu_timing: crate::gpu_timing::GpuTiming,
     pub(crate) failures: Failures,
+    last_planned_steps: usize,
 }
 
 impl Painter {
@@ -73,6 +74,7 @@ impl Painter {
             packet_cache: crate::packet_cache::PacketCache::new(),
             gpu_timing: crate::gpu_timing::GpuTiming::default(),
             failures,
+            last_planned_steps: 0,
         })
     }
 
@@ -116,7 +118,9 @@ impl Painter {
             frame.tree,
             frame.dp_to_output,
             &mut self.packet_cache,
+            self.last_planned_steps,
         );
+        self.last_planned_steps = steps.len();
         let mut draft = self.session.begin(frame.extent);
         draft.clear(clear);
         match repainted {

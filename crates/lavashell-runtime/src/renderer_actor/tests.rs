@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod work_duration;
 use super::*;
 use crate::controls_actor::ControlsError;
 use crate::test_error::{TestError, TestResult};
@@ -9,8 +10,7 @@ use crate::test_host::{
 use crate::test_renderer::{DeviceLoss, TestBackend, TestRendererError};
 use lavashell_actor::{SystemClock, mailbox};
 use lavashell_core::effects::Backdrop;
-use lavashell_core::geometry::Rect;
-use lavashell_core::geometry::{PixelScale, PixelSize, Size, Viewport};
+use lavashell_core::geometry::{PixelScale, PixelSize, Rect, Size, Viewport};
 use lavashell_core::scene::DrawCommand;
 use lavashell_core::scene::tree::SceneTree;
 use lavashell_core::surface::{SurfaceChange, SurfaceState};

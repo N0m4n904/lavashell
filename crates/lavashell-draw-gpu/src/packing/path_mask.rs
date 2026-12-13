@@ -3,7 +3,7 @@ use super::Packing;
 use super::geometry::{OpPiece, instance_quads};
 use super::glyphs::{OptionalMaskPlacement, texel_offset};
 use super::needs::PieceNeeds;
-use super::outlines::{ClipRegion, PackedClip, PlacementClipShape, encloses};
+use super::outlines::{ClipRegion, PackedClip, PlacementClipShape};
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::glyph_pages::AtlasPage;
@@ -15,18 +15,8 @@ use lavashell_draw::{
 use lavashell_draw_shaders::records::AffineMaskRecord;
 use lavashell_draw_shaders::shader_codes::{MaskSampling, ShaderCode, ShapeKind};
 
-const PATH_MASK_MAX_SIDE: u32 = 256;
-
-fn is_integer_pixel_rect(rect: PixelRect) -> bool {
-    rect.min_x().fract() == 0.0
-        && rect.min_y().fract() == 0.0
-        && rect.max_x().fract() == 0.0
-        && rect.max_y().fract() == 0.0
-}
-
 fn local_clip_allows_path_mask(clip: PackedClip) -> bool {
     clip.needs == PieceNeeds::default()
-        && (clip.words[2] == 0 || clip.bounds.iter().all(|edge| edge.fract() == 0.0))
 }
 
 pub(super) fn affine_mask_record(
@@ -54,15 +44,6 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         placement: Placement,
         quad: PixelRect,
     ) -> Result<PathMaskClipSupport, GpuDrawError> {
-        let bounds_ok = placement
-            .clip()
-            .and_then(|clip| clip.bounds())
-            .is_none_or(|bounds| {
-                is_integer_pixel_rect(bounds) || encloses(bounds, placement.device_rect(quad))
-            });
-        if !bounds_ok {
-            return Ok(PathMaskClipSupport::Blocked);
-        }
         Ok(
             match self.placement_clip_shape_within(placement, ClipRegion::rect(quad))? {
                 PlacementClipShape::BoxOnly => PathMaskClipSupport::Allowed,
@@ -86,7 +67,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         {
             return Ok(None);
         }
-        let max_side = self.atlas.largest_page_side().min(PATH_MASK_MAX_SIDE);
+        let max_side = self.atlas.largest_page_side();
         let Some(spec) = PathMaskSpec::of(path, max_side, self.working_space.path_mask_precision())
         else {
             return Ok(None);
@@ -95,7 +76,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             spec.key(),
             spec.format(),
             spec.extent(),
-            OptionalMaskCadence::AfterRepeat,
+            OptionalMaskCadence::Immediate,
             || spec.rasterize(),
         )? {
             OptionalMaskPlacement::Placed(slot) => slot,

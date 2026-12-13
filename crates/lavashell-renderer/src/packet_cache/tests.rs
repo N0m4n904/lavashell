@@ -271,3 +271,152 @@ fn retain_live_keeps_nodes_in_scene_tree_and_evicts_dropped_removed_nodes() -> R
     );
     Ok(())
 }
+
+#[test]
+fn retain_live_skips_liveness_checks_when_every_leaf_was_seen_and_deduplicates_hits_per_frame()
+-> Result<(), TestError> {
+    let first_packet = fill_packet(Color::WHITE)?;
+    let second_packet = fill_packet(Color::rgb(0x0010_2030))?;
+    let retained = RetainedLeaf::record(|_| {})?;
+    let surface = lavashell_test_fixtures::issued_surface_id(7)?;
+    let (first_key, second_key) = (node_key(1), node_key(2));
+    let placement = LeafPlacement { pixels_per_dp: 1.0 };
+    let mut cache = PacketCache::new();
+    {
+        let mut frame = cache.surface(surface);
+        frame.keep(
+            first_key,
+            &packet_key(&first_packet),
+            RecordedScale::Any,
+            retained.clone(),
+        );
+        frame.keep(
+            second_key,
+            &packet_key(&second_packet),
+            RecordedScale::Any,
+            retained,
+        );
+    }
+
+    let mut checks = Vec::new();
+    {
+        let mut frame = cache.surface(surface);
+        assert!(
+            frame
+                .leaf(first_key, &packet_key(&first_packet), placement)
+                .is_some()
+        );
+        assert!(
+            frame
+                .leaf(first_key, &packet_key(&first_packet), placement)
+                .is_some()
+        );
+        assert!(
+            frame
+                .leaf(second_key, &packet_key(&second_packet), placement)
+                .is_some()
+        );
+        frame.retain_live(|key| {
+            checks.push(key);
+            false
+        });
+    }
+    assert_eq!(checks, Vec::new());
+
+    {
+        let mut frame = cache.surface(surface);
+        assert!(
+            frame
+                .leaf(first_key, &packet_key(&first_packet), placement)
+                .is_some()
+        );
+        assert!(
+            frame
+                .leaf(first_key, &packet_key(&first_packet), placement)
+                .is_some()
+        );
+        frame.retain_live(|key| {
+            checks.push(key);
+            false
+        });
+    }
+    assert_eq!(checks, [second_key]);
+    assert_eq!(
+        cache
+            .surfaces
+            .get(&surface)
+            .map(|entries| entries.leaves.contains_key(&first_key)),
+        Some(true)
+    );
+    assert_eq!(
+        cache
+            .surfaces
+            .get(&surface)
+            .map(|entries| entries.leaves.contains_key(&second_key)),
+        Some(false)
+    );
+    Ok(())
+}
+
+#[test]
+fn frame_stamp_wrap_resets_stale_stamps_before_eviction() -> Result<(), TestError> {
+    let stale_packet = fill_packet(Color::WHITE)?;
+    let live_packet = fill_packet(Color::rgb(0x0010_2030))?;
+    let retained = RetainedLeaf::record(|_| {})?;
+    let surface = lavashell_test_fixtures::issued_surface_id(7)?;
+    let (stale_key, live_key) = (node_key(1), node_key(2));
+    let placement = LeafPlacement { pixels_per_dp: 1.0 };
+    let mut cache = PacketCache::new();
+    {
+        let mut frame = cache.surface(surface);
+        frame.keep(
+            stale_key,
+            &packet_key(&stale_packet),
+            RecordedScale::Any,
+            retained.clone(),
+        );
+        frame.keep(
+            live_key,
+            &packet_key(&live_packet),
+            RecordedScale::Any,
+            retained,
+        );
+    }
+    let entries = cache
+        .surfaces
+        .get_mut(&surface)
+        .ok_or(TestError::Missing("surface entries"))?;
+    entries.frame = u64::MAX;
+    if let Some(stale) = entries.leaves.get_mut(&stale_key) {
+        stale.last_seen = 1;
+    }
+    if let Some(live) = entries.leaves.get_mut(&live_key) {
+        live.last_seen = u64::MAX;
+    }
+
+    let mut checked = Vec::new();
+    {
+        let mut frame = cache.surface(surface);
+        assert_eq!(frame.frame, 1);
+        assert!(
+            frame
+                .leaf(live_key, &packet_key(&live_packet), placement)
+                .is_some()
+        );
+        frame.retain_live(|key| {
+            checked.push(key);
+            false
+        });
+    }
+    assert_eq!(checked, [stale_key]);
+    let entries = cache
+        .surfaces
+        .get(&surface)
+        .ok_or(TestError::Missing("surface entries"))?;
+    assert!(!entries.leaves.contains_key(&stale_key));
+    assert_eq!(
+        entries.leaves.get(&live_key).map(|leaf| leaf.last_seen),
+        Some(1)
+    );
+    Ok(())
+}

@@ -6,7 +6,7 @@ use crate::frame_inputs::ExternalSamplingKey;
 use crate::glyph_pages::AtlasPage;
 use crate::steps::{DrawRun, GeometryRun, ImageTexture, Shading};
 use crate::workload::WorkloadTracker;
-use coalesce::{AxisShapeRunState, AxisShapeRuns, RunKey, RunState};
+use coalesce::{AxisShapeRunState, AxisShapeRuns, RunCandidates, RunKey, RunState};
 use drawn_pixels::{
     CellSide, DrawnPixels, PassPixelBoxes, PixelBox, RunQueryBounds, finest_cell_side,
 };
@@ -80,7 +80,7 @@ pub(super) struct PassPieces<Sampling> {
     drawn_pixels: DrawnPixels,
     planned: Vec<PlannedRun<Sampling>>,
     open_runs: OpenRunPool<Sampling>,
-    runs_by_key: HashMap<RunKey<Sampling>, Vec<usize>, FastHashBuilder>,
+    runs_by_key: HashMap<RunKey<Sampling>, RunCandidates, FastHashBuilder>,
     axis_shape_runs: AxisShapeRuns,
 }
 
@@ -104,7 +104,7 @@ struct RunPlanner<'pass, Sampling> {
     dual_source: DualSource,
     runs: &'pass mut Vec<PlannedRun<Sampling>>,
     open_runs: &'pass mut OpenRunPool<Sampling>,
-    runs_by_key: &'pass mut HashMap<RunKey<Sampling>, Vec<usize>, FastHashBuilder>,
+    runs_by_key: &'pass mut HashMap<RunKey<Sampling>, RunCandidates, FastHashBuilder>,
     axis_shape_runs: &'pass mut AxisShapeRuns,
     drawn: &'pass mut DrawnPixels,
 }
@@ -199,11 +199,10 @@ impl<Sampling: ExternalSamplingKey> PassPieces<Sampling> {
         } = self;
         drawn_boxes.clear();
         for item in items.iter() {
-            let rects = match item {
-                PassItem::Piece { piece, .. } => piece.drawn.as_slice(),
-                PassItem::Closed(_) => &[],
-            };
-            drawn_boxes.push_rects(rects, extent);
+            match item {
+                PassItem::Piece { piece, .. } => drawn_boxes.push_drawn(&piece.drawn, extent),
+                PassItem::Closed(_) => drawn_boxes.push_empty(),
+            }
         }
         let mut planner = RunPlanner {
             extent,
@@ -238,7 +237,6 @@ impl<Sampling: ExternalSamplingKey> PassPieces<Sampling> {
                     if let Some(workload) = routing.workload.as_deref_mut() {
                         record_run_workload(
                             workload,
-                            extent,
                             route,
                             &shading,
                             run.state.promoted_to_axis(),
@@ -283,9 +281,9 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
         };
         let group = self.partition.group_of(piece.needs);
         let shading = piece.source.shading(group);
-        let workload_piece =
-            self.workload
-                .track(route, &piece.source, piece.needs, &piece.drawn, shading);
+        let workload_piece = self
+            .workload
+            .track(route, &piece.source, piece.needs, boxes, shading);
         let reads_destination = route.reads_destination();
         let at = if reads_destination {
             let key = RunKey {
@@ -302,12 +300,9 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
         } else if let Some(incoming) =
             AxisShapeRunState::from_piece(&piece.source, group, piece.needs)
         {
-            if let Some((at, merged)) = self.joinable_axis_shape_run(route, incoming, boxes)? {
+            if let Some((at, shape)) = self.joinable_axis_shape_run(route, incoming, boxes)? {
                 if let Some(PlannedRun::Open(run)) = self.runs.get_mut(at) {
-                    run.state = RunState::AxisShape {
-                        route,
-                        shape: merged,
-                    };
+                    run.state = RunState::AxisShape { route, shape };
                 }
                 at
             } else {
@@ -385,20 +380,24 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
         key: &RunKey<Sampling>,
         boxes: &[PixelBox],
     ) -> Result<Option<usize>, GpuDrawError> {
-        let Some(search) =
-            (self.runs_by_key.get(key)).and_then(|candidates| self.candidate_search(candidates))
-        else {
+        let Some(candidates) = self.runs_by_key.get(key) else {
             return Ok(None);
         };
-        let bounds = match search {
-            CandidateSearch::Direct(only) => return Ok(Some(only)),
-            CandidateSearch::Bounded(bounds) => bounds,
+        if let &RunCandidates::One(only) = candidates {
+            if only + 1 == self.runs.len() {
+                return Ok(Some(only));
+            }
+            let bounds = RunQueryBounds::between(only, only);
+            return Ok(self.last_run_over(boxes, bounds)?.is_none().then_some(only));
+        }
+        let bounds = match self.candidate_search(candidates.as_slice()) {
+            Some(CandidateSearch::Direct(only)) => return Ok(Some(only)),
+            Some(CandidateSearch::Bounded(bounds)) => bounds,
+            None => return Ok(None),
         };
         let min_index = self.last_run_over(boxes, bounds)?.unwrap_or(0);
-        Ok(self.runs_by_key.get(key).and_then(|candidates| {
-            let at = candidates.partition_point(|&idx| idx < min_index);
-            candidates.get(at).copied()
-        }))
+        Ok((self.runs_by_key.get(key))
+            .and_then(|candidates| candidates.first_at_or_after(min_index)))
     }
 
     fn joinable_axis_shape_run(
@@ -465,7 +464,7 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
         let indexable = (!key.route.reads_destination()).then(|| key.clone());
         let at = self.push_open(RunState::Exact(key), batch);
         if let Some(key) = indexable {
-            self.runs_by_key.entry(key).or_default().push(at);
+            RunCandidates::record_in(self.runs_by_key, key, at);
         }
         at
     }

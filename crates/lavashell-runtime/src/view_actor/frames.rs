@@ -309,7 +309,6 @@ impl<P: RenderedPlatform> ViewActor<P> {
         surface.drawing = Some(DrawingFrame {
             start,
             compose_duration,
-            render_started_at,
             panel,
             observed: false,
         });
@@ -331,11 +330,12 @@ impl<P: RenderedPlatform> ViewActor<P> {
             contents,
             next_change,
             cpu_time,
+            work_duration,
         } = rendered;
         let outcome = drawn.outcome;
         let finished = (self.surfaces).rendered(id, scaled_viewport, contents, time, outcome);
         if let Some(finished) = finished {
-            self.report_frame(id, drawn, &finished, cpu_time);
+            self.report_frame(id, drawn, &finished, cpu_time, work_duration);
         }
         self.schedule(SchedulerInput::Published {
             surface: id,
@@ -355,6 +355,7 @@ impl<P: RenderedPlatform> ViewActor<P> {
         drawn: Drawn,
         finished: &FinishedDrawing,
         render_cpu: Result<Duration, ThreadCpuClockError>,
+        render_work: Duration,
     ) {
         let Some((surface, view)) = self.surfaces.open_surface_and_view(id) else {
             return;
@@ -382,7 +383,8 @@ impl<P: RenderedPlatform> ViewActor<P> {
         view.record_presentation(start.timing.presentation);
         let observed = self.clock.now();
         if let Some(hints) = &mut self.frame_work_hints {
-            hints.report_work(finished.work_duration(observed));
+            hints.report_compose_work(finished.compose_duration);
+            hints.report_render_work(render_work);
         }
         if let Some(observer) = &mut self.observers.frame_report
             && let Some(view_cpu) = start.view_cpu

@@ -4,6 +4,7 @@ mod lists;
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::packing::axis_rrect::{AxisRrectGeometry, Containment};
+use crate::packing::drawn_quads::DrawnQuads;
 use crate::packing::needs::PieceNeeds;
 use crate::packing::{Packing, entry_count};
 use lavashell_draw::{ClipOutline, ClipSide, ClipStack, DrawError, PixelRect, Placement};
@@ -85,16 +86,16 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         clip: ClipStack,
         quad: PixelRect,
         axis_shape: Option<AxisRrectGeometry>,
-        rects: &[PixelRect],
+        drawn: &DrawnQuads,
     ) -> Result<PieceNeeds, GpuDrawError> {
         let evaluate = |lists: Option<&ClipLists>| -> Result<PieceNeeds, GpuDrawError> {
             let coarse =
                 clip_region_needs(lists, clip, ClipRegion::with_axis_shape(quad, axis_shape))?;
-            if coarse == PieceNeeds::default() || axis_shape.is_some() || rects.len() <= 1 {
+            if coarse == PieceNeeds::default() || axis_shape.is_some() || drawn.len() <= 1 {
                 return Ok(coarse);
             }
             let mut refined = PieceNeeds::default();
-            for &rect in rects {
+            for rect in drawn.iter() {
                 refined = refined.and(clip_region_needs(lists, clip, ClipRegion::rect(rect))?);
             }
             Ok(refined)

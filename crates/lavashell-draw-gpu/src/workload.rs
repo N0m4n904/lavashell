@@ -34,8 +34,12 @@ fn pixels_in(range: &PixelRange) -> u64 {
 
 impl WorkloadTracker {
     pub fn count_drawn(&mut self, shading: DrawnShading, drawn: Option<&PixelRange>) {
+        self.count_drawn_pixels(shading, drawn.map_or(0, pixels_in));
+    }
+
+    pub fn count_drawn_pixels(&mut self, shading: DrawnShading, drawn_pixels: u64) {
         let pixels = &mut self.pixels[shading.needs];
-        *pixels = pixels.saturating_add(drawn.map_or(0, pixels_in));
+        *pixels = pixels.saturating_add(drawn_pixels);
         self.drawn.extend([shading]);
     }
 

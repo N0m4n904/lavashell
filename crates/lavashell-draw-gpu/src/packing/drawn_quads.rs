@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::outlines::encloses;
 use lavashell_draw::{PixelRect, Placement};
+use std::sync::Arc;
 
 const INLINE_QUADS: usize = 4;
 
@@ -31,13 +33,46 @@ pub(super) enum DrawnQuads {
     },
     Many {
         bounds: PixelRect,
-        quads: Box<[PixelRect]>,
+        quads: Arc<[PixelRect]>,
+        placement: Placement,
+        all_non_empty: bool,
     },
+}
+
+pub(super) struct DrawnQuadsIter<'a> {
+    quads: &'a [PixelRect],
+    index: usize,
+    placement: Placement,
+}
+
+impl Iterator for DrawnQuadsIter<'_> {
+    type Item = PixelRect;
+
+    fn next(&mut self) -> Option<PixelRect> {
+        let rect = *self.quads.get(self.index)?;
+        self.index += 1;
+        Some(if self.placement.offset() == [0, 0] {
+            rect
+        } else {
+            self.placement.device_rect(rect)
+        })
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        let remaining = self.quads.len().saturating_sub(self.index);
+        (remaining, Some(remaining))
+    }
+}
+
+impl ExactSizeIterator for DrawnQuadsIter<'_> {}
+
+fn is_non_empty(rect: &PixelRect) -> bool {
+    rect.min_x() < rect.max_x() && rect.min_y() < rect.max_y()
 }
 
 impl PartialEq for DrawnQuads {
     fn eq(&self, other: &Self) -> bool {
-        self.as_slice() == other.as_slice()
+        self.len() == other.len() && self.iter().eq(other.iter())
     }
 }
 
@@ -60,11 +95,32 @@ impl DrawnQuads {
             },
             [first, ref rest @ ..] => {
                 let bounds = rest.iter().copied().fold(first, PixelRect::union);
+                let all_non_empty = is_non_empty(&first) && rest.iter().all(is_non_empty);
                 Self::Many {
                     bounds,
-                    quads: Box::from(quads),
+                    quads: Arc::from(quads),
+                    placement: Placement::ROOT,
+                    all_non_empty,
                 }
             }
+        }
+    }
+
+    pub(super) fn len(&self) -> usize {
+        match self {
+            Self::Empty => 0,
+            Self::One(_) => 1,
+            Self::Few { len, .. } => len.get(),
+            Self::Many { quads, .. } => quads.len(),
+        }
+    }
+
+    pub(super) fn all_non_empty(&self) -> bool {
+        match self {
+            Self::Empty => true,
+            Self::One(rect) => is_non_empty(rect),
+            Self::Few { len, quads } => quads[..len.get()].iter().all(is_non_empty),
+            Self::Many { all_non_empty, .. } => *all_non_empty,
         }
     }
 
@@ -81,25 +137,41 @@ impl DrawnQuads {
         }
     }
 
-    pub(super) fn as_slice(&self) -> &[PixelRect] {
+    pub(super) fn iter(&self) -> DrawnQuadsIter<'_> {
         match self {
-            Self::Empty => &[],
-            Self::One(rect) => std::slice::from_ref(rect),
-            Self::Few { len, quads } => &quads[..len.get()],
-            Self::Many { quads, .. } => quads,
+            Self::Empty => DrawnQuadsIter {
+                quads: &[],
+                index: 0,
+                placement: Placement::ROOT,
+            },
+            Self::One(rect) => DrawnQuadsIter {
+                quads: std::slice::from_ref(rect),
+                index: 0,
+                placement: Placement::ROOT,
+            },
+            Self::Few { len, quads } => DrawnQuadsIter {
+                quads: &quads[..len.get()],
+                index: 0,
+                placement: Placement::ROOT,
+            },
+            Self::Many {
+                quads, placement, ..
+            } => DrawnQuadsIter {
+                quads,
+                index: 0,
+                placement: *placement,
+            },
         }
     }
 
-    pub(super) fn placed_by(&self, placement: Placement) -> Self {
-        let clip_bounds = placement.clip().and_then(|clip| clip.bounds());
-        match (self, clip_bounds) {
-            (Self::Empty, _) => Self::Empty,
-            (Self::One(rect), None) => Self::One(placement.device_rect(*rect)),
-            (Self::One(rect), Some(clip)) => placement
-                .device_rect(*rect)
-                .intersect(clip)
-                .map_or(Self::Empty, Self::One),
-            (Self::Few { len, quads }, None) => {
+    pub(super) fn translated_by(&self, placement: Placement) -> Self {
+        if placement.offset() == [0, 0] {
+            return self.clone();
+        }
+        match self {
+            Self::Empty => Self::Empty,
+            Self::One(rect) => Self::One(placement.device_rect(*rect)),
+            Self::Few { len, quads } => {
                 let mut placed = [placement.device_rect(quads[0]); INLINE_QUADS];
                 for index in 1..len.get() {
                     placed[index] = placement.device_rect(quads[index]);
@@ -109,24 +181,68 @@ impl DrawnQuads {
                     quads: placed,
                 }
             }
-            (Self::Few { len, quads }, Some(clip)) => quads[..len.get()]
+            Self::Many {
+                bounds,
+                quads,
+                placement: existing,
+                all_non_empty,
+            } => {
+                if existing.offset() == [0, 0] {
+                    Self::Many {
+                        bounds: placement.device_rect(*bounds),
+                        quads: Arc::clone(quads),
+                        placement,
+                        all_non_empty: *all_non_empty,
+                    }
+                } else {
+                    Self::Many {
+                        bounds: placement.device_rect(*bounds),
+                        quads: self
+                            .iter()
+                            .map(|quad| placement.device_rect(quad))
+                            .collect(),
+                        placement: Placement::ROOT,
+                        all_non_empty: *all_non_empty,
+                    }
+                }
+            }
+        }
+    }
+
+    pub(super) fn placed_by(&self, placement: Placement) -> Self {
+        let Some(clip) = placement.clip().and_then(|clip| clip.bounds()) else {
+            return self.translated_by(placement);
+        };
+        match self {
+            Self::Empty => Self::Empty,
+            Self::One(rect) => placement
+                .device_rect(*rect)
+                .intersect(clip)
+                .map_or(Self::Empty, Self::One),
+            Self::Few { len, quads } => quads[..len.get()]
                 .iter()
                 .filter_map(|&quad| placement.device_rect(quad).intersect(clip))
                 .collect(),
-            (Self::Many { bounds, quads }, None) => Self::Many {
-                bounds: placement.device_rect(*bounds),
-                quads: quads
-                    .iter()
-                    .map(|&quad| placement.device_rect(quad))
-                    .collect(),
-            },
-            (Self::Many { bounds, quads }, Some(clip)) => {
-                if placement.device_rect(*bounds).intersect(clip).is_none() {
+            Self::Many {
+                bounds,
+                quads,
+                placement: existing,
+                all_non_empty,
+            } => {
+                let placed_bounds = placement.device_rect(*bounds);
+                if placed_bounds.intersect(clip).is_none() {
                     return Self::Empty;
                 }
-                quads
-                    .iter()
-                    .filter_map(|&quad| placement.device_rect(quad).intersect(clip))
+                if *all_non_empty && encloses(clip, placed_bounds) && existing.offset() == [0, 0] {
+                    return Self::Many {
+                        bounds: placed_bounds,
+                        quads: Arc::clone(quads),
+                        placement,
+                        all_non_empty: true,
+                    };
+                }
+                self.iter()
+                    .filter_map(|quad| placement.device_rect(quad).intersect(clip))
                     .collect()
             }
         }
@@ -163,15 +279,21 @@ impl FromIterator<PixelRect> for DrawnQuads {
         let mut bounds = [first, second, third, fourth]
             .into_iter()
             .fold(fifth, PixelRect::union);
+        let mut all_non_empty = [first, second, third, fourth, fifth]
+            .iter()
+            .all(is_non_empty);
         let mut collected = Vec::with_capacity(INLINE_QUADS + 1 + iter.size_hint().0);
         collected.extend([first, second, third, fourth, fifth]);
         for quad in iter {
             bounds = bounds.union(quad);
+            all_non_empty &= is_non_empty(&quad);
             collected.push(quad);
         }
         Self::Many {
             bounds,
-            quads: collected.into_boxed_slice(),
+            quads: Arc::from(collected),
+            placement: Placement::ROOT,
+            all_non_empty,
         }
     }
 }
@@ -248,7 +370,7 @@ mod tests {
             let from_slice = DrawnQuads::from_slice(slice);
             let from_iter: DrawnQuads = slice.iter().copied().collect();
             assert_eq!(from_slice, from_iter);
-            assert_eq!(from_slice.as_slice(), slice);
+            assert_eq!(from_slice.iter().collect::<Vec<_>>(), slice);
             let expected_bounds = slice.iter().copied().reduce(PixelRect::union);
             assert_eq!(from_slice.bounds(), expected_bounds);
             assert_eq!(from_iter.bounds(), expected_bounds);
@@ -306,7 +428,7 @@ mod tests {
             for placement in placements {
                 let placed = source.placed_by(placement);
                 let expected = reference_placed(&quads[..len], placement);
-                assert_eq!(placed.as_slice(), expected.as_slice());
+                assert_eq!(placed.iter().collect::<Vec<_>>(), expected);
                 assert_eq!(
                     placed.bounds(),
                     expected.iter().copied().reduce(PixelRect::union)
@@ -318,13 +440,13 @@ mod tests {
         let source = DrawnQuads::from_slice(&degenerate);
         let unclipped = placement_for([4, 6], None)?;
         assert_eq!(
-            source.placed_by(unclipped).as_slice(),
-            reference_placed(&degenerate, unclipped).as_slice()
+            source.placed_by(unclipped).iter().collect::<Vec<_>>(),
+            reference_placed(&degenerate, unclipped)
         );
         let clipped = placement_for([4, 6], Some(rect(0.0, 0.0, 100.0, 100.0)?))?;
         assert_eq!(
-            source.placed_by(clipped).as_slice(),
-            reference_placed(&degenerate, clipped).as_slice()
+            source.placed_by(clipped).iter().collect::<Vec<_>>(),
+            reference_placed(&degenerate, clipped)
         );
         assert!(matches!(source.placed_by(clipped), DrawnQuads::One(_)));
         Ok(())

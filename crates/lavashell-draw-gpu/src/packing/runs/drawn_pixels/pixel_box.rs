@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::packing::drawn_quads::DrawnQuads;
 use lavashell_draw::{PixelExtent, PixelRange, PixelRect};
 use std::ops::Range;
 
@@ -55,9 +56,13 @@ impl PassPixelBoxes {
         self.ends.clear();
     }
 
-    pub(in super::super) fn push_rects(&mut self, rects: &[PixelRect], extent: PixelExtent) {
+    pub(in super::super) fn push_drawn(&mut self, drawn: &DrawnQuads, extent: PixelExtent) {
         self.boxes
-            .extend((rects.iter()).filter_map(|&rect| PixelBox::from_rect(rect, extent)));
+            .extend((drawn.iter()).filter_map(|rect| PixelBox::from_rect(rect, extent)));
+        self.ends.push(self.boxes.len());
+    }
+
+    pub(in super::super) fn push_empty(&mut self) {
         self.ends.push(self.boxes.len());
     }
 
@@ -92,7 +97,7 @@ impl PixelBox {
         width.max(height)
     }
 
-    pub(super) fn pixel_count(self) -> u64 {
+    pub(in super::super) fn pixel_count(self) -> u64 {
         u64::from(self.right.saturating_sub(self.left))
             * u64::from(self.bottom.saturating_sub(self.top))
     }

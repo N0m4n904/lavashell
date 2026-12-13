@@ -3,8 +3,24 @@ use lavashell_error_chain::message_chain;
 use lavashell_platform::{
     FrameWorkHintSession, FrameWorkHintSessionOpen, FrameWorkHints, FrameWorkThread,
 };
+use std::fmt;
 use std::sync::Arc;
 use std::time::Duration;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FrameWorkStage {
+    Compose,
+    Render,
+}
+
+impl fmt::Display for FrameWorkStage {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Compose => formatter.write_str("compose"),
+            Self::Render => formatter.write_str("render"),
+        }
+    }
+}
 
 enum SessionState {
     Pending,
@@ -16,24 +32,64 @@ enum SessionState {
 }
 
 pub(crate) struct FrameWorkHintTracker {
+    stage: FrameWorkStage,
     hints: Arc<dyn FrameWorkHints>,
     threads: Vec<FrameWorkThread>,
     state: SessionState,
 }
 
+pub(crate) struct FrameWorkHintSessions {
+    compose: FrameWorkHintTracker,
+    render: FrameWorkHintTracker,
+}
+
+impl FrameWorkHintSessions {
+    pub(crate) fn new(
+        hints: Arc<dyn FrameWorkHints>,
+        compose_threads: Vec<FrameWorkThread>,
+        render_threads: Vec<FrameWorkThread>,
+    ) -> Self {
+        Self {
+            compose: FrameWorkHintTracker::new(
+                FrameWorkStage::Compose,
+                Arc::clone(&hints),
+                compose_threads,
+            ),
+            render: FrameWorkHintTracker::new(FrameWorkStage::Render, hints, render_threads),
+        }
+    }
+
+    pub(crate) fn set_target(&mut self, target: Duration) {
+        self.compose.set_target(target);
+        self.render.set_target(target);
+    }
+
+    pub(crate) fn report_compose_work(&mut self, actual: Duration) {
+        self.compose.report_work(actual);
+    }
+
+    pub(crate) fn report_render_work(&mut self, actual: Duration) {
+        self.render.report_work(actual);
+    }
+}
+
 impl FrameWorkHintTracker {
-    pub(crate) fn new(hints: Arc<dyn FrameWorkHints>, mut threads: Vec<FrameWorkThread>) -> Self {
+    pub(crate) fn new(
+        stage: FrameWorkStage,
+        hints: Arc<dyn FrameWorkHints>,
+        mut threads: Vec<FrameWorkThread>,
+    ) -> Self {
         threads.sort();
         threads.dedup();
-        let state = if threads.is_empty() {
-            SessionState::Disabled
-        } else {
-            SessionState::Pending
-        };
         Self {
+            stage,
             hints,
+            state: if threads.is_empty() {
+                SessionState::Disabled
+            } else {
+                SessionState::Pending
+            },
             threads,
-            state,
         }
     }
 
@@ -44,15 +100,24 @@ impl FrameWorkHintTracker {
         match &mut self.state {
             SessionState::Pending => match self.hints.open_session(&self.threads, target) {
                 Ok(FrameWorkHintSessionOpen::Opened(session)) => {
+                    log::info!(
+                        "opened frame work hint session: stage={} threads={} target={target:?}",
+                        self.stage,
+                        self.threads.len()
+                    );
                     self.state = SessionState::Active { session, target };
                 }
                 Ok(FrameWorkHintSessionOpen::Unavailable(reason)) => {
-                    log::debug!("frame work hints unavailable: {reason}");
+                    log::info!(
+                        "frame work hints unavailable: {reason} (stage={})",
+                        self.stage
+                    );
                     self.state = SessionState::Disabled;
                 }
                 Err(error) => {
                     log::warn!(
-                        "failed to open frame work hint session: {}",
+                        "failed to open {} frame work hint session: {}",
+                        self.stage,
                         message_chain(error)
                     );
                     self.state = SessionState::Disabled;
@@ -65,7 +130,8 @@ impl FrameWorkHintTracker {
                 Ok(()) => *current = target,
                 Err(error) => {
                     log::warn!(
-                        "failed to update frame work hint target: {}",
+                        "failed to update {} frame work hint target: {}",
+                        self.stage,
                         message_chain(error)
                     );
                     self.state = SessionState::Disabled;
@@ -83,7 +149,8 @@ impl FrameWorkHintTracker {
             && let Err(error) = session.report_actual_work_duration(actual)
         {
             log::warn!(
-                "failed to report frame work duration: {}",
+                "failed to report {} frame work duration: {}",
+                self.stage,
                 message_chain(error)
             );
             self.state = SessionState::Disabled;
@@ -102,8 +169,8 @@ mod tests {
     #[derive(Default)]
     struct Recorded {
         opened: Vec<(Vec<FrameWorkThread>, Duration)>,
-        targets: Vec<Duration>,
-        reported: Vec<Duration>,
+        targets: Vec<(usize, Duration)>,
+        reported: Vec<(usize, Duration)>,
         closed: usize,
     }
 
@@ -114,6 +181,7 @@ mod tests {
     }
 
     struct StubSession {
+        index: usize,
         recorded: Arc<Mutex<Recorded>>,
         fail_report: bool,
     }
@@ -126,7 +194,7 @@ mod tests {
             let Ok(mut recorded) = self.recorded.lock() else {
                 return Err(FrameWorkHintError::System(io::Error::other("poisoned")));
             };
-            recorded.targets.push(target_work_duration);
+            recorded.targets.push((self.index, target_work_duration));
             Ok(())
         }
 
@@ -142,7 +210,7 @@ mod tests {
             let Ok(mut recorded) = self.recorded.lock() else {
                 return Err(FrameWorkHintError::System(io::Error::other("poisoned")));
             };
-            recorded.reported.push(actual_work_duration);
+            recorded.reported.push((self.index, actual_work_duration));
             Ok(())
         }
     }
@@ -171,10 +239,12 @@ mod tests {
             let Ok(mut recorded) = self.recorded.lock() else {
                 return Err(FrameWorkHintError::System(io::Error::other("poisoned")));
             };
+            let index = recorded.opened.len();
             recorded
                 .opened
                 .push((threads.to_vec(), target_work_duration));
             Ok(FrameWorkHintSessionOpen::Opened(Box::new(StubSession {
+                index,
                 recorded: Arc::clone(&self.recorded),
                 fail_report: self.fail_report,
             })))
@@ -195,7 +265,11 @@ mod tests {
             fail_report: false,
         });
         let (view, builder, renderer) = (thread(30)?, thread(20)?, thread(10)?);
-        let mut tracker = FrameWorkHintTracker::new(hints, vec![view, builder, renderer, view]);
+        let mut tracker = FrameWorkHintTracker::new(
+            FrameWorkStage::Compose,
+            hints,
+            vec![view, builder, renderer, view],
+        );
 
         let hz60 = Duration::from_nanos(16_666_667);
         let hz120 = Duration::from_nanos(8_333_333);
@@ -210,12 +284,54 @@ mod tests {
             .lock()
             .map_err(|_poisoned| TestError::Missing("recorded lock"))?;
         assert_eq!(recorded.opened, vec![(vec![renderer, builder, view], hz60)]);
-        assert_eq!(recorded.targets, vec![hz120]);
+        assert_eq!(recorded.targets, vec![(0, hz120)]);
         assert_eq!(
             recorded.reported,
-            vec![Duration::from_millis(5), Duration::from_millis(3)]
+            vec![(0, Duration::from_millis(5)), (0, Duration::from_millis(3))]
         );
         assert_eq!(recorded.closed, 1);
+        Ok(())
+    }
+
+    #[test]
+    fn sessions_track_compose_and_render_stages_independently() -> Result<(), TestError> {
+        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let hints = Arc::new(StubHints {
+            recorded: Arc::clone(&recorded),
+            unavailable: None,
+            fail_report: false,
+        });
+        let (view, builder, renderer) = (thread(30)?, thread(20)?, thread(10)?);
+        let mut sessions =
+            FrameWorkHintSessions::new(hints, vec![view, builder, view], vec![renderer]);
+
+        let hz90 = Duration::from_nanos(11_111_111);
+        let hz120 = Duration::from_nanos(8_333_333);
+        sessions.set_target(hz90);
+        sessions.report_compose_work(Duration::from_millis(3));
+        sessions.report_render_work(Duration::from_millis(6));
+        sessions.set_target(hz120);
+        sessions.report_compose_work(Duration::ZERO);
+        sessions.report_render_work(Duration::from_millis(4));
+        drop(sessions);
+
+        let recorded = recorded
+            .lock()
+            .map_err(|_poisoned| TestError::Missing("recorded lock"))?;
+        assert_eq!(
+            recorded.opened,
+            vec![(vec![builder, view], hz90), (vec![renderer], hz90)]
+        );
+        assert_eq!(recorded.targets, vec![(0, hz120), (1, hz120)]);
+        assert_eq!(
+            recorded.reported,
+            vec![
+                (0, Duration::from_millis(3)),
+                (1, Duration::from_millis(6)),
+                (1, Duration::from_millis(4)),
+            ]
+        );
+        assert_eq!(recorded.closed, 2);
         Ok(())
     }
 
@@ -227,7 +343,8 @@ mod tests {
             unavailable: Some(FrameWorkHintUnavailable::UnsupportedApi),
             fail_report: false,
         });
-        let mut tracker = FrameWorkHintTracker::new(unavailable_hints, vec![thread(1)?]);
+        let mut tracker =
+            FrameWorkHintTracker::new(FrameWorkStage::Compose, unavailable_hints, vec![thread(1)?]);
         tracker.set_target(Duration::from_millis(16));
         tracker.report_work(Duration::from_millis(4));
 
@@ -236,7 +353,8 @@ mod tests {
             unavailable: None,
             fail_report: true,
         });
-        let mut tracker = FrameWorkHintTracker::new(failing_hints, vec![thread(2)?]);
+        let mut tracker =
+            FrameWorkHintTracker::new(FrameWorkStage::Render, failing_hints, vec![thread(2)?]);
         tracker.set_target(Duration::from_millis(16));
         tracker.report_work(Duration::from_millis(4));
         tracker.set_target(Duration::from_millis(8));
@@ -246,8 +364,8 @@ mod tests {
             .lock()
             .map_err(|_poisoned| TestError::Missing("recorded lock"))?;
         assert_eq!(recorded.opened.len(), 1);
-        assert_eq!(recorded.targets, [Duration::ZERO; 0]);
-        assert_eq!(recorded.reported, [Duration::ZERO; 0]);
+        assert_eq!(recorded.targets, [(0, Duration::ZERO); 0]);
+        assert_eq!(recorded.reported, [(0, Duration::ZERO); 0]);
         assert_eq!(recorded.closed, 1);
         Ok(())
     }

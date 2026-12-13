@@ -71,7 +71,7 @@ fn rendered(
     let surface = window_surface()?;
     let scaled_viewport = (views.actor.surfaces.records().open_scaled_viewport(surface))
         .ok_or(TestError::Missing("the scaled viewport of the window"))?;
-    let rendered = Rendered {
+    let rendered = Box::new(Rendered {
         surface,
         time,
         scaled_viewport,
@@ -79,10 +79,9 @@ fn rendered(
         contents: SurfaceContents::Current,
         next_change: None,
         cpu_time,
-    };
-    Ok(ViewInput::Renderer(RendererOutput::Rendered(Box::new(
-        rendered,
-    ))))
+        work_duration: Duration::ZERO,
+    });
+    Ok(ViewInput::Renderer(RendererOutput::Rendered(rendered)))
 }
 
 #[test]

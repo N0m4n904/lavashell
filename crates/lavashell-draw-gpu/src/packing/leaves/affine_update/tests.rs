@@ -173,7 +173,7 @@ fn direct_affine_update_hits_for_rotated_solid_paths_and_declines_curved_clip_or
 
     let first_draft = build_rotating_scene(&mut session, extent, &leaf, scale, 0.3, 0.0, None)?;
     let first_plan = planner.plan(first_draft.finish_borrowed())?;
-    pack_plan_frames(&mut packer, &first_plan, 2, true)?;
+    pack_plan_frames(&mut packer, &first_plan, 1, true)?;
     let initial_packed = resident_packed(&packer, &leaf)?;
 
     let rotated_draft = build_rotating_scene(&mut session, extent, &leaf, scale, 1.15, 1.4, None)?;
@@ -184,7 +184,7 @@ fn direct_affine_update_hits_for_rotated_solid_paths_and_declines_curved_clip_or
 
     let mut fresh_surface = SurfacePacker::new(SIDE)?;
     let fresh_plan = FramePlanner::default().plan(rotated_scene)?;
-    pack_plan_frames(&mut fresh_surface, &fresh_plan, 2, true)?;
+    pack_plan_frames(&mut fresh_surface, &fresh_plan, 1, true)?;
     let fresh_leaf = resident_packed(&fresh_surface, &leaf)?;
     assert_eq!(header.as_slice(), fresh_leaf.range.header.as_slice());
     assert!(updated.range.image().eq(fresh_leaf.range.image()));
@@ -250,11 +250,8 @@ fn rotating_retained_path_leaf_keeps_blocks_and_matches_fresh_pack()
         let plan = planner.plan(scene)?;
         packer.pack_plan(&plan, &NoExternalImages, OutputHeadroom::Unbounded, true)?;
 
-        let expected_uploads = if step == 1 { 2 } else { 0 };
+        let expected_uploads = if step == 0 { 2 } else { 0 };
         assert_eq!(packer.frame.mask_uploads.len(), expected_uploads);
-        if step == 0 {
-            continue;
-        }
 
         let resident = packer
             .space
@@ -274,7 +271,7 @@ fn rotating_retained_path_leaf_keeps_blocks_and_matches_fresh_pack()
 
         let mut fresh_packer = SurfacePacker::new(SIDE)?;
         let fresh_plan = FramePlanner::default().plan(scene)?;
-        pack_plan_frames(&mut fresh_packer, &fresh_plan, 2, true)?;
+        pack_plan_frames(&mut fresh_packer, &fresh_plan, 1, true)?;
         let fresh_resident = fresh_packer
             .space
             .leaf(&key)
@@ -339,7 +336,7 @@ fn rotating_retained_path_leaf_rolls_back_uncommitted_updates_and_handles_curved
         &mut session,
         &leaf,
         (0.4, 0.2, None),
-        2,
+        1,
         true,
     )?;
     let committed_before_rollback = resident_packed(&packer, &leaf)?;
@@ -399,7 +396,7 @@ fn rotating_retained_path_leaf_rolls_back_uncommitted_updates_and_handles_curved
         &mut session,
         &leaf,
         (1.7, 0.0, None),
-        2,
+        1,
         true,
     )?;
     let restored_resident = packer

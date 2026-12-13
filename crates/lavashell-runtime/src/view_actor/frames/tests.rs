@@ -96,7 +96,6 @@ fn an_overlapping_composed_frame_preserves_drawing_stats_and_observes_once() -> 
             panel_frames: PanelFrames::Drawn,
         },
         compose_duration: Duration::from_millis(2),
-        render_started_at: Duration::from_millis(2),
         panel: None,
         observed: false,
     });
@@ -129,7 +128,7 @@ fn an_overlapping_composed_frame_preserves_drawing_stats_and_observes_once() -> 
 }
 
 #[test]
-fn overlapped_work_duration_excludes_idle_park_wait_before_render() -> TestResult {
+fn compose_duration_freezes_at_finish_compose_and_excludes_wait_before_render() -> TestResult {
     let scaled_viewport = sample_scaled_viewport()?;
     let second = FrameTime {
         sequence: 2,
@@ -144,6 +143,7 @@ fn overlapped_work_duration_excludes_idle_park_wait_before_render() -> TestResul
         scaled_viewport,
         panel_frames: PanelFrames::Drawn,
     });
+    surface.finish_compose(Some(FrameSequence(1)), Duration::from_millis(13));
     surface.finish_compose(Some(FrameSequence(2)), Duration::from_millis(16));
     let render_started_at = Duration::from_millis(20);
     let (start, compose_duration) = surface.take_for_render(
@@ -153,11 +153,9 @@ fn overlapped_work_duration_excludes_idle_park_wait_before_render() -> TestResul
         ViewStats::default(),
         render_started_at,
     );
-    assert_eq!(compose_duration, Duration::from_millis(5));
     surface.drawing = Some(DrawingFrame {
         start,
         compose_duration,
-        render_started_at,
         panel: None,
         observed: false,
     });
@@ -165,9 +163,28 @@ fn overlapped_work_duration_excludes_idle_park_wait_before_render() -> TestResul
         .finish_drawing(scaled_viewport, SurfaceContents::Current, second)
         .ok_or(TestError::Missing("finished second frame"))?;
     assert!(panel.is_none());
-    assert_eq!(
-        finished.work_duration(Duration::from_millis(24)),
-        Duration::from_millis(9)
+    assert_eq!(finished.compose_duration, Duration::from_millis(5));
+
+    let third = FrameTime {
+        sequence: 3,
+        ..FrameTime::default()
+    };
+    surface.composed = Some(FrameStart {
+        compose_work: ComposeWork::Pending(Duration::from_millis(11)),
+        view_cpu: Some(Ok(Duration::from_millis(4))),
+        view_stats: ViewStats::default(),
+        timing: third,
+        scaled_viewport,
+        panel_frames: PanelFrames::Drawn,
+    });
+    let (pending_start, pending_compose_duration) = surface.take_for_render(
+        third,
+        scaled_viewport,
+        PanelFrames::Drawn,
+        ViewStats::default(),
+        render_started_at,
     );
+    assert_eq!(pending_start.timing.sequence, 3);
+    assert_eq!(pending_compose_duration, Duration::from_millis(9));
     Ok(())
 }

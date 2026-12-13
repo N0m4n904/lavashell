@@ -5,23 +5,23 @@ use super::geometry::OpPiece;
 use super::leaf_inputs::LeafInput;
 use super::outlines::{ClipRegion, PlacementClipShape};
 use super::path_mask::PathMaskClipSupport;
-use super::range::{HEADER_RECORDS, RangePack, stage_word_slice};
+use super::range::{HEADER_RECORDS, RangePack};
 use super::{Packing, RangeId};
 use crate::error::{CountedValue, GpuDrawError};
 use crate::frame_inputs::ExternalSamplingKey;
-use crate::instance_space::{InstanceSpace, LeafHeaderRecords, LeafKey, ResidentLeaf};
+use crate::instance_space::{InstanceSpace, LeafKey};
 use lavashell_draw::{
-    ExecutionPlan, FramesInFlight, LoweringIdentity, PixelRect, Placement, PlannedLeaf,
-    PrimitiveOp, PrimitiveShape, ShapeArena,
+    ExecutionPlan, LoweringIdentity, PixelRect, Placement, PlannedLeaf, PrimitiveOp,
+    PrimitiveShape, ShapeArena,
 };
-use lavashell_draw_shaders::records::{BLOCK_WORDS, PlacementRecord, words_of};
 use std::ops::Range;
 use std::sync::Arc;
 
 mod affine_update;
 mod pieces;
+mod staging;
 
-pub(super) use pieces::{LeafPiecesCursor, OpPieces};
+pub(super) use pieces::{LeafClipInterior, LeafPiecesCursor, OpPieces};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlacementCompatibility {
@@ -71,6 +71,10 @@ pub(crate) struct PackedLeaf<Sampling> {
     working_space: WorkingSpace,
     lowering: Option<LoweringIdentity>,
     has_placement_dependence: bool,
+    can_fast_reuse_under_box_placement: bool,
+    placement_check_bounds: Option<PixelRect>,
+    pub(super) local_drawn_bounds: Option<PixelRect>,
+    pub(super) all_drawn_non_empty: bool,
     uniform_placement: Option<Placement>,
     ops: Vec<PrimitiveOp>,
     shapes: ShapeArena,
@@ -93,18 +97,55 @@ pub(super) struct PackedLeafParts<Sampling> {
 
 impl<Sampling> PackedLeaf<Sampling> {
     pub(super) fn new(parts: PackedLeafParts<Sampling>) -> Self {
-        let has_placement_dependence = parts
-            .ops
-            .iter()
-            .any(|op| matches!(op.shape(), PrimitiveShape::Path(_)))
-            || parts
-                .pieces
-                .iter()
-                .flatten()
-                .any(|piece| piece.axis_placement != AxisPlacementDependence::None);
+        let mut has_placement_dependence = false;
+        let mut can_fast_reuse_under_box_placement = true;
+        let mut placement_check_bounds: Option<PixelRect> = None;
+        let mut local_drawn_bounds: Option<PixelRect> = None;
+        let mut all_drawn_non_empty = true;
+        for (op_index, (op, op_pieces)) in parts.ops.iter().zip(&parts.pieces).enumerate() {
+            for piece in op_pieces {
+                match piece.axis_placement {
+                    AxisPlacementDependence::None => {}
+                    AxisPlacementDependence::RequiresBoxPlacementClip(region) => {
+                        has_placement_dependence = true;
+                        placement_check_bounds = Some(match placement_check_bounds {
+                            Some(bounds) => bounds.union(region.quad),
+                            None => region.quad,
+                        });
+                    }
+                    AxisPlacementDependence::BlockedByCurvedPlacementClip(_)
+                    | AxisPlacementDependence::PromotedPlacementClip(_) => {
+                        has_placement_dependence = true;
+                        can_fast_reuse_under_box_placement = false;
+                    }
+                }
+                if let Some(bounds) = piece.drawn.bounds() {
+                    local_drawn_bounds = Some(match local_drawn_bounds {
+                        Some(existing) => existing.union(bounds),
+                        None => bounds,
+                    });
+                    all_drawn_non_empty &= piece.drawn.all_non_empty();
+                }
+            }
+            if matches!(op.shape(), PrimitiveShape::Path(_)) {
+                has_placement_dependence = true;
+                if let Some(quad) = op.visible_local_bounds().map(PixelRect::covered_pixels) {
+                    let used_mask = op_pieces.iter().any(|piece| piece.mask.is_some());
+                    if !used_mask
+                        && parts.path_mask_support[op_index] != PathMaskClipSupport::Allowed
+                    {
+                        can_fast_reuse_under_box_placement = false;
+                    }
+                    placement_check_bounds = Some(match placement_check_bounds {
+                        Some(bounds) => bounds.union(quad),
+                        None => quad,
+                    });
+                }
+            }
+        }
         let uniform_placement = match parts.range.header.as_slice() {
             [only]
-                if parts.range.placement_at.len() == 1
+                if parts.range.placement_count() == 1
                     && !parts.ops.is_empty()
                     && parts.ops.iter().all(|op| op.placement() == *only) =>
             {
@@ -116,6 +157,10 @@ impl<Sampling> PackedLeaf<Sampling> {
             working_space: parts.working_space,
             lowering: parts.lowering,
             has_placement_dependence,
+            can_fast_reuse_under_box_placement,
+            placement_check_bounds,
+            local_drawn_bounds,
+            all_drawn_non_empty,
             uniform_placement,
             ops: parts.ops,
             shapes: parts.shapes,
@@ -175,7 +220,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             };
             let first = held_blocks
                 .as_ref()
-                .map_or(space.end(), |blocks| blocks.start);
+                .map_or_else(|| space.preferred_block(), |blocks| blocks.start);
             let mut pieces = self.pack_leaf(plan, leaf, index, first)?;
             let blocks = self.data.leaf_range.end_block() - first;
             let (assigned_blocks, reused_in_place) = match held_blocks {
@@ -184,7 +229,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                     if let Some(outgrown) = outgrown {
                         space.release(outgrown);
                     }
-                    let at = space.allocate(blocks);
+                    let at = space.allocate_preferring(first, blocks);
                     if at != first {
                         pieces = self.pack_leaf(plan, leaf, index, at)?;
                     }
@@ -205,7 +250,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                 path_mask_support,
                 inputs,
                 pieces,
-                range: std::mem::take(&mut self.data.leaf_range),
+                range: self.data.leaf_range.take_packed_leaf(),
             });
             self.data.leaves.push(PlacedLeaf {
                 key,
@@ -248,7 +293,12 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         if same_lowering
             && let Some(old_placement) = packed.uniform_placement
             && (!packed.has_placement_dependence
-                || (old_placement.clip().is_none() && leaf.placement().clip().is_none()))
+                || (old_placement.clip().is_none() && leaf.placement().clip().is_none())
+                || (packed.can_fast_reuse_under_box_placement
+                    && self.placement_allows_box_only_reuse(
+                        leaf.placement(),
+                        packed.placement_check_bounds,
+                    )? == PlacementCompatibility::Compatible))
         {
             if !self.reads_the_same(&packed.inputs) {
                 return Ok(None);
@@ -257,7 +307,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             placements[0] = leaf.placement();
             return Ok(Some(LeafHeader::from_parts(placements, 1)));
         }
-        let has_body_placements = packed.range.placement_at.len() > old_header.len();
+        let has_body_placements = packed.range.placement_count() > old_header.len();
         let mut mapped = [None; HEADER_RECORDS];
         for (op_index, (old_op, new_op)) in packed.ops.iter().zip(ops).enumerate() {
             if !same_lowering
@@ -332,6 +382,22 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         }))
     }
 
+    fn placement_allows_box_only_reuse(
+        &self,
+        placement: Placement,
+        bounds: Option<PixelRect>,
+    ) -> Result<PlacementCompatibility, GpuDrawError> {
+        let Some(bounds) = bounds else {
+            return Ok(PlacementCompatibility::Compatible);
+        };
+        Ok(
+            match self.placement_clip_shape_within(placement, ClipRegion::rect(bounds))? {
+                PlacementClipShape::BoxOnly => PlacementCompatibility::Compatible,
+                PlacementClipShape::Curved => PlacementCompatibility::Repack,
+            },
+        )
+    }
+
     fn placement_clip_matches_baked(
         &self,
         placement: Placement,
@@ -367,99 +433,6 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             .collect();
         self.target = RangeId::Frame;
         pieces
-    }
-
-    pub(super) fn leaf_headers(
-        &mut self,
-        leaves: &[PlacedLeaf<Sampling>],
-    ) -> Result<Vec<LeafHeaderRecords>, GpuDrawError> {
-        let mut headers = Vec::with_capacity(leaves.len());
-        for leaf in leaves {
-            let mut records = LeafHeaderRecords::EMPTY;
-            for &placement in leaf.header.as_slice() {
-                records.try_push(self.placement_record(placement)?)?;
-            }
-            headers.push(records);
-        }
-        Ok(headers)
-    }
-
-    pub(super) fn stage_leaves<Buffer: Clone>(
-        &mut self,
-        leaves: &mut Vec<PlacedLeaf<Sampling>>,
-        headers: Vec<LeafHeaderRecords>,
-        space: &mut InstanceSpace<Sampling, Buffer>,
-        progress: FramesInFlight,
-    ) -> Result<(), GpuDrawError> {
-        for (leaf, header) in leaves.drain(..).zip(headers) {
-            let PlacedLeaf {
-                key,
-                blocks,
-                packed,
-                reused_in_place,
-                ..
-            } = leaf;
-            let at = blocks.start * BLOCK_WORDS;
-            let (staged, writes) = (&mut self.data.staged_bytes, &mut self.data.space_writes);
-            if reused_in_place && let Some(resident) = space.leaf(&key) {
-                let same_arc = resident.same_packed(&packed);
-                let body_kept = same_arc || resident.packed.range.body_eq(&packed.range);
-                if body_kept && resident.body_written_before(progress.first_unfinished()) {
-                    let resident_header = resident.header;
-                    let header_changed = resident_header != header;
-                    let body_written_in = resident.body_written_in();
-                    let moved = (header.as_slice().iter().enumerate()).filter(|(slot, record)| {
-                        resident_header.as_slice().get(*slot) != Some(record)
-                    });
-                    for (slot, record) in moved {
-                        let at = at + slot * words_of::<PlacementRecord>();
-                        stage_word_slice(
-                            staged,
-                            writes,
-                            at,
-                            bytemuck::cast_slice(std::slice::from_ref(record)),
-                        )?;
-                    }
-                    if same_arc {
-                        if header_changed {
-                            space.update_leaf_header(key, header, body_written_in);
-                        }
-                    } else {
-                        space.hold_leaf(
-                            key,
-                            ResidentLeaf::with_body(blocks, header, packed, body_written_in),
-                        );
-                    }
-                } else {
-                    packed
-                        .range
-                        .stage_with_header(staged, writes, at, &header)?;
-                    let body_written_in =
-                        resident.next_body_written_in(body_kept, progress.drawing());
-                    if same_arc {
-                        if resident.header != header
-                            || resident.body_written_in() != body_written_in
-                        {
-                            space.update_leaf_header(key, header, body_written_in);
-                        }
-                    } else {
-                        space.hold_leaf(
-                            key,
-                            ResidentLeaf::with_body(blocks, header, packed, body_written_in),
-                        );
-                    }
-                }
-            } else {
-                packed
-                    .range
-                    .stage_with_header(staged, writes, at, &header)?;
-                space.hold_leaf(
-                    key,
-                    ResidentLeaf::with_body(blocks, header, packed, Some(progress.drawing())),
-                );
-            }
-        }
-        Ok(())
     }
 }
 

@@ -200,7 +200,7 @@ fn drawn_quads_rejects_hollow_middle_overlap_and_detects_strip_overlap()
         PixelRect::from_edges(100.0, 20.0, 110.0, 100.0)?,
     ]);
     let mut drawn = DrawnPixels::default();
-    for &strip in ring.as_slice() {
+    for strip in ring.iter() {
         add_rect(&mut drawn, strip, extent, 0);
     }
     let middle = PixelRect::from_edges(30.0, 30.0, 90.0, 90.0)?;

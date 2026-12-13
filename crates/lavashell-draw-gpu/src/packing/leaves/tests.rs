@@ -3,6 +3,7 @@ mod lowering_shortcut;
 
 use super::*;
 use crate::error::GpuDrawError;
+use crate::instance_space::ResidentLeaf;
 use crate::packing::test_support::{NoExternalImages, SurfacePacker};
 use lavashell_draw::{
     AffineTransform, CornerRadii, DrawError, FramePlanner, FrameSession, OutputHeadroom, Paint,
@@ -320,7 +321,7 @@ fn body_placement_leaf_with_clip_repacks_instead_of_reusing_stale_body_records()
     range
         .placement_at
         .extend([(initial.ops[0].placement(), 0_u32)]);
-    let body_placed = clone_packed_with_range(&initial, range);
+    let body_placed = clone_packed_with_range(&initial, range.take_packed_leaf());
     packer.space.hold_leaf(
         key,
         ResidentLeaf::with_body(blocks, header, Arc::clone(&body_placed), body_written_in),
@@ -362,7 +363,7 @@ fn unmapped_header_slot_prevents_leaf_reuse() -> Result<(), LeafPackTestFailure>
     range
         .placement_at
         .extend([(op_placement, 0_u32), (Placement::ROOT, 1_u32)]);
-    let unmapped = clone_packed_with_range(&initial, range);
+    let unmapped = clone_packed_with_range(&initial, range.take_packed_leaf());
     packer.space.hold_leaf(
         key,
         ResidentLeaf::with_body(blocks, header, Arc::clone(&unmapped), body_written_in),

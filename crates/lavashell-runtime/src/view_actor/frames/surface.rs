@@ -58,7 +58,6 @@ pub(in crate::view_actor) struct StateCommit {
 pub(super) struct DrawingFrame {
     pub(super) start: FrameStart,
     pub(super) compose_duration: Duration,
-    pub(super) render_started_at: Duration,
     pub(super) panel: Option<PanelRequests>,
     pub(super) observed: bool,
 }
@@ -67,15 +66,7 @@ pub(super) struct DrawingFrame {
 pub(in crate::view_actor) struct FinishedDrawing {
     pub(super) start: FrameStart,
     pub(super) compose_duration: Duration,
-    pub(super) render_started_at: Duration,
     pub(super) observed: bool,
-}
-
-impl FinishedDrawing {
-    pub(super) fn work_duration(self, observed_at: Duration) -> Duration {
-        self.compose_duration
-            .saturating_add(observed_at.saturating_sub(self.render_started_at))
-    }
 }
 
 #[derive(Clone, Copy)]
@@ -219,7 +210,6 @@ impl ViewSurface {
             FinishedDrawing {
                 start: drawing.start,
                 compose_duration: drawing.compose_duration,
-                render_started_at: drawing.render_started_at,
                 observed: drawing.observed,
             },
             drawing.panel,

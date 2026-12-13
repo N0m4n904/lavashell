@@ -1,18 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::super::drawn_quads::DrawnQuads;
 use super::PieceSource;
 use super::coalesce::{is_axis_coalescible, is_solid_shape};
+use super::drawn_pixels::PixelBox;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::steps::Shading;
 use crate::workload::{DrawnShading, WorkloadTracker};
-use lavashell_draw::PixelExtent;
 use lavashell_draw_shaders::{BlendRoute, Partition, ShaderFeatures};
 use lavashell_enum_values::FlagSet;
 
-#[derive(Debug)]
+#[derive(Clone, Copy, Debug)]
 pub(super) struct WorkloadPiece {
     needs: ShaderFeatures,
-    drawn: DrawnQuads,
+    pixels: u64,
 }
 
 pub(super) struct AdjacentWorkload<'pass, Sampling> {
@@ -57,7 +56,7 @@ impl<'pass, Sampling: ExternalSamplingKey> AdjacentWorkload<'pass, Sampling> {
         route: BlendRoute,
         source: &PieceSource<Sampling>,
         needs: ShaderFeatures,
-        drawn: &DrawnQuads,
+        boxes: &[PixelBox],
         shading: Shading<Sampling>,
     ) -> Option<WorkloadPiece> {
         let workload = self.workload.as_deref_mut()?;
@@ -73,16 +72,15 @@ impl<'pass, Sampling: ExternalSamplingKey> AdjacentWorkload<'pass, Sampling> {
             workload.count_adjacent(*earlier_needs, needs);
         }
         self.earlier = Some((route, source.clone(), needs));
-        Some(WorkloadPiece {
-            needs,
-            drawn: drawn.clone(),
-        })
+        let pixels = boxes.iter().fold(0_u64, |sum, pixels| {
+            sum.saturating_add(pixels.pixel_count())
+        });
+        Some(WorkloadPiece { needs, pixels })
     }
 }
 
 pub(super) fn record_run_workload<Sampling>(
     workload: &mut WorkloadTracker,
-    extent: PixelExtent,
     route: BlendRoute,
     shading: &Shading<Sampling>,
     promoted_to_axis: bool,
@@ -91,26 +89,31 @@ pub(super) fn record_run_workload<Sampling>(
     let &Shading::Built(brushing, group) = shading else {
         return;
     };
-    let promoted_needs = group.features();
-    for piece in pieces {
-        let needs = if promoted_to_axis {
-            promoted_needs
-        } else {
-            piece.needs
-        };
-        let run_shading = DrawnShading {
-            brushing,
-            route,
-            needs,
-        };
-        let rects = piece.drawn.as_slice();
-        if rects.is_empty() {
-            workload.count_drawn(run_shading, None);
-        } else {
-            for &rect in rects {
-                let pixels = rect.pixel_range(extent);
-                workload.count_drawn(run_shading, pixels.as_ref());
-            }
+    if promoted_to_axis {
+        if pieces.is_empty() {
+            return;
         }
+        let pixels = pieces
+            .iter()
+            .fold(0_u64, |sum, piece| sum.saturating_add(piece.pixels));
+        workload.count_drawn_pixels(
+            DrawnShading {
+                brushing,
+                route,
+                needs: group.features(),
+            },
+            pixels,
+        );
+        return;
+    }
+    for piece in pieces {
+        workload.count_drawn_pixels(
+            DrawnShading {
+                brushing,
+                route,
+                needs: piece.needs,
+            },
+            piece.pixels,
+        );
     }
 }

@@ -26,6 +26,8 @@ pub(crate) struct RangePack {
     pub(super) placement_at: HashMap<Placement, u32, FastHashBuilder>,
     pub(super) header: Vec<Placement>,
     header_records: usize,
+    placement_count: usize,
+    has_geometry_tables: bool,
 }
 
 impl Default for RangePack {
@@ -44,6 +46,8 @@ impl Default for RangePack {
             placement_at: HashMap::with_hasher(hasher),
             header: Vec::new(),
             header_records: 0,
+            placement_count: 0,
+            has_geometry_tables: false,
         }
     }
 }
@@ -64,6 +68,8 @@ impl RangePack {
         self.placement_at.clear();
         self.header.clear();
         self.header_records = 0;
+        self.placement_count = 0;
+        self.has_geometry_tables = false;
     }
 
     pub(super) fn restart_leaf(&mut self, block: usize) -> Result<(), GpuDrawError> {
@@ -111,13 +117,54 @@ impl RangePack {
         Ok(Some(word_index(at)?))
     }
 
-    pub(super) fn clone_without_geometry_tables(&self) -> Option<Self> {
-        if !self.outline_at.is_empty()
+    pub(super) const fn placement_count(&self) -> usize {
+        self.placement_count
+    }
+
+    pub(super) fn take_packed_leaf(&mut self) -> Self {
+        let placement_count = self.placement_at.len();
+        let has_geometry_tables = !self.outline_at.is_empty()
             || !self.axis_rrect_at.is_empty()
             || !self.clips_at.is_empty()
             || !self.filtered_clips_at.is_empty()
-            || self.empty_outlines_at.is_some()
-        {
+            || self.empty_outlines_at.is_some();
+        self.outline_at.clear();
+        self.axis_rrect_at.clear();
+        self.clips.clear();
+        self.clips_at.clear();
+        self.last_clip = None;
+        self.filtered_clips_at.clear();
+        self.empty_outlines_at = None;
+        self.placement_at.clear();
+        self.placement_count = 0;
+        self.has_geometry_tables = false;
+        let hasher = *self.placement_at.hasher();
+        Self {
+            words: std::mem::take(&mut self.words),
+            instances: std::mem::take(&mut self.instances),
+            outline_at: HashMap::with_hasher(hasher),
+            axis_rrect_at: HashMap::with_hasher(hasher),
+            clips: Vec::new(),
+            clips_at: HashMap::with_hasher(hasher),
+            last_clip: None,
+            filtered_clips_at: HashMap::with_hasher(hasher),
+            empty_outlines_at: None,
+            placement_at: HashMap::with_hasher(hasher),
+            header: std::mem::take(&mut self.header),
+            header_records: self.header_records,
+            placement_count,
+            has_geometry_tables,
+        }
+    }
+
+    pub(super) fn replace_header_placements(&mut self, header: &[Placement]) {
+        self.header.clear();
+        self.header.extend_from_slice(header);
+        self.placement_count = header.len();
+    }
+
+    pub(super) fn clone_without_geometry_tables(&self) -> Option<Self> {
+        if self.has_geometry_tables {
             return None;
         }
         let hasher = *self.placement_at.hasher();
@@ -131,9 +178,11 @@ impl RangePack {
             last_clip: None,
             filtered_clips_at: HashMap::with_hasher(hasher),
             empty_outlines_at: None,
-            placement_at: self.placement_at.clone(),
+            placement_at: HashMap::with_hasher(hasher),
             header: self.header.clone(),
             header_records: self.header_records,
+            placement_count: self.placement_count,
+            has_geometry_tables: false,
         })
     }
 

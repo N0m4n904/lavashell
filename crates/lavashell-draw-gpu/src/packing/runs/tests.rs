@@ -295,7 +295,7 @@ fn share_a_pixel(one: &RunPiece<StandInSampling>, other: &RunPiece<StandInSampli
     if !a_bounds.overlaps(b_bounds) {
         return false;
     }
-    (one.drawn.as_slice().iter()).any(|a| other.drawn.as_slice().iter().any(|b| a.overlaps(*b)))
+    (one.drawn.iter()).any(|a| other.drawn.iter().any(|b| a.overlaps(b)))
 }
 
 fn within(inner: &PixelRange, outer: &PixelRange) -> bool {
@@ -324,7 +324,7 @@ fn assert_every_reading_run_copies_the_pixels_its_pieces_draw_within_its_batch_a
             continue;
         }
         let drawn: Vec<PixelRange> = (pass.pieces_of(run)?.iter())
-            .flat_map(|id| added[id].drawn.as_slice().iter())
+            .flat_map(|id| added[id].drawn.iter())
             .filter_map(|rect| rect.pixel_range(extent))
             .collect();
         for piece in &drawn {

@@ -72,9 +72,7 @@ fn lowering_shortcut_repacks_when_placement_clip_changes_or_blocks_a_path_leaf()
     ])]));
     let path_leaf =
         RetainedLeaf::record(|leaf| leaf.fill_path(path, FillRule::NonZero, paint.clone()))?;
-    let path_first = pack_with_clip(&mut packer, &path_leaf, [8.0, 8.0], None)?;
     let path_unclipped = pack_with_clip(&mut packer, &path_leaf, [8.0, 8.0], None)?;
-    assert!(!Arc::ptr_eq(&path_first, &path_unclipped));
     let path_shifted = pack_with_clip(&mut packer, &path_leaf, [24.0, 24.0], None)?;
     assert!(Arc::ptr_eq(&path_unclipped, &path_shifted));
 

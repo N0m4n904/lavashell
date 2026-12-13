@@ -79,3 +79,47 @@ fn a_frame_that_grew_its_buffer_and_was_never_committed_leaves_the_submitted_buf
     assert!(retried.carried_from.is_none());
     Ok(())
 }
+
+#[test]
+fn preferred_block_picks_the_largest_hole_or_the_end_and_allocate_preferring_uses_or_falls_back() {
+    let mut space = InstanceSpace::<StandInSampling, ()>::new(());
+    assert_eq!(space.preferred_block(), 0);
+    let [first, small_hole, divider, large_hole, tail] =
+        [1, 2, 1, 5, 1].map(|blocks| space.allocate(blocks));
+    assert_eq!(
+        [first, small_hole, divider, large_hole, tail],
+        [0, 1, 3, 4, 9]
+    );
+    assert_eq!(space.preferred_block(), space.end());
+    space.release(small_hole..small_hole + 2);
+    space.release(large_hole..large_hole + 5);
+    assert_eq!(space.preferred_block(), large_hole);
+    assert_eq!(space.allocate_preferring(large_hole, 3), large_hole);
+    assert_eq!(space.preferred_block(), large_hole + 3);
+    assert_eq!(space.allocate_preferring(large_hole + 3, 2), large_hole + 3);
+    assert_eq!(space.preferred_block(), small_hole);
+    assert_eq!(space.allocate_preferring(small_hole, 3), space.end() - 3);
+    assert_eq!(space.allocate_preferring(first, 2), small_hole);
+    assert_eq!(space.preferred_block(), space.end());
+}
+
+#[test]
+fn allocate_preferring_saves_layout_for_rollback_when_a_frame_is_abandoned() {
+    let mut space = InstanceSpace::<StandInSampling, ()>::new(());
+    space.start_frame();
+    let [first, hole, tail] = [1, 4, 1].map(|blocks| space.allocate(blocks));
+    assert_eq!([first, hole, tail], [0, 1, 5]);
+    space.release(hole..hole + 4);
+    space.commit_frame();
+    let committed_end = space.end();
+    assert_eq!(space.preferred_block(), hole);
+
+    space.start_frame();
+    assert_eq!(space.allocate_preferring(hole, 4), hole);
+    assert_eq!(space.preferred_block(), committed_end);
+
+    space.start_frame();
+    assert_eq!(space.end(), committed_end);
+    assert_eq!(space.preferred_block(), hole);
+    assert_eq!(space.allocate_preferring(hole, 4), hole);
+}

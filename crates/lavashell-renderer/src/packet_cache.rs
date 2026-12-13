@@ -1,13 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod content;
+
 use crate::Painter;
 use crate::bridge::LeafPlacement;
+use content::{CachedContent, ImageMeta, PacketSlice, RetainedPacketKey};
 use lavashell_core::frame::RenderStats;
-use lavashell_core::geometry::Rect;
-use lavashell_core::image::ImageLiveness;
 use lavashell_core::scene::DrawCommand;
-use lavashell_core::scene::tree::{
-    ContentGeneration, ImageLeaf, InnerCommands, NodeKey, OuterRigidTransform,
-};
+use lavashell_core::scene::tree::{ContentGeneration, ImageLeaf, NodeKey, OuterRigidTransform};
 use lavashell_core::surface::SurfaceId;
 use lavashell_draw::{FastHashBuilder, ResidentLeafId, RetainedLeaf};
 use lavashell_ids::UniqueId;
@@ -58,137 +57,11 @@ pub(crate) enum CacheKey<'a> {
     Image(&'a ImageLeaf),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-enum PacketSlice {
-    Whole,
-    Inner,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct RetainedPacketKey {
-    commands: usize,
-    slice: PacketSlice,
-}
-
-impl RetainedPacketKey {
-    fn new(commands: &Arc<[DrawCommand]>, slice: PacketSlice) -> Self {
-        Self {
-            commands: commands.as_ptr().addr(),
-            slice,
-        }
-    }
-}
-
-struct ImageMeta {
-    liveness: ImageLiveness,
-    destination: Rect,
-    frame: Rect,
-}
-
-enum CachedContent {
-    Packet {
-        generation: ContentGeneration,
-        key: RetainedPacketKey,
-        liveness: Weak<[DrawCommand]>,
-    },
-    InnerCommands {
-        generation: ContentGeneration,
-        key: RetainedPacketKey,
-        liveness: Weak<[DrawCommand]>,
-        inner: InnerCommands,
-    },
-    Image {
-        generation: ContentGeneration,
-        id: UniqueId,
-        meta: ImageMeta,
-    },
-}
-
-impl CachedContent {
-    fn from_key(key: &CacheKey<'_>) -> Self {
-        match key {
-            CacheKey::Packet {
-                generation,
-                commands,
-            } => Self::Packet {
-                generation: (*generation).clone(),
-                key: RetainedPacketKey::new(commands, PacketSlice::Whole),
-                liveness: Arc::downgrade(commands),
-            },
-            CacheKey::InnerCommands {
-                generation,
-                commands,
-                outer,
-            } => Self::InnerCommands {
-                generation: (*generation).clone(),
-                key: RetainedPacketKey::new(commands, PacketSlice::Inner),
-                liveness: Arc::downgrade(commands),
-                inner: outer.owned_commands(),
-            },
-            CacheKey::Image(image) => Self::Image {
-                generation: image.generation().clone(),
-                id: image.image().id(),
-                meta: ImageMeta {
-                    liveness: image.image().liveness(),
-                    destination: image.destination(),
-                    frame: image.frame(),
-                },
-            },
-        }
-    }
-
-    fn match_and_refresh(&mut self, wanted: &CacheKey<'_>) -> bool {
-        match (self, wanted) {
-            (
-                Self::Packet {
-                    generation: cached, ..
-                },
-                CacheKey::Packet { generation, .. },
-            ) => cached == *generation,
-            (
-                Self::Image {
-                    generation: cached, ..
-                },
-                CacheKey::Image(image),
-            ) => cached == image.generation(),
-            (
-                Self::InnerCommands {
-                    generation: cached_generation,
-                    key: cached_key,
-                    liveness: cached_liveness,
-                    inner: cached_inner,
-                },
-                CacheKey::InnerCommands {
-                    generation,
-                    commands,
-                    outer,
-                },
-            ) => {
-                if cached_generation == *generation {
-                    return true;
-                }
-                if cached_inner.commands() != outer.commands() {
-                    return false;
-                }
-                *cached_generation = (*generation).clone();
-                *cached_key = RetainedPacketKey::new(commands, PacketSlice::Inner);
-                *cached_liveness = Arc::downgrade(commands);
-                *cached_inner = outer.owned_commands();
-                true
-            }
-            (Self::Packet { .. }, CacheKey::InnerCommands { .. } | CacheKey::Image(_))
-            | (Self::InnerCommands { .. }, CacheKey::Packet { .. } | CacheKey::Image(_))
-            | (Self::Image { .. }, CacheKey::Packet { .. } | CacheKey::InnerCommands { .. }) => {
-                false
-            }
-        }
-    }
-}
-
 struct CachedLeaf {
     content: CachedContent,
     recorded_scale: RecordedScale,
     leaf: RetainedLeaf,
+    last_seen: u64,
 }
 
 struct OffscreenEntry<T> {
@@ -199,6 +72,7 @@ struct OffscreenEntry<T> {
 
 #[derive(Default)]
 struct SurfaceLeaves {
+    frame: u64,
     leaves: HashMap<NodeKey, CachedLeaf, FastHashBuilder>,
     offscreen_packets:
         HashMap<RetainedPacketKey, OffscreenEntry<Weak<[DrawCommand]>>, FastHashBuilder>,
@@ -219,6 +93,7 @@ impl SurfaceLeaves {
             content,
             recorded_scale,
             leaf,
+            ..
         } = evicted;
         match content {
             CachedContent::Packet { key, liveness, .. } => {
@@ -344,6 +219,8 @@ pub(crate) struct PacketCache {
 
 pub(crate) struct SurfacePacketCache<'a> {
     entries: &'a mut SurfaceLeaves,
+    frame: u64,
+    seen_live: usize,
     caching: PacketCaching,
     pub stats: &'a mut RenderStats,
 }
@@ -361,6 +238,10 @@ impl SurfacePacketCache<'_> {
     ) -> Option<RetainedLeaf> {
         if let Some(cached) = self.entries.leaves.get_mut(&key) {
             if cached.recorded_scale.fits(placement) && cached.content.match_and_refresh(wanted) {
+                if cached.last_seen != self.frame {
+                    cached.last_seen = self.frame;
+                    self.seen_live += 1;
+                }
                 self.stats.cache_hits += 1;
                 return Some(cached.leaf.clone());
             }
@@ -372,8 +253,10 @@ impl SurfacePacketCache<'_> {
                 content: CachedContent::from_key(wanted),
                 recorded_scale,
                 leaf: leaf.clone(),
+                last_seen: self.frame,
             };
             drop(self.entries.leaves.insert(key, cached));
+            self.seen_live += 1;
             self.stats.cache_hits += 1;
             return Some(leaf);
         }
@@ -402,13 +285,25 @@ impl SurfacePacketCache<'_> {
             content: CachedContent::from_key(content),
             recorded_scale,
             leaf,
+            last_seen: self.frame,
         };
-        drop(self.entries.leaves.insert(key, cached));
+        let previous = self.entries.leaves.insert(key, cached);
+        if previous.is_none_or(|old| old.last_seen != self.frame) {
+            self.seen_live += 1;
+        }
     }
 
     pub fn retain_live(&mut self, mut is_live: impl FnMut(NodeKey) -> bool) {
+        if self.seen_live == self.entries.leaves.len() {
+            return;
+        }
+        let frame = self.frame;
         let mut evicted_any = false;
-        for (_, cached) in self.entries.leaves.extract_if(|&key, _| !is_live(key)) {
+        for (_, cached) in self
+            .entries
+            .leaves
+            .extract_if(|&key, cached| cached.last_seen != frame && !is_live(key))
+        {
             evicted_any = true;
             SurfaceLeaves::stash_offscreen(
                 &mut self.entries.offscreen_packets,
@@ -437,8 +332,19 @@ impl PacketCache {
     }
 
     pub fn surface(&mut self, surface: SurfaceId) -> SurfacePacketCache<'_> {
+        let entries = self.surfaces.entry(surface).or_default();
+        entries.frame = entries.frame.wrapping_add(1);
+        if entries.frame == 0 {
+            for cached in entries.leaves.values_mut() {
+                cached.last_seen = 0;
+            }
+            entries.frame = 1;
+        }
+        let frame = entries.frame;
         SurfacePacketCache {
-            entries: self.surfaces.entry(surface).or_default(),
+            entries,
+            frame,
+            seen_live: 0,
             caching: self.caching,
             stats: &mut self.stats,
         }

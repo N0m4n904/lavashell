@@ -228,11 +228,11 @@ fn cached_path_mask_with_smooth_gradient_routes_to_rects_with_glyph_image_brushi
     let first_uploads = pack_frame(&mut packer, |draft| {
         draft.fill_path(Arc::clone(&diamond), FillRule::NonZero, paint.clone());
     })?;
-    assert_eq!(first_uploads, [AtlasFormat::Rgba16F]);
+    assert_eq!(first_uploads, [AtlasFormat::R16F, AtlasFormat::Rgba16F]);
     let second_uploads = pack_frame(&mut packer, |draft| {
         draft.fill_path(diamond, FillRule::NonZero, paint);
     })?;
-    assert_eq!(second_uploads, [AtlasFormat::R16F]);
+    assert_eq!(second_uploads, Vec::new());
     let runs: Vec<_> = packer.frame.steps.iter().flat_map(Step::runs).collect();
     assert_eq!(runs.len(), 1);
     assert_eq!(

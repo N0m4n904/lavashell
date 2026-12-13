@@ -2,7 +2,7 @@
 use crate::error::GpuDrawError;
 use crate::frame_inputs::RootInputs;
 use crate::packing::geometry::OpPiece;
-use crate::packing::leaves::{LeafPiecesCursor, OpPieces};
+use crate::packing::leaves::LeafPiecesCursor;
 use crate::packing::test_support::{NoExternalImages, NoPrograms, SurfacePacker, pack_specialized};
 use crate::packing::{Packing, PieceRouting, RangeId};
 use crate::steps::RootStart;
@@ -141,8 +141,8 @@ fn pack_glyph_leaf(
     packing.data.leaves.clear();
     packing.place_leaves(&plan, &mut packer.space)?;
     let mut cursor = None;
-    LeafPiecesCursor::select(&mut cursor, &packer.frame, &plan, 0)
-        .map(OpPieces::into_owned_pieces)
+    LeafPiecesCursor::select(&mut cursor, &mut packing, &plan, 0)?
+        .map(|(pieces, _interior)| pieces.into_owned_pieces())
         .ok_or(GlyphBatchTestFailure::MissingLeafPieces)
 }
 

@@ -20,11 +20,11 @@ use lavashell_core::surface::SurfaceId;
 use lavashell_core::units::Dp;
 use lavashell_draw::{AffineTransform, LeafDraft, RetainedLeaf};
 
-pub(crate) enum Planned<'a> {
+enum Planned<'a> {
     Group {
         values: GroupValues,
         placement: LeafPlacement,
-        steps: Vec<Planned<'a>>,
+        children: usize,
     },
     Retained(RetainedLeaf),
     TransformedRetained {
@@ -35,6 +35,14 @@ pub(crate) enum Planned<'a> {
         content: LeafContent<'a>,
         placement: LeafPlacement,
     },
+}
+
+pub(crate) struct PlannedSteps<'a>(Vec<Planned<'a>>);
+
+impl PlannedSteps<'_> {
+    pub(crate) fn len(&self) -> usize {
+        self.0.len()
+    }
 }
 
 #[derive(Clone, Copy)]
@@ -51,25 +59,38 @@ pub(crate) struct LeafRecorder<'r> {
 }
 
 impl LeafRecorder<'_> {
-    pub fn record_steps(self, steps: &[Planned<'_>], leaf: &mut LeafDraft) {
-        for step in steps {
+    pub fn record_steps(self, steps: &PlannedSteps<'_>, leaf: &mut LeafDraft) {
+        self.record_slice(&steps.0, leaf);
+    }
+
+    fn record_slice(self, mut steps: &[Planned<'_>], leaf: &mut LeafDraft) {
+        while let Some((step, rest)) = steps.split_first() {
             match step {
                 Planned::Group {
                     values,
                     placement,
-                    steps,
+                    children,
                 } => {
-                    if let Err(failure) = self.record_group(values, *placement, steps, leaf) {
+                    let (body, after) = rest.split_at(*children);
+                    if let Err(failure) = self.record_group(values, *placement, body, leaf) {
                         self.failures.record_caused(failure.failure(), &failure);
                     }
+                    steps = after;
                 }
-                Planned::Retained(retained) => leaf.place_retained(retained),
+                Planned::Retained(retained) => {
+                    leaf.place_retained(retained);
+                    steps = rest;
+                }
                 Planned::TransformedRetained {
                     transform,
                     leaf: retained,
-                } => leaf.transformed(*transform, |inner| inner.place_retained(retained)),
+                } => {
+                    leaf.transformed(*transform, |inner| inner.place_retained(retained));
+                    steps = rest;
+                }
                 Planned::Recorded { content, placement } => {
                     Recording::new(self, *placement).record_content(*content, leaf);
+                    steps = rest;
                 }
             }
         }
@@ -126,25 +147,20 @@ impl LeafRecorder<'_> {
         leaf: &mut LeafDraft,
     ) -> Result<(), BridgeError> {
         let Some(scope) = scope else {
-            self.record_steps(steps, leaf);
+            self.record_slice(steps, leaf);
             return Ok(());
         };
         Recording::new(self, placement).record_group_scope(scope, leaf, |inner| {
-            self.record_steps(steps, inner);
+            self.record_slice(steps, inner);
         })
     }
-}
-
-struct GroupFrame<'a> {
-    values: Option<(GroupValues, LeafPlacement)>,
-    steps: Vec<Planned<'a>>,
 }
 
 struct Walk<'p, 'a> {
     recorder: LeafRecorder<'p>,
     dp_to_output: Affine,
     cache: SurfacePacketCache<'p>,
-    frame: GroupFrame<'a>,
+    steps: Vec<Planned<'a>>,
 }
 
 pub(crate) fn plan<'a>(
@@ -152,37 +168,25 @@ pub(crate) fn plan<'a>(
     tree: Presented<'a>,
     dp_to_output: Affine,
     cache: &mut PacketCache,
-) -> Vec<Planned<'a>> {
+    capacity: usize,
+) -> PlannedSteps<'a> {
     let mut walk = Walk {
         recorder,
         dp_to_output,
         cache: cache.surface(recorder.surface),
-        frame: GroupFrame {
-            values: None,
-            steps: Vec::new(),
-        },
+        steps: Vec::with_capacity(capacity),
     };
     tree.paint_order().walk(&mut walk);
     let Walk {
-        frame, mut cache, ..
+        steps, mut cache, ..
     } = walk;
     cache.retain_live(|key| tree.contains_node(key));
-    frame.steps
+    PlannedSteps(steps)
 }
 
 impl<'a> Walk<'_, 'a> {
-    fn open(&mut self, values: Option<(GroupValues, LeafPlacement)>) -> GroupFrame<'a> {
-        let inner = GroupFrame {
-            values,
-            steps: Vec::new(),
-        };
-        std::mem::replace(&mut self.frame, inner)
-    }
-
     fn push_recorded(&mut self, content: LeafContent<'a>, placement: LeafPlacement) {
-        self.frame
-            .steps
-            .push(Planned::Recorded { content, placement });
+        self.steps.push(Planned::Recorded { content, placement });
     }
 
     fn retain(
@@ -220,9 +224,9 @@ impl<'a> Walk<'_, 'a> {
 }
 
 impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
-    type Saved = GroupFrame<'a>;
+    type Saved = Option<usize>;
 
-    fn group(&mut self, mut group: PlacedGroup) -> GroupFrame<'a> {
+    fn group(&mut self, mut group: PlacedGroup) -> Option<usize> {
         let output = self.dp_to_output.then(group.world);
         if group.snaps_translation {
             group.values.transform = snap_translation_to_pixels(group.values.transform, output);
@@ -230,11 +234,17 @@ impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
         let placement = LeafPlacement {
             pixels_per_dp: output.stretch(),
         };
-        self.open(Some((group.values, placement)))
+        let start = self.steps.len();
+        self.steps.push(Planned::Group {
+            values: group.values,
+            placement,
+            children: 0,
+        });
+        Some(start)
     }
 
-    fn graft(&mut self, _: NodeKey, _: NamespaceId) -> GroupFrame<'a> {
-        self.open(None)
+    fn graft(&mut self, _: NodeKey, _: NamespaceId) -> Option<usize> {
+        None
     }
 
     fn leaf(&mut self, leaf: PlacedLeaf<'a>) {
@@ -281,7 +291,7 @@ impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
                             recording.record_commands(outer.commands(), draft);
                         })
                     {
-                        self.frame.steps.push(Planned::TransformedRetained {
+                        self.steps.push(Planned::TransformedRetained {
                             transform,
                             leaf: retained,
                         });
@@ -298,19 +308,16 @@ impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
         if let Some(retained) = self.retain(leaf.key, &cache_key, placement, |recording, draft| {
             recording.record_content(leaf.content, draft);
         }) {
-            self.frame.steps.push(Planned::Retained(retained));
+            self.steps.push(Planned::Retained(retained));
         }
     }
 
-    fn exit(&mut self, outer: GroupFrame<'a>) {
-        let inner = std::mem::replace(&mut self.frame, outer);
-        match inner.values {
-            Some((values, placement)) => self.frame.steps.push(Planned::Group {
-                values,
-                placement,
-                steps: inner.steps,
-            }),
-            None => self.frame.steps.extend(inner.steps),
+    fn exit(&mut self, saved: Option<usize>) {
+        if let Some(start) = saved {
+            let children = self.steps.len() - start - 1;
+            if let Some(Planned::Group { children: slot, .. }) = self.steps.get_mut(start) {
+                *slot = children;
+            }
         }
     }
 }

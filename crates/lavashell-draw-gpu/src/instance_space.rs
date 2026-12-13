@@ -283,6 +283,27 @@ impl<Sampling, Buffer: Clone> InstanceSpace<Sampling, Buffer> {
         }
     }
 
+    pub(crate) fn preferred_block(&self) -> usize {
+        self.free
+            .iter()
+            .max_by_key(|hole| hole.len())
+            .map_or(self.end, |hole| hole.start)
+    }
+
+    pub(crate) fn allocate_preferring(&mut self, preferred: usize, blocks: usize) -> usize {
+        if let Some(at) = self
+            .free
+            .iter()
+            .position(|hole| hole.start == preferred && hole.len() >= blocks)
+        {
+            self.save_layout_for_rollback();
+            self.free[at].start += blocks;
+            self.free.retain(|hole| !hole.is_empty());
+            return preferred;
+        }
+        self.allocate(blocks)
+    }
+
     pub(crate) fn allocate(&mut self, blocks: usize) -> usize {
         self.save_layout_for_rollback();
         let Some(at) = self.free.iter().position(|hole| hole.len() >= blocks) else {

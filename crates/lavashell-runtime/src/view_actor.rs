@@ -25,7 +25,7 @@ pub(crate) use frames::ComposedFrame;
 pub(crate) use stop::{StopInputs, Stopping, ViewEnd, ViewStop};
 
 use crate::controls_actor::ControlsOutput;
-use crate::frame_work_hints::FrameWorkHintTracker;
+use crate::frame_work_hints::FrameWorkHintSessions;
 use crate::input::InputRouter;
 use crate::layers::Layers;
 use crate::observers::Observers;
@@ -178,7 +178,7 @@ pub(crate) struct ViewActor<P: RenderedPlatform> {
     observers: Observers,
     run_end: RunEnd,
     pacing: FramePacing,
-    frame_work_hints: Option<FrameWorkHintTracker>,
+    frame_work_hints: Option<FrameWorkHintSessions>,
     clock: Arc<dyn Clock>,
 }
 
@@ -257,12 +257,12 @@ impl<P: RenderedPlatform> ViewActor<P> {
             .renderer()
             .and_then(crate::renderer_actor::Renderer::thread);
         let frame_work_hints = frame_work_hints.map(|hints| {
-            let threads = view_thread
+            let compose_threads = view_thread
                 .into_iter()
                 .chain(actors.scene.threads().iter().copied())
-                .chain(renderer_thread)
                 .collect();
-            FrameWorkHintTracker::new(hints, threads)
+            let render_threads = renderer_thread.into_iter().collect();
+            FrameWorkHintSessions::new(hints, compose_threads, render_threads)
         });
         messages.wake_on_arrival(&inbox.outlet(|()| ViewInput::Messages));
         facts.wake_on_arrival(inbox.outlet(|()| ViewInput::Facts));

@@ -239,6 +239,7 @@ impl StatusPanel {
             contents: SurfaceContents::Current,
             next_change: None,
             cpu_time: Ok(Duration::ZERO),
+            work_duration: Duration::ZERO,
         };
         let report = ViewInput::Renderer(RendererOutput::Rendered(Box::new(rendered)));
         self.views.actor.handle(report)?;

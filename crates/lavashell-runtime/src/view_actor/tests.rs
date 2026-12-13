@@ -23,8 +23,7 @@ use lavashell_core::platform::{
 use lavashell_core::preferences::{CONTRAST, ContrastPreference};
 use lavashell_core::surface::SurfaceId;
 use lavashell_core::units::{Density, DpExt};
-use lavashell_core::view::View;
-use lavashell_core::view::frame_into;
+use lavashell_core::view::{View, frame_into};
 use lavashell_ids::IdsExhausted;
 use lavashell_platform::{
     OutputId, Readiness, Role, SurfaceAppearance, SurfaceRequest, SurfaceSpec, WatchEvent, WatchId,
@@ -523,6 +522,7 @@ mod drag_region_presses;
 mod exported_windows;
 mod facts;
 mod font_roles;
+mod frame_work_hints;
 mod frames;
 mod hosted;
 mod input;

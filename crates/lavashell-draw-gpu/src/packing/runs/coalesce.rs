@@ -17,9 +17,53 @@ pub(super) struct AxisShapeRunState {
     promoted_to_axis: bool,
 }
 
+#[derive(Debug)]
+pub(super) enum RunCandidates {
+    One(usize),
+    Many(Vec<usize>),
+}
+
+impl RunCandidates {
+    pub(super) const fn one(index: usize) -> Self {
+        Self::One(index)
+    }
+
+    pub(super) fn push(&mut self, index: usize) {
+        match self {
+            Self::One(first) => *self = Self::Many(vec![*first, index]),
+            Self::Many(list) => list.push(index),
+        }
+    }
+
+    pub(super) fn as_slice(&self) -> &[usize] {
+        match self {
+            Self::One(first) => std::slice::from_ref(first),
+            Self::Many(list) => list.as_slice(),
+        }
+    }
+
+    pub(super) fn record_in<K: Eq + std::hash::Hash>(
+        map: &mut HashMap<K, Self, FastHashBuilder>,
+        key: K,
+        index: usize,
+    ) {
+        if let Some(entry) = map.get_mut(&key) {
+            entry.push(index);
+        } else {
+            map.extend([(key, Self::one(index))]);
+        }
+    }
+
+    pub(super) fn first_at_or_after(&self, min_index: usize) -> Option<usize> {
+        let slice = self.as_slice();
+        let at = slice.partition_point(|&idx| idx < min_index);
+        slice.get(at).copied()
+    }
+}
+
 #[derive(Debug, Default)]
 pub(super) struct AxisShapeRuns {
-    by_route: HashMap<BlendRoute, Vec<usize>, FastHashBuilder>,
+    by_route: HashMap<BlendRoute, RunCandidates, FastHashBuilder>,
 }
 
 pub(super) fn is_axis_coalescible(group: ShaderGroup) -> bool {
@@ -83,11 +127,11 @@ impl AxisShapeRunState {
 
 impl AxisShapeRuns {
     pub(super) fn candidates(&self, route: BlendRoute) -> Option<&[usize]> {
-        self.by_route.get(&route).map(Vec::as_slice)
+        self.by_route.get(&route).map(RunCandidates::as_slice)
     }
 
     pub(super) fn record(&mut self, route: BlendRoute, index: usize) {
-        self.by_route.entry(route).or_default().push(index);
+        RunCandidates::record_in(&mut self.by_route, route, index);
     }
 
     pub(super) fn clear(&mut self) {
