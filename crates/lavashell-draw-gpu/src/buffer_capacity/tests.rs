@@ -132,7 +132,7 @@ fn a_buffer_without_a_binding_limit_grows_past_any_storage_limit() -> Result<(),
 }
 
 #[test]
-fn a_buffer_keeps_its_size_while_it_holds_a_quarter_and_shrinks_to_the_power_of_two_below()
+fn a_buffer_keeps_its_size_while_a_quarter_is_used_and_shrinks_with_double_headroom()
 -> Result<(), GpuDrawError> {
     let sizes = sizes_after_uses(&mut HeldBuffer::new(0), None, [1000, 256, 255, 257])?;
     assert_eq!(
@@ -140,9 +140,126 @@ fn a_buffer_keeps_its_size_while_it_holds_a_quarter_and_shrinks_to_the_power_of_
         [
             (1024, BufferGrowth::Replaced),
             (1024, BufferGrowth::Kept),
-            (256, BufferGrowth::Replaced),
             (512, BufferGrowth::Replaced),
+            (512, BufferGrowth::Kept),
         ]
+    );
+    Ok(())
+}
+
+#[test]
+fn fluctuations_near_a_quarter_capacity_do_not_reallocate_after_shrinking()
+-> Result<(), GpuDrawError> {
+    let sizes = sizes_after_uses(&mut HeldBuffer::new(0), None, [135_712, 64_368, 72_288])?;
+    assert_eq!(
+        sizes,
+        [
+            (262_144, BufferGrowth::Replaced),
+            (131_072, BufferGrowth::Replaced),
+            (131_072, BufferGrowth::Kept),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn a_one_shot_spike_shrinks_in_one_step_to_double_the_steady_demand() -> Result<(), GpuDrawError> {
+    let sizes = sizes_after_uses(
+        &mut HeldBuffer::new(0),
+        None,
+        [16 << 20, 64 << 10, 64 << 10],
+    )?;
+    assert_eq!(
+        sizes,
+        [
+            (16 << 20, BufferGrowth::Replaced),
+            (128 << 10, BufferGrowth::Replaced),
+            (128 << 10, BufferGrowth::Kept),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn shrinking_from_a_clamped_limit_keeps_double_headroom_below_the_held_size()
+-> Result<(), GpuDrawError> {
+    let sizes = sizes_after_uses(
+        &mut HeldBuffer::new(16),
+        Some(limit(1002)),
+        [600, 250, 200, 251],
+    )?;
+    assert_eq!(
+        sizes,
+        [
+            (1000, BufferGrowth::Replaced),
+            (1000, BufferGrowth::Kept),
+            (512, BufferGrowth::Replaced),
+            (512, BufferGrowth::Kept),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn shrinking_keeps_a_buffer_already_at_its_minimum_or_alignment_floor() -> Result<(), GpuDrawError>
+{
+    let at_smallest = sizes_after_uses(
+        &mut HeldBuffer::new(16),
+        Some(limit(1 << 20)),
+        [0, 0, 64, 0, 0],
+    )?;
+    assert_eq!(
+        at_smallest,
+        [
+            (16, BufferGrowth::Replaced),
+            (16, BufferGrowth::Kept),
+            (64, BufferGrowth::Replaced),
+            (16, BufferGrowth::Replaced),
+            (16, BufferGrowth::Kept),
+        ]
+    );
+
+    let at_alignment = sizes_after_uses(
+        &mut HeldBuffer::new(0),
+        Some(limit(1 << 20)),
+        [0, 0, 16, 0, 0],
+    )?;
+    assert_eq!(
+        at_alignment,
+        [
+            (4, BufferGrowth::Replaced),
+            (4, BufferGrowth::Kept),
+            (16, BufferGrowth::Replaced),
+            (4, BufferGrowth::Replaced),
+            (4, BufferGrowth::Kept),
+        ]
+    );
+
+    let unaligned_zero = sizes_after_uses(&mut HeldBuffer::new(0), None, [16, 0, 0])?;
+    assert_eq!(
+        unaligned_zero,
+        [
+            (16, BufferGrowth::Replaced),
+            (1, BufferGrowth::Replaced),
+            (1, BufferGrowth::Kept),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
+fn shrinking_under_a_tighter_limit_clamps_double_headroom_without_rejecting_a_valid_request()
+-> Result<(), GpuDrawError> {
+    let mut buffer = HeldBuffer::new(0);
+    let initial = buffer.with_room(10_000, None, make())?;
+    assert_eq!(
+        (initial.buffer.size, initial.growth),
+        (16_384, BufferGrowth::Replaced)
+    );
+    let shrunk = buffer.with_room(600, Some(limit(1002)), make())?;
+    assert_eq!(
+        (shrunk.buffer.size, shrunk.growth),
+        (1000, BufferGrowth::Replaced)
     );
     Ok(())
 }

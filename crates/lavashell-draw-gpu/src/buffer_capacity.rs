@@ -49,12 +49,22 @@ impl CapacityLimit {
 }
 
 impl Shrinking {
-    const fn keeps(self, size: u64, needed: u64, held: u64) -> bool {
-        size >= needed
-            && match self {
-                Self::BelowAQuarterUsed => size / 4 <= held,
-                Self::Never => true,
+    fn shrunk_capacity(
+        self,
+        size: NonZeroU64,
+        limit: Option<CapacityLimit>,
+        requested: u64,
+        smallest: u64,
+    ) -> Result<Option<NonZeroU64>, GpuDrawError> {
+        match self {
+            Self::Never => Ok(None),
+            Self::BelowAQuarterUsed if size.get() / 4 <= requested => Ok(None),
+            Self::BelowAQuarterUsed => {
+                let shrunk =
+                    grown_capacity(limit, requested, smallest.max(requested.saturating_mul(2)))?;
+                Ok((shrunk < size).then_some(shrunk))
             }
+        }
     }
 }
 
@@ -124,22 +134,29 @@ impl<Buffer> HeldBuffer<Buffer> {
         let requested = u64::try_from(bytes).map_err(&out_of_range)?;
         let smallest = u64::try_from(self.smallest).map_err(out_of_range)?;
         let needed = grown_capacity(limit, requested, smallest)?;
-        match &self.held {
-            Some((buffer, size)) if self.shrinking.keeps(size.get(), needed.get(), requested) => {
-                Ok(BufferRoom {
-                    buffer: Arc::clone(buffer),
-                    growth: BufferGrowth::Kept,
-                })
+        let replacement = match &self.held {
+            Some((buffer, size)) if *size >= needed => {
+                match self
+                    .shrinking
+                    .shrunk_capacity(*size, limit, requested, smallest)?
+                {
+                    None => {
+                        return Ok(BufferRoom {
+                            buffer: Arc::clone(buffer),
+                            growth: BufferGrowth::Kept,
+                        });
+                    }
+                    Some(shrunk) => shrunk,
+                }
             }
-            Some(_) | None => {
-                let buffer = create(needed)?;
-                self.held = Some((Arc::clone(&buffer), needed));
-                Ok(BufferRoom {
-                    buffer,
-                    growth: BufferGrowth::Replaced,
-                })
-            }
-        }
+            Some(_) | None => needed,
+        };
+        let buffer = create(replacement)?;
+        self.held = Some((Arc::clone(&buffer), replacement));
+        Ok(BufferRoom {
+            buffer,
+            growth: BufferGrowth::Replaced,
+        })
     }
 
     pub fn reserve<Failure: From<GpuDrawError>>(
