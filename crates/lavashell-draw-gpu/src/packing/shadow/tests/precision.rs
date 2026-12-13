@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::WorkingSpace;
 use crate::error::GpuDrawError;
-use crate::packing::test_support::{NoExternalImages, SurfacePacker, pack_specialized_in_space};
+use crate::packing::test_support::{
+    NoExternalImages, SurfacePacker, pack_settled_specialized_in_space,
+};
 use lavashell_draw::{
     AtlasFormat, CornerRadii, FramePlanner, FrameSession, OutputColorSpace, PixelExtent, PixelRect,
     PositiveScalar, RoundedRect, RoundedShadow, ShadowInterior, WorkingColor,
@@ -21,7 +23,7 @@ fn linear_srgb_packs_cached_shadows_as_r8_and_separates_keys_from_linear_rec2020
         color: WorkingColor::from_srgb_u8(0, 0, 0, 140),
         interior: ShadowInterior::Cut,
     };
-    let packed = pack_specialized_in_space(512, WorkingSpace::LinearSrgb, |leaf| {
+    let packed = pack_settled_specialized_in_space(512, WorkingSpace::LinearSrgb, |leaf| {
         leaf.rounded_shadow(shadow);
         Ok(())
     })?;
@@ -44,9 +46,25 @@ fn linear_srgb_packs_cached_shadows_as_r8_and_separates_keys_from_linear_rec2020
         WorkingSpace::LinearSrgb,
         true,
     )?;
+    assert_eq!(surface.frame.mask_uploads.len(), 0);
+    surface.pack_plan_in_space(
+        &plan,
+        &NoExternalImages,
+        headroom,
+        WorkingSpace::LinearSrgb,
+        true,
+    )?;
     assert_eq!(surface.frame.mask_uploads.len(), 1);
     assert_eq!(surface.frame.mask_uploads[0].slot.format, AtlasFormat::R8);
 
+    surface.pack_plan_in_space(
+        &plan,
+        &NoExternalImages,
+        headroom,
+        WorkingSpace::LinearRec2020,
+        true,
+    )?;
+    assert_eq!(surface.frame.mask_uploads.len(), 0);
     surface.pack_plan_in_space(
         &plan,
         &NoExternalImages,
@@ -61,7 +79,7 @@ fn linear_srgb_packs_cached_shadows_as_r8_and_separates_keys_from_linear_rec2020
         color: WorkingColor::from_srgb_u8(255, 255, 255, 200),
         ..shadow
     };
-    let glow_packed = pack_specialized_in_space(512, WorkingSpace::LinearSrgb, |leaf| {
+    let glow_packed = pack_settled_specialized_in_space(512, WorkingSpace::LinearSrgb, |leaf| {
         leaf.rounded_shadow(bright_glow);
         Ok(())
     })?;

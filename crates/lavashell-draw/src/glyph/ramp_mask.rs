@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::atlas::AtlasFormat;
 use super::mask_keys::AtlasMaskKey;
 use super::{GlyphMask, GlyphMaskPixels};
 use crate::DrawError;
@@ -203,6 +204,20 @@ impl<'spec> RampMaskSpec<'spec> {
         AtlasMaskKey::Ramp(self.key.clone())
     }
 
+    #[must_use]
+    pub const fn format(&self) -> AtlasFormat {
+        match self.key.encoding {
+            RampEncoding::LinearRec2020F16 => AtlasFormat::Rgba16F,
+            RampEncoding::SrgbRgba8 | RampEncoding::SrgbRgba8OpaqueClamped => {
+                AtlasFormat::Rgba8Srgb
+            }
+        }
+    }
+
+    pub fn extent(&self) -> Result<PixelExtent, DrawError> {
+        PixelExtent::new(RAMP_SAMPLES, 1)
+    }
+
     pub fn rasterize(&self) -> Result<Option<GlyphMask>, DrawError> {
         match self.key.encoding {
             RampEncoding::LinearRec2020F16 => self.rasterize_f16(),
@@ -212,7 +227,7 @@ impl<'spec> RampMaskSpec<'spec> {
     }
 
     fn rasterize_f16(&self) -> Result<Option<GlyphMask>, DrawError> {
-        let extent = PixelExtent::new(RAMP_SAMPLES, 1)?;
+        let extent = self.extent()?;
         let last = f64::from(RAMP_SAMPLES - 1);
         let mut samples = Vec::with_capacity(extent.pixel_count());
         for sample in 0..RAMP_SAMPLES {
@@ -244,7 +259,7 @@ impl<'spec> RampMaskSpec<'spec> {
     }
 
     fn rasterize_srgb_rgba8(&self, saturate_opaque: bool) -> Result<Option<GlyphMask>, DrawError> {
-        let extent = PixelExtent::new(RAMP_SAMPLES, 1)?;
+        let extent = self.extent()?;
         let last = f64::from(RAMP_SAMPLES - 1);
         let mut texels = Vec::with_capacity(extent.pixel_count());
         for sample in 0..RAMP_SAMPLES {

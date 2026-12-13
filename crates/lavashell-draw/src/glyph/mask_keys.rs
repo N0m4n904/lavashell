@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::atlas::AtlasFormat;
 use super::ramp_mask::RampMaskKey;
 use super::{GlyphMask, GlyphMaskKey, GlyphMaskPixels, coverage_byte};
 use crate::DrawError;
@@ -41,6 +42,14 @@ enum_with_values! {
 }
 
 impl MaskPrecision {
+    #[must_use]
+    pub const fn atlas_format(self) -> AtlasFormat {
+        match self {
+            Self::Unorm8 => AtlasFormat::R8,
+            Self::Float16 => AtlasFormat::R16F,
+        }
+    }
+
     #[must_use]
     pub fn for_srgb_shadow(color: WorkingColor) -> Self {
         let Some(channels) = color.to_srgb_premultiplied() else {
@@ -269,6 +278,16 @@ impl PathMaskSpec {
     #[must_use]
     pub fn key(&self) -> AtlasMaskKey {
         AtlasMaskKey::Path(self.key.clone())
+    }
+
+    #[must_use]
+    pub const fn format(&self) -> AtlasFormat {
+        self.key.precision.atlas_format()
+    }
+
+    #[must_use]
+    pub const fn extent(&self) -> PixelExtent {
+        self.extent
     }
 
     #[must_use]

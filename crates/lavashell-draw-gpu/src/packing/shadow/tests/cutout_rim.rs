@@ -4,7 +4,7 @@ use crate::error::GpuDrawError;
 use crate::packing::axis_rrect::AxisRrectGeometry;
 use crate::packing::geometry::{covered_hole, instance_quads, rect_area};
 use crate::packing::test_support::{
-    PackedSpecialized, assert_pairwise_disjoint, pack_specialized, quad_rect,
+    PackedSpecialized, assert_pairwise_disjoint, pack_settled_specialized, quad_rect,
 };
 use lavashell_draw::{
     AffineTransform, AtlasFormat, Clip, ClipShape, ClipSide, CornerRadii, CornerRadius, DrawError,
@@ -175,7 +175,7 @@ fn cut_shadow(caster: RoundedRect) -> Result<RoundedShadow, GpuDrawError> {
 
 fn packed_cut_shadow_rims(caster: RoundedRect) -> Result<Vec<PixelRect>, GpuDrawError> {
     let shadow = cut_shadow(caster)?;
-    let packed = pack_specialized(512, |leaf| {
+    let packed = pack_settled_specialized(512, |leaf| {
         leaf.rounded_shadow(shadow);
         Ok(())
     })?;
@@ -254,7 +254,7 @@ fn cached_cut_shadow_routes_outer_to_rects_and_axis_cutout_rim_to_axis_rounded()
     let caster_rect = PixelRect::from_edges(120.0, 120.0, 320.0, 240.0)?;
     let caster = RoundedRect::new(caster_rect, CornerRadii::uniform(16.0)?);
     let shadow = cut_shadow(caster)?;
-    let packed = pack_specialized(512, |leaf| {
+    let packed = pack_settled_specialized(512, |leaf| {
         leaf.rounded_shadow(shadow);
         Ok(())
     })?;
@@ -277,7 +277,7 @@ fn outside_clipped_cached_drop_shadow_routes_outer_to_rects_and_axis_cutout_rim_
         shape: ClipShape::RoundedRect(card),
         side: ClipSide::Outside,
     };
-    let packed = pack_specialized(512, |leaf| {
+    let packed = pack_settled_specialized(512, |leaf| {
         leaf.clipped(outside, |clipped| clipped.rounded_shadow(shadow));
         Ok(())
     })?;
@@ -315,7 +315,7 @@ fn rounded_card_and_pill_cut_shadows_emit_only_corner_rims_and_sharp_card_emits_
     assert_cutout_covers_every_non_enclosed_pixel(pill, &pill_rims, &[])?;
 
     let sharp_shadow = cut_shadow(RoundedRect::sharp(card_rect))?;
-    let packed_sharp = pack_specialized(512, |leaf| {
+    let packed_sharp = pack_settled_specialized(512, |leaf| {
         leaf.rounded_shadow(sharp_shadow);
         Ok(())
     })?;
@@ -377,7 +377,7 @@ fn cutout_rim_handles_clip_holes_no_band_ellipse_and_large_f32_coordinates()
     assert_cutout_covers_every_non_enclosed_pixel(caster, &trimmed, &[hole_rect])?;
 
     let clipped_shadow = cut_shadow(caster)?;
-    let packed_hole = pack_specialized(512, |leaf| {
+    let packed_hole = pack_settled_specialized(512, |leaf| {
         leaf.clipped(hole_clip, |clipped| clipped.rounded_shadow(clipped_shadow));
         Ok(())
     })?;
@@ -450,7 +450,7 @@ fn clip_hole_covering_every_non_enclosed_rim_pixel_drops_axis_cutout_rim()
         side: ClipSide::Outside,
     };
     let shadow = cut_shadow(caster)?;
-    let packed = pack_specialized(512, |leaf| {
+    let packed = pack_settled_specialized(512, |leaf| {
         leaf.clipped(hole_clip, |clipped| clipped.rounded_shadow(shadow));
         Ok(())
     })?;

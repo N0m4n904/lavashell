@@ -103,7 +103,7 @@ fn drive_until_compiled(
 }
 
 #[test]
-fn unbuilt_specialized_pipeline_falls_back_to_full_and_adopts_from_real_worker()
+fn unbuilt_specialized_pipeline_compiles_specialized_warms_full_and_falls_back_once_full_is_built()
 -> Result<(), DeviceTestFailure> {
     let device = open_test_device()?;
     let mut reference = VulkanDrawBackend::probing(Pipelines::new(
@@ -123,22 +123,22 @@ fn unbuilt_specialized_pipeline_falls_back_to_full_and_adopts_from_real_worker()
     let clipped_key = shape_key(MenuGroup::Clipped.group(), TargetFormat::Rgba16F);
 
     assert_eq!(working(&mut backend, &rect_plan)?, expected_rect);
-    assert!(backend.resources.pipelines.is_built(full_key));
-    assert!(!backend.resources.pipelines.is_built(rects_key));
+    assert!(backend.resources.pipelines.is_built(rects_key));
+    assert!(!backend.resources.pipelines.is_built(full_key));
     assert!(
         backend
             .resources
             .routing
             .compiler
             .as_ref()
-            .is_some_and(|compiler| compiler.is_in_flight(rects_key))
+            .is_some_and(|compiler| compiler.is_in_flight(full_key))
     );
 
-    drive_until_compiled(&mut backend, &[rects_key], |backend| {
+    drive_until_compiled(&mut backend, &[full_key], |backend| {
         drawn(backend, &rect_plan)
     })?;
-    assert!(backend.resources.pipelines.is_built(rects_key));
-    let built_on_render_thread = u64::from(backend.resources.pipelines.is_built(full_key))
+    assert!(backend.resources.pipelines.is_built(full_key));
+    let built_on_render_thread = u64::from(backend.resources.pipelines.is_built(rects_key))
         + u64::from(
             backend
                 .resources
@@ -186,7 +186,7 @@ fn unbuilt_specialized_pipeline_falls_back_to_full_and_adopts_from_real_worker()
 }
 
 #[test]
-fn srgb_direct_target_falls_back_to_full_and_compiles_specialized_srgb_pipeline_asynchronously()
+fn srgb_direct_target_compiles_specialized_warms_full_and_falls_back_to_built_full_asynchronously()
 -> Result<(), DeviceTestFailure> {
     let device = open_test_device()?;
     let cache = PipelineCache::new(&device, None)?;
@@ -199,22 +199,22 @@ fn srgb_direct_target_falls_back_to_full_and_compiles_specialized_srgb_pipeline_
     let clipped_srgb = shape_key(MenuGroup::Clipped.group(), TargetFormat::Rgba8Srgb);
 
     awaited(&mut backend, &mut target, &rect_plan)?;
-    assert!(backend.resources.pipelines.is_built(full_srgb));
-    assert!(!backend.resources.pipelines.is_built(rects_srgb));
+    assert!(backend.resources.pipelines.is_built(rects_srgb));
+    assert!(!backend.resources.pipelines.is_built(full_srgb));
     assert!(
         backend
             .resources
             .routing
             .compiler
             .as_ref()
-            .is_some_and(|compiler| compiler.is_in_flight(rects_srgb))
+            .is_some_and(|compiler| compiler.is_in_flight(full_srgb))
     );
 
-    drive_until_compiled(&mut backend, &[rects_srgb], |backend| {
+    drive_until_compiled(&mut backend, &[full_srgb], |backend| {
         awaited(backend, &mut target, &rect_plan)
     })?;
-    assert!(backend.resources.pipelines.is_built(rects_srgb));
-    let built_on_render_thread = u64::from(backend.resources.pipelines.is_built(full_srgb));
+    assert!(backend.resources.pipelines.is_built(full_srgb));
+    let built_on_render_thread = u64::from(backend.resources.pipelines.is_built(rects_srgb));
     assert_eq!(cache.pipelines_built(), built_on_render_thread + 1);
     assert!(
         backend
@@ -277,16 +277,16 @@ fn forbidden_probes_and_new_backend_compile_asynchronously_without_probing()
         let renderer_cache = Arc::clone(backend.resources.pipelines.cache());
 
         let frame_one = working(&mut backend, &rect_plan)?;
-        assert!(backend.resources.pipelines.is_built(full_key));
-        assert!(!backend.resources.pipelines.is_built(rects_key));
+        assert!(backend.resources.pipelines.is_built(rects_key));
+        assert!(!backend.resources.pipelines.is_built(full_key));
         assert!(calibration_of(&mut backend).is_none());
 
-        drive_until_compiled(&mut backend, &[rects_key], |backend| {
+        drive_until_compiled(&mut backend, &[full_key], |backend| {
             drawn(backend, &rect_plan)
         })?;
         assert_eq!(working(&mut backend, &rect_plan)?, frame_one);
-        assert!(backend.resources.pipelines.is_built(rects_key));
-        let built_on_render_thread = u64::from(backend.resources.pipelines.is_built(full_key))
+        assert!(backend.resources.pipelines.is_built(full_key));
+        let built_on_render_thread = u64::from(backend.resources.pipelines.is_built(rects_key))
             + u64::from(
                 backend
                     .resources

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::geometry::PixelExtent;
-use crate::glyph::GlyphMaskKey;
+use crate::glyph::{AtlasFormat, GlyphMaskKey};
 use crate::image_brush::ExternalImageId;
 use crate::program::ProgramId;
 use crate::scalar::ScalarError;
@@ -59,6 +59,15 @@ pub enum DrawError {
     BlurTooWide { sigma: f64 },
     #[error("the pixel buffer contains {actual} pixels, but the extent needs {expected}")]
     PixelBufferLength { expected: usize, actual: usize },
+    #[error(
+        "an optional mask declared as {expected_format:?} {expected_extent} rasterised as {actual_format:?} {actual_extent}"
+    )]
+    OptionalMaskMismatch {
+        expected_format: AtlasFormat,
+        expected_extent: PixelExtent,
+        actual_format: AtlasFormat,
+        actual_extent: PixelExtent,
+    },
     #[error("the plan has the extent {plan}, but the target has the extent {target}")]
     TargetExtentMismatch {
         plan: PixelExtent,
@@ -119,6 +128,7 @@ impl NamesNextStep for DrawError {
             Self::Scalar(error) => error.next_step(),
             Self::TargetExtentMismatch { .. }
             | Self::PixelBufferLength { .. }
+            | Self::OptionalMaskMismatch { .. }
             | Self::UnregisteredProgram { .. }
             | Self::UnboundExternalImage(_)
             | Self::ProgramParameters { .. }

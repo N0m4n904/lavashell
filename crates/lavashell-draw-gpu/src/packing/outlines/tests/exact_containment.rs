@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{OutlinePackTestFailure, glyph_run_of_size, gradient, pack_scene, rounded_rect, solid};
 use crate::error::GpuDrawError;
+use crate::packing::test_support::pack_settled_specialized;
 use lavashell_draw::{
     AtlasFormat, DrawError, FillRule, PathCommand, PathContour, PathData, PixelRect, RetainedLeaf,
     RoundedRect, VectorPoint,
@@ -30,7 +31,7 @@ fn icon_inside_rounded_tile_outside_inscribed_bands_strips_clip_and_uses_path_ma
     let tile = rounded_rect([10.0, 10.0, 66.0, 66.0], 16.0)?;
     let icon = diamond_in([25.0, 25.0, 51.0, 51.0])?;
 
-    let local_packed = pack_scene(|leaf| {
+    let local_packed = pack_settled_specialized(256, |leaf| {
         leaf.clipped(tile, |inside| {
             inside.fill_path(Arc::clone(&icon), FillRule::NonZero, solid());
         });
@@ -48,7 +49,7 @@ fn icon_inside_rounded_tile_outside_inscribed_bands_strips_clip_and_uses_path_ma
     let retained = RetainedLeaf::record(|leaf| {
         leaf.fill_path(icon, FillRule::NonZero, solid());
     })?;
-    let placed_packed = pack_scene(|leaf| {
+    let placed_packed = pack_settled_specialized(256, |leaf| {
         leaf.clipped(tile, |inside| inside.place_retained(&retained));
         Ok(())
     })?;

@@ -13,8 +13,8 @@ use crate::frame_inputs::ExternalSamplingKey;
 use crate::glyph_pages::AtlasPage;
 use crate::word_space::{narrow_to_f32, rect_edges};
 use lavashell_draw::{
-    ClipOutline, ClipSide, ClipStack, PixelRect, PrimitiveOp, PrimitivePaint, RoundedRectShape,
-    ShadowInterior, ShadowMaskPlan, ShadowParameters, ShapeId,
+    ClipOutline, ClipSide, ClipStack, OptionalMaskCadence, PixelRect, PrimitiveOp, PrimitivePaint,
+    RoundedRectShape, ShadowInterior, ShadowMaskPlan, ShadowParameters, ShapeId,
 };
 use lavashell_draw_shaders::ShaderFeature;
 use lavashell_draw_shaders::records::{BilinearMaskRecord, ShadowRecord};
@@ -417,8 +417,13 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         let Some(plan) = ShadowMaskPlan::of(params, max_side, precision) else {
             return Ok(None);
         };
-        let OptionalMaskPlacement::Placed(slot) =
-            self.place_optional_mask(plan.key(), || plan.rasterize(params).map(Some))?
+        let OptionalMaskPlacement::Placed(slot) = self.place_optional_mask(
+            plan.key(),
+            plan.format(),
+            plan.extent(),
+            OptionalMaskCadence::AfterRepeat,
+            || plan.rasterize(params).map(Some),
+        )?
         else {
             return Ok(None);
         };

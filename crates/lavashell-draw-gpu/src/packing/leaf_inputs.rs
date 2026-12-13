@@ -14,6 +14,7 @@ pub(super) enum LeafInput<Sampling> {
         slot: AtlasSlot,
     },
     MissingMask(AtlasMaskKey),
+    DeferredMask,
     Image {
         source: ImageSource,
         used: ImageUse,
@@ -52,6 +53,10 @@ impl<'frame, Sampling: ExternalSamplingKey> Packing<'frame, Sampling> {
         self.read(input);
     }
 
+    pub(super) fn defer_mask(&mut self) {
+        self.read(LeafInput::DeferredMask);
+    }
+
     pub(super) fn read_image(&mut self, source: &ImageSource, used: ImageUse) {
         self.read(LeafInput::Image {
             source: source.clone(),
@@ -80,6 +85,7 @@ impl<'frame, Sampling: ExternalSamplingKey> Packing<'frame, Sampling> {
                 self.atlas.touch_resident(*handle) == Some(*slot)
             }
             LeafInput::MissingMask(key) => self.atlas.resident_mask(key).is_none(),
+            LeafInput::DeferredMask => false,
             LeafInput::Image { source, used } => {
                 decoded_handle(source).is_some_and(|handle| *handle == used.handle)
             }
@@ -105,7 +111,9 @@ impl<'frame, Sampling: ExternalSamplingKey> Packing<'frame, Sampling> {
             match input {
                 LeafInput::Image { used, .. } => self.data.image_uses.push(used.clone()),
                 LeafInput::Bound { image, .. } => self.data.external_uses.push(image.clone()),
-                LeafInput::ResidentMask { .. } | LeafInput::MissingMask(_) => {}
+                LeafInput::ResidentMask { .. }
+                | LeafInput::MissingMask(_)
+                | LeafInput::DeferredMask => {}
             }
         }
     }

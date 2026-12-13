@@ -149,6 +149,7 @@ impl DrawFailure {
                 Self::Drawing(DrawingFailure::UnboundExternalImage)
             }
             DrawError::PixelBufferLength { .. }
+            | DrawError::OptionalMaskMismatch { .. }
             | DrawError::TargetExtentMismatch { .. }
             | DrawError::UnfinishedFrameAfterTheDrawnOne { .. } => {
                 Self::Drawing(DrawingFailure::MismatchedDrawState)

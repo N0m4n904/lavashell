@@ -5,18 +5,20 @@ use crate::fast_hash::FastHashBuilder;
 use lavashell_enum_values::enum_with_values;
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use std::collections::{BTreeMap, HashMap};
-use std::ops::Bound;
 use unsubmitted::UnsubmittedChanges;
 
 mod consolidation;
+mod optional_masks;
 mod pages;
 mod residents;
 mod sizing;
 mod unsubmitted;
 mod working_set;
 
+pub use optional_masks::{OptionalAtlasPlacement, OptionalMaskCadence};
 pub use residents::ResidentHandle;
 
+use optional_masks::SeenOptionalMasks;
 use pages::{Cell, FormatPages};
 use residents::{ResidentEntry, ResidentMask, UseOrder, UsedCell};
 use sizing::page_bytes;
@@ -91,6 +93,7 @@ pub struct GlyphAtlas {
     by_last_use: HashMap<AtlasFormat, BTreeMap<UseOrder, UsedCell>>,
     consolidated_side: HashMap<AtlasFormat, u32>,
     kept_pages: HashMap<AtlasFormat, Vec<bool>>,
+    seen_optional_masks: SeenOptionalMasks,
     unsubmitted: UnsubmittedChanges,
 }
 
@@ -138,6 +141,7 @@ impl GlyphAtlas {
             by_last_use: HashMap::new(),
             consolidated_side: HashMap::new(),
             kept_pages: HashMap::new(),
+            seen_optional_masks: SeenOptionalMasks::default(),
             unsubmitted: UnsubmittedChanges::default(),
         }
     }
@@ -162,6 +166,7 @@ impl GlyphAtlas {
 
     pub fn start_frame(&mut self, host: &dyn GlyphAtlasHost) {
         self.undo_unsubmitted_changes();
+        self.seen_optional_masks.discard_current_frame();
         self.trim_trailing_free_residents();
         self.frames = host.frames_in_flight();
         self.spare_memory_bytes = host.spare_memory_bytes();
@@ -175,6 +180,7 @@ impl GlyphAtlas {
 
     pub fn commit_frame(&mut self) {
         self.unsubmitted.commit_into(&mut self.free_residents);
+        self.seen_optional_masks.commit_frame();
         self.last_submitted = Some(self.frames.drawing());
         self.drop_pages_outside_the_working_set();
         self.trim_trailing_free_residents();
@@ -188,35 +194,6 @@ impl GlyphAtlas {
     #[must_use]
     pub fn contains_mask(&self, key: &AtlasMaskKey) -> bool {
         self.slots.contains_key(key)
-    }
-
-    pub fn try_place_all_optional<'mask>(
-        &mut self,
-        existing: impl IntoIterator<Item = &'mask AtlasMaskKey>,
-        masks: impl IntoIterator<Item = (AtlasMaskKey, &'mask GlyphMask)>,
-    ) -> Option<Vec<(AtlasMaskKey, AtlasPlacement)>> {
-        let earlier = std::mem::take(&mut self.unsubmitted);
-        for key in existing {
-            if self.resident_mask(key).is_none() {
-                self.undo_unsubmitted_changes();
-                self.unsubmitted = earlier;
-                return None;
-            }
-        }
-        let spare_before = self.spare_memory_bytes;
-        let mut placed = Vec::new();
-        for (key, mask) in masks {
-            let Some(placement) = self.try_place_optional(key.clone(), mask) else {
-                self.undo_unsubmitted_changes();
-                self.unsubmitted = earlier;
-                self.spare_memory_bytes = spare_before;
-                return None;
-            };
-            placed.push((key, placement));
-        }
-        let own = std::mem::replace(&mut self.unsubmitted, earlier);
-        self.unsubmitted.merge_later(own);
-        Some(placed)
     }
 
     pub fn resident(&mut self, key: &GlyphMaskKey) -> Option<AtlasSlot> {
@@ -253,31 +230,6 @@ impl GlyphAtlas {
             self.allocate_new_page(format, side, width, height)
         };
         Ok(AtlasPlacement::Uploaded(
-            self.record_placement(key, format, cell, mask),
-        ))
-    }
-
-    pub fn try_place_optional(
-        &mut self,
-        key: AtlasMaskKey,
-        mask: &GlyphMask,
-    ) -> Option<AtlasPlacement> {
-        if let Some(slot) = self.resident_mask(&key) {
-            return Some(AtlasPlacement::Resident(slot));
-        }
-        let (width, height) = (mask.extent().width(), mask.extent().height());
-        if width > self.largest_page_side || height > self.largest_page_side {
-            return None;
-        }
-        let format = AtlasFormat::of(mask.pixels());
-        self.keep_pages_before_change(format);
-        let cell = if let Some(cell) = self.existing_or_idle_cell(format, width, height) {
-            cell
-        } else {
-            let side = self.optional_page_side(format, width, height)?;
-            self.allocate_new_page(format, side, width, height)
-        };
-        Some(AtlasPlacement::Uploaded(
             self.record_placement(key, format, cell, mask),
         ))
     }
@@ -359,60 +311,6 @@ impl GlyphAtlas {
         self.unsubmitted.record_placement(&key);
         self.slots.extend([(key, resident_index)]);
         slot
-    }
-
-    fn idle_cell(&mut self, format: AtlasFormat, width: u32, height: u32) -> Option<Cell> {
-        let frames = self.frames;
-        let by_use = self.by_last_use.get_mut(&format)?;
-        let mut cursor = Bound::Unbounded;
-        let (order, resident_index) = loop {
-            let (&order, &used) = by_use.range((cursor, Bound::Unbounded)).next()?;
-            if frames.may_still_read(order.last_used) {
-                return None;
-            }
-            let Some(entry) = self.residents.get(used.resident).and_then(Option::as_ref) else {
-                assert!(
-                    self.residents
-                        .get(used.resident)
-                        .is_some_and(Option::is_some)
-                );
-                return None;
-            };
-            if entry.mask.last_used != order.last_used {
-                let new_order = entry.mask.use_order();
-                assert!(by_use.remove(&order).is_some());
-                by_use.extend([(new_order, used)]);
-                continue;
-            }
-            if used.room[0] >= width && used.room[1] >= height {
-                break (order, used.resident);
-            }
-            cursor = Bound::Excluded(order);
-        };
-        let Some(entry) = self
-            .residents
-            .get_mut(resident_index)
-            .and_then(Option::take)
-        else {
-            assert!(
-                self.residents
-                    .get(resident_index)
-                    .is_some_and(Option::is_some)
-            );
-            return None;
-        };
-        assert!(by_use.remove(&order).is_some());
-        assert_eq!(self.slots.remove(&entry.key), Some(resident_index));
-        let resident = entry.mask;
-        self.unsubmitted
-            .record_eviction(entry.key, resident_index, entry.version, resident);
-        Some(Cell {
-            page: resident.slot.page,
-            page_side: resident.slot.page_side,
-            left: resident.slot.left,
-            top: resident.slot.top,
-            room: resident.room,
-        })
     }
 
     fn full(

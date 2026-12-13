@@ -246,6 +246,30 @@ pub(super) fn pack_specialized_in_space(
     working_space: crate::WorkingSpace,
     record: impl FnOnce(&mut LeafDraft) -> Result<(), DrawError>,
 ) -> Result<PackedSpecialized, GpuDrawError> {
+    pack_specialized_frames(side, working_space, 1, record)
+}
+
+pub(super) fn pack_settled_specialized(
+    side: u32,
+    record: impl FnOnce(&mut LeafDraft) -> Result<(), DrawError>,
+) -> Result<PackedSpecialized, GpuDrawError> {
+    pack_specialized_frames(side, crate::WorkingSpace::LinearRec2020, 2, record)
+}
+
+pub(super) fn pack_settled_specialized_in_space(
+    side: u32,
+    working_space: crate::WorkingSpace,
+    record: impl FnOnce(&mut LeafDraft) -> Result<(), DrawError>,
+) -> Result<PackedSpecialized, GpuDrawError> {
+    pack_specialized_frames(side, working_space, 2, record)
+}
+
+fn pack_specialized_frames(
+    side: u32,
+    working_space: crate::WorkingSpace,
+    frames: usize,
+    record: impl FnOnce(&mut LeafDraft) -> Result<(), DrawError>,
+) -> Result<PackedSpecialized, GpuDrawError> {
     let extent = PixelExtent::new(side, side)?;
     let mut session = FrameSession::default();
     let mut draft = session.begin(extent);
@@ -254,19 +278,27 @@ pub(super) fn pack_specialized_in_space(
     drawn?;
     let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
     let mut packer = SurfacePacker::with_partition(side, Partition::specialized())?;
-    packer.pack_plan_in_space(
-        &plan,
-        &NoExternalImages,
-        OutputColorSpace::SrgbRgba8.headroom(),
-        working_space,
-        true,
-    )?;
-    let mut space_bytes = vec![0_u8; packer.frame.space_bytes()];
-    let staged = packer.frame.staged_bytes.as_bytes();
-    for write in &packer.frame.space_writes {
-        let source = staged_byte_range(write.source_offset, write.size.get())?;
-        let destination = staged_byte_range(write.destination_offset, write.size.get())?;
-        space_bytes[destination].copy_from_slice(&staged[source]);
+    let mut space_bytes = Vec::new();
+    let mut remaining = frames;
+    while remaining > 0 {
+        remaining -= 1;
+        packer.pack_plan_in_space(
+            &plan,
+            &NoExternalImages,
+            OutputColorSpace::SrgbRgba8.headroom(),
+            working_space,
+            true,
+        )?;
+        let needed = packer.frame.space_bytes();
+        if space_bytes.len() < needed {
+            space_bytes.resize(needed, 0);
+        }
+        let staged = packer.frame.staged_bytes.as_bytes();
+        for write in &packer.frame.space_writes {
+            let source = staged_byte_range(write.source_offset, write.size.get())?;
+            let destination = staged_byte_range(write.destination_offset, write.size.get())?;
+            space_bytes[destination].copy_from_slice(&staged[source]);
+        }
     }
     let mut runs = Vec::new();
     let mut backdrop_groups = Vec::new();

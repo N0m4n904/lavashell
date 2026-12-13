@@ -9,8 +9,8 @@ use crate::frame_inputs::ExternalSamplingKey;
 use crate::glyph_pages::AtlasPage;
 use crate::word_space::narrow_to_f32;
 use lavashell_draw::{
-    AffineTransform, PathMaskMode, PathMaskSpec, PathShape, PixelRect, Placement, PrimitiveOp,
-    PrimitivePaint,
+    AffineTransform, OptionalMaskCadence, PathMaskMode, PathMaskSpec, PathShape, PixelRect,
+    Placement, PrimitiveOp, PrimitivePaint,
 };
 use lavashell_draw_shaders::records::AffineMaskRecord;
 use lavashell_draw_shaders::shader_codes::{MaskSampling, ShaderCode, ShapeKind};
@@ -91,7 +91,13 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         else {
             return Ok(None);
         };
-        let slot = match self.place_optional_mask(spec.key(), || spec.rasterize())? {
+        let slot = match self.place_optional_mask(
+            spec.key(),
+            spec.format(),
+            spec.extent(),
+            OptionalMaskCadence::AfterRepeat,
+            || spec.rasterize(),
+        )? {
             OptionalMaskPlacement::Placed(slot) => slot,
             OptionalMaskPlacement::Empty => return Ok(Some(Vec::new())),
             OptionalMaskPlacement::Fallback => return Ok(None),

@@ -2,7 +2,8 @@
 use crate::WorkingSpace;
 use crate::error::GpuDrawError;
 use crate::packing::test_support::{
-    NoExternalImages, SurfacePacker, pack_specialized, pack_specialized_in_space,
+    NoExternalImages, SurfacePacker, pack_settled_specialized, pack_settled_specialized_in_space,
+    pack_specialized,
 };
 use crate::steps::{GeometryRun, Shading, Step};
 use lavashell_draw::{
@@ -57,7 +58,7 @@ fn small_unclipped_paths_at_different_integer_offsets_share_one_r16f_mask_in_rec
 -> Result<(), GpuDrawError> {
     let icon = icon_diamond(24.0)?;
     let paint = Paint::solid(WorkingColor::from_srgb_u8(240, 240, 240, 255));
-    let packed = pack_specialized(256, |leaf| {
+    let packed = pack_settled_specialized(256, |leaf| {
         leaf.transformed(AffineTransform::translation(10.0, 12.0)?, |at| {
             at.fill_path(Arc::clone(&icon), FillRule::NonZero, paint.clone());
         });
@@ -80,7 +81,7 @@ fn small_unclipped_paths_at_different_integer_offsets_share_one_r16f_mask_in_rec
 fn gradient_small_path_routes_to_rect_gradients_with_r16f_mask() -> Result<(), GpuDrawError> {
     let icon = icon_diamond(24.0)?;
     let paint = linear_gradient()?;
-    let packed = pack_specialized(128, |leaf| {
+    let packed = pack_settled_specialized(128, |leaf| {
         leaf.fill_path(icon, FillRule::NonZero, paint);
         Ok(())
     })?;
@@ -178,6 +179,9 @@ fn retained_leaf_with_cached_path_mask_repacks_when_placement_adds_curved_or_fra
     let mut packer = SurfacePacker::with_partition(128, Partition::specialized())?;
     let mut session = FrameSession::default();
     pack_retained_frame(&mut packer, &mut session, &retained, true, None)?;
+    assert_eq!(frame_groups(&packer), [MenuGroup::Paths.group()]);
+    assert_eq!(packer.frame.mask_uploads.len(), 0);
+    pack_retained_frame(&mut packer, &mut session, &retained, true, None)?;
     assert_eq!(frame_groups(&packer), [MenuGroup::Rects.group()]);
     assert_eq!(packer.frame.mask_uploads.len(), 1);
 
@@ -191,6 +195,8 @@ fn retained_leaf_with_cached_path_mask_repacks_when_placement_adds_curved_or_fra
     )?;
     assert_eq!(frame_groups(&packer), [MenuGroup::Paths.group()]);
 
+    pack_retained_frame(&mut packer, &mut session, &retained, true, None)?;
+    assert_eq!(frame_groups(&packer), [MenuGroup::Paths.group()]);
     pack_retained_frame(&mut packer, &mut session, &retained, true, None)?;
     assert_eq!(frame_groups(&packer), [MenuGroup::Rects.group()]);
 
@@ -220,6 +226,11 @@ fn retained_leaf_with_cached_path_mask_reuploads_after_mask_page_eviction()
     let mut packer = SurfacePacker::with_partition(128, Partition::specialized())?;
     let mut session = FrameSession::default();
     pack_retained_frame(&mut packer, &mut session, &retained, true, None)?;
+    assert_eq!(frame_groups(&packer), [MenuGroup::Paths.group()]);
+    assert_eq!(packer.frame.mask_uploads.len(), 0);
+    assert_eq!(packer.atlas.page_count(AtlasFormat::R16F), 0);
+
+    pack_retained_frame(&mut packer, &mut session, &retained, true, None)?;
     assert_eq!(frame_groups(&packer), [MenuGroup::Rects.group()]);
     assert_eq!(packer.frame.mask_uploads.len(), 1);
     assert_eq!(packer.atlas.page_count(AtlasFormat::R16F), 1);
@@ -231,6 +242,10 @@ fn retained_leaf_with_cached_path_mask_reuploads_after_mask_page_eviction()
     pack_retained_frame(&mut packer, &mut session, &retained, false, None)?;
     pack_retained_frame(&mut packer, &mut session, &retained, false, None)?;
     assert_eq!(packer.atlas.page_count(AtlasFormat::R16F), 0);
+
+    pack_retained_frame(&mut packer, &mut session, &retained, true, None)?;
+    assert_eq!(frame_groups(&packer), [MenuGroup::Paths.group()]);
+    assert_eq!(packer.frame.mask_uploads.len(), 0);
 
     pack_retained_frame(&mut packer, &mut session, &retained, true, None)?;
     assert_eq!(frame_groups(&packer), [MenuGroup::Rects.group()]);
@@ -255,7 +270,7 @@ fn rotating_filled_and_stroked_paths_hit_cached_affine_mask_with_zero_reuploads(
     let extent = PixelExtent::new(256, 256)?;
     let headroom = OutputColorSpace::SrgbRgba8.headroom();
 
-    for (frame_index, angle) in [0.37, 1.2, 2.5].into_iter().enumerate() {
+    for (frame_index, angle) in [0.37, 1.2, 2.5, 3.1].into_iter().enumerate() {
         let filled_at = AffineTransform::translation(64.0, 64.0)?
             .concat(AffineTransform::rotation(angle)?)?
             .concat(AffineTransform::translation(-12.0, -12.0)?)?;
@@ -273,9 +288,13 @@ fn rotating_filled_and_stroked_paths_hit_cached_affine_mask_with_zero_reuploads(
         });
         let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
         packer.pack_plan(&plan, &NoExternalImages, headroom, true)?;
-        assert_eq!(frame_groups(&packer), [MenuGroup::Rects.group()]);
-        let expected_uploads = if frame_index == 0 { 2 } else { 0 };
+        let expected_uploads = if frame_index == 1 { 2 } else { 0 };
         assert_eq!(packer.frame.mask_uploads.len(), expected_uploads);
+        if frame_index == 0 {
+            assert_eq!(frame_groups(&packer), [MenuGroup::Paths.group()]);
+            continue;
+        }
+        assert_eq!(frame_groups(&packer), [MenuGroup::Rects.group()]);
         let words = packer.frame.range.words.as_slice();
         let instances = &packer.frame.range.instances;
         assert_eq!(instances.len(), 2);
@@ -302,9 +321,14 @@ fn subpixel_scrolling_non_rotated_paths_reuse_cached_affine_mask_across_frames()
     let headroom = OutputColorSpace::SrgbRgba8.headroom();
     let scale = 2.0 * (16.0 / 24.0);
 
-    for (frame_index, [dx, dy]) in [[10.13, 20.27], [10.47, 25.81], [11.02, 31.19]]
-        .into_iter()
-        .enumerate()
+    for (frame_index, [dx, dy]) in [
+        [10.13, 20.27],
+        [10.47, 25.81],
+        [11.02, 31.19],
+        [11.55, 36.42],
+    ]
+    .into_iter()
+    .enumerate()
     {
         let at =
             AffineTransform::translation(dx, dy)?.concat(AffineTransform::scale(scale, scale)?)?;
@@ -316,9 +340,13 @@ fn subpixel_scrolling_non_rotated_paths_reuse_cached_affine_mask_across_frames()
         });
         let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
         packer.pack_plan(&plan, &NoExternalImages, headroom, true)?;
-        assert_eq!(frame_groups(&packer), [MenuGroup::Rects.group()]);
-        let expected_uploads = usize::from(frame_index == 0);
+        let expected_uploads = usize::from(frame_index == 1);
         assert_eq!(packer.frame.mask_uploads.len(), expected_uploads);
+        if frame_index == 0 {
+            assert_eq!(frame_groups(&packer), [MenuGroup::Paths.group()]);
+            continue;
+        }
+        assert_eq!(frame_groups(&packer), [MenuGroup::Rects.group()]);
         let instances = &packer.frame.range.instances;
         assert_eq!(instances.len(), 1);
         assert_eq!(instances[0].shape[0], ShapeKind::Glyph.code());
@@ -364,6 +392,14 @@ fn enclosed_rounded_local_and_placement_clips_allow_cached_path_masks() -> Resul
         OutputColorSpace::SrgbRgba8.headroom(),
         true,
     )?;
+    assert_eq!(frame_groups(&packer), [MenuGroup::Paths.group()]);
+    assert_eq!(packer.frame.mask_uploads.len(), 0);
+    packer.pack_plan(
+        &local_plan,
+        &NoExternalImages,
+        OutputColorSpace::SrgbRgba8.headroom(),
+        true,
+    )?;
     assert_eq!(frame_groups(&packer), [MenuGroup::Rects.group()]);
     assert_eq!(packer.frame.mask_uploads.len(), 1);
     assert_eq!(packer.frame.range.instances.len(), 1);
@@ -396,7 +432,7 @@ fn linear_srgb_packs_cached_path_masks_as_r8_and_separates_keys_from_linear_rec2
 -> Result<(), GpuDrawError> {
     let icon = icon_diamond(24.0)?;
     let paint = Paint::solid(WorkingColor::from_srgb_u8(240, 240, 240, 255));
-    let packed = pack_specialized_in_space(128, WorkingSpace::LinearSrgb, |leaf| {
+    let packed = pack_settled_specialized_in_space(128, WorkingSpace::LinearSrgb, |leaf| {
         leaf.transformed(AffineTransform::translation(10.0, 12.0)?, |at| {
             at.fill_path(Arc::clone(&icon), FillRule::NonZero, paint.clone());
         });
@@ -426,9 +462,25 @@ fn linear_srgb_packs_cached_path_masks_as_r8_and_separates_keys_from_linear_rec2
         WorkingSpace::LinearSrgb,
         true,
     )?;
+    assert_eq!(surface.frame.mask_uploads.len(), 0);
+    surface.pack_plan_in_space(
+        &plan,
+        &NoExternalImages,
+        headroom,
+        WorkingSpace::LinearSrgb,
+        true,
+    )?;
     assert_eq!(surface.frame.mask_uploads.len(), 1);
     assert_eq!(surface.frame.mask_uploads[0].slot.format, AtlasFormat::R8);
 
+    surface.pack_plan_in_space(
+        &plan,
+        &NoExternalImages,
+        headroom,
+        WorkingSpace::LinearRec2020,
+        true,
+    )?;
+    assert_eq!(surface.frame.mask_uploads.len(), 0);
     surface.pack_plan_in_space(
         &plan,
         &NoExternalImages,

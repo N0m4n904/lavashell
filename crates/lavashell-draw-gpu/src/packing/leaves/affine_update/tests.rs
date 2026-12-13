@@ -173,12 +173,7 @@ fn direct_affine_update_hits_for_rotated_solid_paths_and_declines_curved_clip_or
 
     let first_draft = build_rotating_scene(&mut session, extent, &leaf, scale, 0.3, 0.0, None)?;
     let first_plan = planner.plan(first_draft.finish_borrowed())?;
-    packer.pack_plan(
-        &first_plan,
-        &NoExternalImages,
-        OutputHeadroom::Unbounded,
-        true,
-    )?;
+    pack_plan_frames(&mut packer, &first_plan, 2, true)?;
     let initial_packed = resident_packed(&packer, &leaf)?;
 
     let rotated_draft = build_rotating_scene(&mut session, extent, &leaf, scale, 1.15, 1.4, None)?;
@@ -189,12 +184,7 @@ fn direct_affine_update_hits_for_rotated_solid_paths_and_declines_curved_clip_or
 
     let mut fresh_surface = SurfacePacker::new(SIDE)?;
     let fresh_plan = FramePlanner::default().plan(rotated_scene)?;
-    fresh_surface.pack_plan(
-        &fresh_plan,
-        &NoExternalImages,
-        OutputHeadroom::Unbounded,
-        true,
-    )?;
+    pack_plan_frames(&mut fresh_surface, &fresh_plan, 2, true)?;
     let fresh_leaf = resident_packed(&fresh_surface, &leaf)?;
     assert_eq!(header.as_slice(), fresh_leaf.range.header.as_slice());
     assert!(updated.range.image().eq(fresh_leaf.range.image()));
@@ -260,8 +250,11 @@ fn rotating_retained_path_leaf_keeps_blocks_and_matches_fresh_pack()
         let plan = planner.plan(scene)?;
         packer.pack_plan(&plan, &NoExternalImages, OutputHeadroom::Unbounded, true)?;
 
-        let expected_uploads = if step == 0 { 2 } else { 0 };
+        let expected_uploads = if step == 1 { 2 } else { 0 };
         assert_eq!(packer.frame.mask_uploads.len(), expected_uploads);
+        if step == 0 {
+            continue;
+        }
 
         let resident = packer
             .space
@@ -281,12 +274,7 @@ fn rotating_retained_path_leaf_keeps_blocks_and_matches_fresh_pack()
 
         let mut fresh_packer = SurfacePacker::new(SIDE)?;
         let fresh_plan = FramePlanner::default().plan(scene)?;
-        fresh_packer.pack_plan(
-            &fresh_plan,
-            &NoExternalImages,
-            OutputHeadroom::Unbounded,
-            true,
-        )?;
+        pack_plan_frames(&mut fresh_packer, &fresh_plan, 2, true)?;
         let fresh_resident = fresh_packer
             .space
             .leaf(&key)
@@ -303,12 +291,40 @@ fn rotating_retained_path_leaf_keeps_blocks_and_matches_fresh_pack()
     Ok(())
 }
 
+fn pack_plan_frames(
+    packer: &mut SurfacePacker,
+    plan: &lavashell_draw::ExecutionPlan,
+    frames: usize,
+    commit: bool,
+) -> Result<(), AffineLeafTestFailure> {
+    let mut remaining = frames;
+    while remaining > 0 {
+        remaining -= 1;
+        packer.pack_plan(plan, &NoExternalImages, OutputHeadroom::Unbounded, commit)?;
+    }
+    Ok(())
+}
+
+fn pack_rotating_frames(
+    packer: &mut SurfacePacker,
+    planner: &mut FramePlanner,
+    session: &mut FrameSession,
+    leaf: &RetainedLeaf,
+    (angle, shift_x, outer_clip): (f64, f64, Option<RoundedRect>),
+    frames: usize,
+    commit: bool,
+) -> Result<(), AffineLeafTestFailure> {
+    let extent = PixelExtent::new(SIDE, SIDE)?;
+    let scale = AffineTransform::scale(0.625, 0.625)?;
+    let draft = build_rotating_scene(session, extent, leaf, scale, angle, shift_x, outer_clip)?;
+    let plan = planner.plan(draft.finish_borrowed())?;
+    pack_plan_frames(packer, &plan, frames, commit)
+}
+
 #[test]
 fn rotating_retained_path_leaf_rolls_back_uncommitted_updates_and_handles_curved_clip_fallback()
 -> Result<(), AffineLeafTestFailure> {
     let leaf = rotating_icon_leaf()?;
-    let extent = PixelExtent::new(SIDE, SIDE)?;
-    let scale = AffineTransform::scale(0.625, 0.625)?;
     let mut packer = SurfacePacker::new(SIDE)?;
     let mut planner = FramePlanner::default();
     let mut session = FrameSession::default();
@@ -317,23 +333,24 @@ fn rotating_retained_path_leaf_rolls_back_uncommitted_updates_and_handles_curved
         occurrence: 0,
     };
 
-    let initial_draft = build_rotating_scene(&mut session, extent, &leaf, scale, 0.4, 0.2, None)?;
-    let initial_plan = planner.plan(initial_draft.finish_borrowed())?;
-    packer.pack_plan(
-        &initial_plan,
-        &NoExternalImages,
-        OutputHeadroom::Unbounded,
+    pack_rotating_frames(
+        &mut packer,
+        &mut planner,
+        &mut session,
+        &leaf,
+        (0.4, 0.2, None),
+        2,
         true,
     )?;
     let committed_before_rollback = resident_packed(&packer, &leaf)?;
 
-    let uncommitted_draft =
-        build_rotating_scene(&mut session, extent, &leaf, scale, 2.3, 1.5, None)?;
-    let uncommitted_plan = planner.plan(uncommitted_draft.finish_borrowed())?;
-    packer.pack_plan(
-        &uncommitted_plan,
-        &NoExternalImages,
-        OutputHeadroom::Unbounded,
+    pack_rotating_frames(
+        &mut packer,
+        &mut planner,
+        &mut session,
+        &leaf,
+        (2.3, 1.5, None),
+        1,
         false,
     )?;
     assert!(!Arc::ptr_eq(
@@ -341,13 +358,13 @@ fn rotating_retained_path_leaf_rolls_back_uncommitted_updates_and_handles_curved
         &resident_packed(&packer, &leaf)?
     ));
 
-    let rolled_back_draft =
-        build_rotating_scene(&mut session, extent, &leaf, scale, 0.4, 0.2, None)?;
-    let rolled_back_plan = planner.plan(rolled_back_draft.finish_borrowed())?;
-    packer.pack_plan(
-        &rolled_back_plan,
-        &NoExternalImages,
-        OutputHeadroom::Unbounded,
+    pack_rotating_frames(
+        &mut packer,
+        &mut planner,
+        &mut session,
+        &leaf,
+        (0.4, 0.2, None),
+        1,
         true,
     )?;
     assert!(Arc::ptr_eq(
@@ -359,20 +376,13 @@ fn rotating_retained_path_leaf_rolls_back_uncommitted_updates_and_handles_curved
         PixelRect::from_edges(60.0, 60.0, 68.0, 68.0)?,
         CornerRadii::uniform(4.0)?,
     );
-    let clipped_draft = build_rotating_scene(
+    pack_rotating_frames(
+        &mut packer,
+        &mut planner,
         &mut session,
-        extent,
         &leaf,
-        scale,
-        1.1,
-        0.0,
-        Some(curved_clip),
-    )?;
-    let clipped_plan = planner.plan(clipped_draft.finish_borrowed())?;
-    packer.pack_plan(
-        &clipped_plan,
-        &NoExternalImages,
-        OutputHeadroom::Unbounded,
+        (1.1, 0.0, Some(curved_clip)),
+        1,
         true,
     )?;
     let clipped_resident = packer
@@ -383,12 +393,13 @@ fn rotating_retained_path_leaf_rolls_back_uncommitted_updates_and_handles_curved
         assert_eq!(instance.shape[0], ShapeKind::Path.code());
     }
 
-    let restored_draft = build_rotating_scene(&mut session, extent, &leaf, scale, 1.7, 0.0, None)?;
-    let restored_plan = planner.plan(restored_draft.finish_borrowed())?;
-    packer.pack_plan(
-        &restored_plan,
-        &NoExternalImages,
-        OutputHeadroom::Unbounded,
+    pack_rotating_frames(
+        &mut packer,
+        &mut planner,
+        &mut session,
+        &leaf,
+        (1.7, 0.0, None),
+        2,
         true,
     )?;
     let restored_resident = packer
@@ -399,13 +410,13 @@ fn rotating_retained_path_leaf_rolls_back_uncommitted_updates_and_handles_curved
         assert_eq!(instance.shape[0], ShapeKind::Glyph.code());
         assert_eq!(instance.shape[3], MaskSampling::AffineBilinear.code());
     }
-    let next_rotated_draft =
-        build_rotating_scene(&mut session, extent, &leaf, scale, 2.1, 0.25, None)?;
-    let next_rotated_plan = planner.plan(next_rotated_draft.finish_borrowed())?;
-    packer.pack_plan(
-        &next_rotated_plan,
-        &NoExternalImages,
-        OutputHeadroom::Unbounded,
+    pack_rotating_frames(
+        &mut packer,
+        &mut planner,
+        &mut session,
+        &leaf,
+        (2.1, 0.25, None),
+        1,
         true,
     )?;
     assert_eq!(packer.frame.mask_uploads.len(), 0);

@@ -75,18 +75,19 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
     let clipped_key = shape_key(MenuGroup::Clipped.group(), TargetFormat::Rgba16F);
     let mut target = create_render_target(&device, SIDE_EXTENT)?;
     awaited(&mut backend, &mut target, &rect_plan)?;
-    assert!(backend.resources.pipelines.is_built(full_key));
+    assert!(backend.resources.pipelines.is_built(rects_key));
+    assert!(!backend.resources.pipelines.is_built(full_key));
     assert!(
         backend
             .resources
             .routing
             .compiler
             .as_ref()
-            .is_some_and(|compiler| compiler.is_in_flight(rects_key))
+            .is_some_and(|compiler| compiler.is_in_flight(full_key))
     );
     assert!(take_probe_requests(&probe_rx)?.is_empty());
 
-    drive_until_compiled(&mut backend, &[rects_key], |backend| {
+    drive_until_compiled(&mut backend, &[full_key], |backend| {
         awaited(backend, &mut target, &rect_plan)
     })?;
     assert!(
@@ -356,8 +357,8 @@ fn caller_whole_frame_timings_exclude_internal_calibration_span() -> Result<(), 
         assert_eq!(passes[0].label, caller_label);
     }
 
-    let rects_key = shape_key(MenuGroup::Rects.group(), TargetFormat::Rgba16F);
-    drive_until_compiled(&mut backend, &[rects_key], |backend| {
+    let full_key = shape_key(ShaderGroup::full(), TargetFormat::Rgba16F);
+    drive_until_compiled(&mut backend, &[full_key], |backend| {
         awaited(backend, &mut target, &timed_plan)
     })?;
     let mut ticks = take_probe_requests(&probe_rx)?;

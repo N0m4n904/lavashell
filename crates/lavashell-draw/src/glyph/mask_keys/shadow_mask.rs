@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::super::atlas::AtlasFormat;
 use super::super::coverage_byte;
 use super::{AtlasMaskKey, MaskPrecision, canonical_bits};
 use crate::DrawError;
@@ -193,6 +194,16 @@ impl ShadowMaskPlan {
     #[must_use]
     pub const fn key(&self) -> AtlasMaskKey {
         AtlasMaskKey::Shadow(self.key)
+    }
+
+    #[must_use]
+    pub const fn format(&self) -> AtlasFormat {
+        self.key.precision.atlas_format()
+    }
+
+    #[must_use]
+    pub const fn extent(&self) -> PixelExtent {
+        self.extent
     }
 
     #[must_use]

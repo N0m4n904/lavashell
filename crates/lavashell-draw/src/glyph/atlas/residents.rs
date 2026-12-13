@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{AtlasMaskKey, AtlasSlot, GlyphAtlas, UnsubmittedChanges};
+use super::{AtlasFormat, AtlasMaskKey, AtlasSlot, Cell, GlyphAtlas, UnsubmittedChanges};
+use std::ops::Bound;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ResidentHandle {
@@ -91,5 +92,83 @@ impl GlyphAtlas {
             self.frames.drawing(),
             &mut self.unsubmitted,
         ))
+    }
+
+    pub(super) fn find_idle_resident(
+        &mut self,
+        format: AtlasFormat,
+        width: u32,
+        height: u32,
+    ) -> Option<(UseOrder, usize)> {
+        let frames = self.frames;
+        let by_use = self.by_last_use.get_mut(&format)?;
+        let mut cursor = Bound::Unbounded;
+        loop {
+            let (&order, &used) = by_use.range((cursor, Bound::Unbounded)).next()?;
+            if frames.may_still_read(order.last_used) {
+                return None;
+            }
+            let Some(entry) = self.residents.get(used.resident).and_then(Option::as_ref) else {
+                assert!(
+                    self.residents
+                        .get(used.resident)
+                        .is_some_and(Option::is_some)
+                );
+                return None;
+            };
+            if entry.mask.last_used != order.last_used {
+                let new_order = entry.mask.use_order();
+                assert!(by_use.remove(&order).is_some());
+                by_use.extend([(new_order, used)]);
+                continue;
+            }
+            if used.room[0] >= width && used.room[1] >= height {
+                return Some((order, used.resident));
+            }
+            cursor = Bound::Excluded(order);
+        }
+    }
+
+    pub(super) fn evict_idle_resident(
+        &mut self,
+        format: AtlasFormat,
+        order: UseOrder,
+        resident_index: usize,
+    ) -> Option<Cell> {
+        let by_use = self.by_last_use.get_mut(&format)?;
+        let Some(entry) = self
+            .residents
+            .get_mut(resident_index)
+            .and_then(Option::take)
+        else {
+            assert!(
+                self.residents
+                    .get(resident_index)
+                    .is_some_and(Option::is_some)
+            );
+            return None;
+        };
+        assert!(by_use.remove(&order).is_some());
+        assert_eq!(self.slots.remove(&entry.key), Some(resident_index));
+        let resident = entry.mask;
+        self.unsubmitted
+            .record_eviction(entry.key, resident_index, entry.version, resident);
+        Some(Cell {
+            page: resident.slot.page,
+            page_side: resident.slot.page_side,
+            left: resident.slot.left,
+            top: resident.slot.top,
+            room: resident.room,
+        })
+    }
+
+    pub(super) fn idle_cell(
+        &mut self,
+        format: AtlasFormat,
+        width: u32,
+        height: u32,
+    ) -> Option<Cell> {
+        let (order, resident_index) = self.find_idle_resident(format, width, height)?;
+        self.evict_idle_resident(format, order, resident_index)
     }
 }

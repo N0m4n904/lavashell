@@ -12,7 +12,8 @@ use crate::steps::ImageTexture;
 use crate::word_space::{narrow_to_f32, rect_edges};
 use lavashell_draw::{
     AffineTransform, AtlasFormat, AtlasMaskKey, AtlasPlacement, AtlasSlot, ClipStack, DrawError,
-    FillRule, GlyphDrawing, GlyphMask, GlyphMaskKey, GlyphMasks, GlyphsShape, PathShape, PixelRect,
+    FillRule, GlyphDrawing, GlyphMask, GlyphMaskKey, GlyphMasks, GlyphsShape,
+    OptionalAtlasPlacement, OptionalMaskCadence, PathShape, PixelExtent, PixelRect,
 };
 use lavashell_draw_shaders::records::InstanceRecord;
 use lavashell_draw_shaders::shader_codes::{MaskSampling, ShaderCode, ShapeKind};
@@ -267,24 +268,29 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
     pub(super) fn place_optional_mask(
         &mut self,
         key: AtlasMaskKey,
+        format: AtlasFormat,
+        extent: PixelExtent,
+        cadence: OptionalMaskCadence,
         rasterize: impl FnOnce() -> Result<Option<GlyphMask>, DrawError>,
     ) -> Result<OptionalMaskPlacement, GpuDrawError> {
-        let slot = if let Some(slot) = self.atlas.resident_mask(&key) {
-            slot
-        } else {
-            let Some(mask) = rasterize()? else {
-                return Ok(OptionalMaskPlacement::Empty);
-            };
-            match self.atlas.try_place_optional(key.clone(), &mask) {
-                Some(AtlasPlacement::Uploaded(slot)) => {
-                    self.stage_mask(slot, &mask)?;
-                    slot
-                }
-                Some(AtlasPlacement::Resident(slot)) => slot,
-                Some(AtlasPlacement::LargerThanAPage) | None => {
-                    return Ok(OptionalMaskPlacement::Fallback);
-                }
+        let slot = match self.atlas.try_place_optional_with(
+            key.clone(),
+            format,
+            extent,
+            cadence,
+            rasterize,
+        )? {
+            OptionalAtlasPlacement::Resident(slot) => slot,
+            OptionalAtlasPlacement::Uploaded(slot, mask) => {
+                self.stage_mask(slot, &mask)?;
+                slot
             }
+            OptionalAtlasPlacement::Deferred => {
+                self.defer_mask();
+                return Ok(OptionalMaskPlacement::Fallback);
+            }
+            OptionalAtlasPlacement::Empty => return Ok(OptionalMaskPlacement::Empty),
+            OptionalAtlasPlacement::NoRoom => return Ok(OptionalMaskPlacement::Fallback),
         };
         self.read_mask(key);
         Ok(OptionalMaskPlacement::Placed(slot))

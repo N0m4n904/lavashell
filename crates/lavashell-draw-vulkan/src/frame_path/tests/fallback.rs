@@ -68,8 +68,23 @@ fn assert_falls_back(
     Ok(())
 }
 
+fn assert_keeps_specialized_and_warms_full(
+    pipelines: &Pipelines,
+    run: (Brushing, BlendRoute, TargetFormat),
+    requested: MenuGroup,
+) -> Result<(), DeviceTestFailure> {
+    let (brushing, route, format) = run;
+    let (shading, missing) = resolve_run(run, requested, pipelines)?;
+    assert_eq!(shading, Shading::Built(brushing, requested.group()));
+    assert_eq!(
+        missing,
+        vec![draw_key(brushing, route, ShaderGroup::full(), format)]
+    );
+    Ok(())
+}
+
 #[test]
-fn unbuilt_specialized_run_picks_smallest_built_superset_and_queues_specialized_key()
+fn unbuilt_specialized_run_uses_smallest_built_superset_or_keeps_specialized_and_warms_full()
 -> Result<(), DeviceTestFailure> {
     let device = open_test_device()?;
     let mut pipelines = Pipelines::new(
@@ -79,12 +94,7 @@ fn unbuilt_specialized_run_picks_smallest_built_superset_and_queues_specialized_
     let f16 = TargetFormat::Rgba16F;
     let shape_f16 = (Brushing::Shape, SHAPE_ROUTE, f16);
 
-    assert_falls_back(
-        &pipelines,
-        shape_f16,
-        MenuGroup::RectGradients,
-        MenuGroup::Full,
-    )?;
+    assert_keeps_specialized_and_warms_full(&pipelines, shape_f16, MenuGroup::RectGradients)?;
 
     pipelines.prepare([
         shape_key(ShaderGroup::full(), f16),
@@ -135,23 +145,20 @@ fn unbuilt_specialized_run_picks_smallest_built_superset_and_queues_specialized_
     );
     assert_eq!(missing, Vec::<PipelineKey>::new());
 
-    assert_falls_back(
+    assert_keeps_specialized_and_warms_full(
         &pipelines,
         (Brushing::Shape, SHAPE_ROUTE, TargetFormat::Rgba8Srgb),
         MenuGroup::RectGradients,
-        MenuGroup::Full,
     )?;
-    assert_falls_back(
+    assert_keeps_specialized_and_warms_full(
         &pipelines,
         (Brushing::Glyph, SHAPE_ROUTE, f16),
         MenuGroup::AxisRounded,
-        MenuGroup::Full,
     )?;
-    assert_falls_back(
+    assert_keeps_specialized_and_warms_full(
         &pipelines,
         (Brushing::Shape, BlendRoute::Overwrite, f16),
         MenuGroup::AxisRounded,
-        MenuGroup::Full,
     )?;
 
     Ok(())

@@ -36,6 +36,15 @@ struct Shelf {
 }
 
 #[derive(Clone, Copy, Debug)]
+pub(super) struct PlannedCell(PlannedCellKind);
+
+#[derive(Clone, Copy, Debug)]
+enum PlannedCellKind {
+    ExistingShelf(ShelfRoom),
+    NewShelf(PageRoom),
+}
+
+#[derive(Clone, Copy, Debug)]
 pub(super) struct Cell {
     pub(super) page: usize,
     pub(super) page_side: u32,
@@ -51,15 +60,33 @@ fn shelf_fits_tightly(shelf_height: u32, mask_height: u32) -> bool {
 }
 
 impl FormatPages {
-    pub(super) fn cell(&mut self, width: u32, height: u32) -> Option<Cell> {
+    pub(super) fn plan_cell(&self, width: u32, height: u32) -> Option<PlannedCell> {
         let candidate = self.shelf_with_room(width, height);
         if let Some(room) = candidate
             && shelf_fits_tightly(room.height, height)
         {
-            return self.place_on_shelf(room, width);
+            return Some(PlannedCell(PlannedCellKind::ExistingShelf(room)));
         }
-        self.cell_on_a_new_shelf(width, height)
-            .or_else(|| candidate.and_then(|room| self.place_on_shelf(room, width)))
+        self.page_for_new_shelf(width, height)
+            .map(|room| PlannedCell(PlannedCellKind::NewShelf(room)))
+            .or_else(|| candidate.map(|room| PlannedCell(PlannedCellKind::ExistingShelf(room))))
+    }
+
+    pub(super) fn claim_cell(
+        &mut self,
+        planned: PlannedCell,
+        width: u32,
+        height: u32,
+    ) -> Option<Cell> {
+        match planned.0 {
+            PlannedCellKind::ExistingShelf(room) => self.place_on_shelf(room, width),
+            PlannedCellKind::NewShelf(room) => self.open_shelf_on_page(room, width, height),
+        }
+    }
+
+    pub(super) fn cell(&mut self, width: u32, height: u32) -> Option<Cell> {
+        let planned = self.plan_cell(width, height)?;
+        self.claim_cell(planned, width, height)
     }
 
     fn shelf_with_room(&self, width: u32, height: u32) -> Option<ShelfRoom> {
@@ -100,17 +127,23 @@ impl FormatPages {
         })
     }
 
-    fn cell_on_a_new_shelf(&mut self, width: u32, height: u32) -> Option<Cell> {
+    fn page_for_new_shelf(&self, width: u32, height: u32) -> Option<PageRoom> {
         let from = PageRoom {
             free_height: height,
             page: 0,
         };
-        let room = *self.pages_by_room.range(from..).find(|room| {
-            self.pages
-                .get(room.page)
-                .and_then(Option::as_ref)
-                .is_some_and(|page| page.side >= width)
-        })?;
+        self.pages_by_room
+            .range(from..)
+            .find(|room| {
+                self.pages
+                    .get(room.page)
+                    .and_then(Option::as_ref)
+                    .is_some_and(|page| page.side >= width)
+            })
+            .copied()
+    }
+
+    fn open_shelf_on_page(&mut self, room: PageRoom, width: u32, height: u32) -> Option<Cell> {
         let page = self.pages.get_mut(room.page)?.as_mut()?;
         let top = page.side - room.free_height;
         assert!(self.pages_by_room.remove(&room));
