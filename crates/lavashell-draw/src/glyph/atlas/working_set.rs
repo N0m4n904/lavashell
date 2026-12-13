@@ -1,0 +1,111 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use super::{AtlasFormat, GlyphAtlas, ResidentMask};
+use crate::FramesInFlight;
+
+impl GlyphAtlas {
+    fn in_the_working_set(&self, resident: &ResidentMask) -> bool {
+        in_working_set_at(self.frames, self.last_submitted, resident.last_used)
+    }
+
+    pub(super) fn working_set_residents(
+        &self,
+        format: AtlasFormat,
+    ) -> impl Iterator<Item = &ResidentMask> + '_ {
+        self.residents
+            .iter()
+            .flatten()
+            .map(|entry| &entry.mask)
+            .filter(move |resident| {
+                resident.slot.format == format && self.in_the_working_set(resident)
+            })
+    }
+
+    pub(super) fn drop_pages_outside_the_working_set(&mut self) {
+        let mut unread_pages = 0_usize;
+        for (&format, pages) in &self.pages {
+            let marks = self.kept_pages.entry(format).or_default();
+            marks.clear();
+            marks.resize(pages.pages.len(), false);
+            unread_pages += pages.pages.iter().flatten().count();
+        }
+        if unread_pages == 0 {
+            return;
+        }
+        let frames = self.frames;
+        let last_submitted = self.last_submitted;
+        for entry in self.residents.iter().flatten() {
+            if in_working_set_at(frames, last_submitted, entry.mask.last_used)
+                && let Some(marks) = self.kept_pages.get_mut(&entry.mask.slot.format)
+                && let Some(marked) = marks.get_mut(entry.mask.slot.page)
+                && !*marked
+            {
+                *marked = true;
+                unread_pages -= 1;
+                if unread_pages == 0 {
+                    return;
+                }
+            }
+        }
+        for (&format, pages) in &mut self.pages {
+            let marks = self.kept_pages.get(&format);
+            pages.keep_only(|page| {
+                marks
+                    .and_then(|marks| marks.get(page))
+                    .is_some_and(|&kept| kept)
+            });
+        }
+        self.remove_residents_without_live_pages();
+        let pages = &self.pages;
+        let residents = &self.residents;
+        for (&format, by_use) in &mut self.by_last_use {
+            by_use.retain(|order, cell| {
+                let kept = pages
+                    .get(&format)
+                    .and_then(|pages| pages.pages.get(order.page))
+                    .is_some_and(Option::is_some);
+                assert_eq!(
+                    residents.get(cell.resident).is_some_and(Option::is_some),
+                    kept
+                );
+                kept
+            });
+        }
+    }
+
+    pub(super) fn remove_residents_without_live_pages(&mut self) {
+        let mut removed = false;
+        for (index, slot) in self.residents.iter_mut().enumerate() {
+            if let Some(entry) = slot
+                && !self
+                    .pages
+                    .get(&entry.mask.slot.format)
+                    .and_then(|pages| pages.pages.get(entry.mask.slot.page))
+                    .is_some_and(Option::is_some)
+            {
+                assert_eq!(self.slots.remove(&entry.key), Some(index));
+                *slot = None;
+                self.free_residents.push(index);
+                removed = true;
+            }
+        }
+        if removed {
+            self.trim_trailing_free_residents();
+        }
+    }
+
+    pub(super) fn trim_trailing_free_residents(&mut self) {
+        assert!(self.unsubmitted.is_empty());
+        let original_len = self.residents.len();
+        while self.residents.last().is_some_and(Option::is_none) {
+            assert!(self.residents.pop().is_some());
+        }
+        if self.residents.len() < original_len {
+            let live_len = self.residents.len();
+            self.free_residents.retain(|&index| index < live_len);
+        }
+    }
+}
+
+fn in_working_set_at(frames: FramesInFlight, last_submitted: Option<u64>, last_used: u64) -> bool {
+    frames.may_still_read(last_used) || last_submitted == Some(last_used)
+}

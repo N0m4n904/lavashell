@@ -2,6 +2,7 @@
 mod consolidation;
 mod lazy_eviction;
 mod optional_masks;
+mod slab_rollback;
 
 use super::*;
 use crate::DrawError;

@@ -9,6 +9,7 @@ mod color;
 mod coverage;
 mod error;
 mod external_color;
+mod fast_hash;
 mod field;
 mod frame_cache;
 mod frames_in_flight;

@@ -1,28 +1,56 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{AtlasFormat, FormatPages, GlyphAtlas, ResidentMask, UsedCell};
+use super::{AtlasFormat, FormatPages, GlyphAtlas, ResidentEntry, ResidentMask, UsedCell};
+use crate::fast_hash::FastHashBuilder;
 use crate::glyph::AtlasMaskKey;
 use std::collections::HashMap;
 
 #[derive(Debug, Default)]
 pub(super) struct UnsubmittedChanges {
-    touches: Vec<(AtlasMaskKey, u64)>,
-    slots: HashMap<AtlasMaskKey, Option<ResidentMask>>,
+    touches: Vec<(usize, u64)>,
+    slots: HashMap<AtlasMaskKey, Option<(usize, ResidentMask)>, FastHashBuilder>,
+    freed_on_commit: Vec<usize>,
     pages: HashMap<AtlasFormat, Option<FormatPages>>,
 }
 
 impl UnsubmittedChanges {
-    pub(super) fn clear(&mut self) {
+    pub(super) fn is_empty(&self) -> bool {
+        self.touches.is_empty()
+            && self.slots.is_empty()
+            && self.freed_on_commit.is_empty()
+            && self.pages.is_empty()
+    }
+    pub(super) fn commit_into(&mut self, free_residents: &mut Vec<usize>) {
+        free_residents.append(&mut self.freed_on_commit);
         self.touches.clear();
         self.slots.clear();
         self.pages.clear();
     }
 
-    pub(super) fn record_touch(&mut self, key: &AtlasMaskKey, previous_last_used: u64) {
-        self.touches.push((key.clone(), previous_last_used));
+    pub(super) fn record_touch(&mut self, resident_index: usize, previous_last_used: u64) {
+        self.touches.push((resident_index, previous_last_used));
+    }
+
+    pub(super) fn record_placement(&mut self, key: &AtlasMaskKey) {
+        if !self.slots.contains_key(key) {
+            self.slots.extend([(key.clone(), None)]);
+        }
+    }
+
+    pub(super) fn record_eviction(
+        &mut self,
+        key: AtlasMaskKey,
+        resident_index: usize,
+        previous: ResidentMask,
+    ) {
+        self.freed_on_commit.push(resident_index);
+        if !self.slots.contains_key(&key) {
+            self.slots.extend([(key, Some((resident_index, previous)))]);
+        }
     }
 
     pub(super) fn merge_later(&mut self, later: Self) {
         self.touches.extend(later.touches);
+        self.freed_on_commit.extend(later.freed_on_commit);
         for (key, slot) in later.slots {
             if !self.slots.contains_key(&key) {
                 self.slots.extend([(key, slot)]);
@@ -37,13 +65,6 @@ impl UnsubmittedChanges {
 }
 
 impl GlyphAtlas {
-    pub(super) fn keep_slot_before_change(&mut self, key: AtlasMaskKey) {
-        if !self.unsubmitted.slots.contains_key(&key) {
-            let previous = self.slots.get(&key).copied();
-            self.unsubmitted.slots.extend([(key, previous)]);
-        }
-    }
-
     pub(super) fn keep_pages_before_change(&mut self, format: AtlasFormat) {
         if !self.unsubmitted.pages.contains_key(&format) {
             self.unsubmitted
@@ -59,34 +80,46 @@ impl GlyphAtlas {
                 None => drop(self.pages.remove(&format)),
             }
         }
-        for (key, previous_last_used) in self.unsubmitted.touches.drain(..) {
-            if let Some(resident) = self.slots.get_mut(&key) {
-                let current_order = resident.use_order();
-                resident.last_used = previous_last_used;
-                if let Some(by_use) = self.by_last_use.get_mut(&resident.slot.format)
+        for (resident_index, previous_last_used) in self.unsubmitted.touches.drain(..).rev() {
+            if let Some(entry) = self
+                .residents
+                .get_mut(resident_index)
+                .and_then(Option::as_mut)
+            {
+                let current_order = entry.mask.use_order();
+                entry.mask.last_used = previous_last_used;
+                if let Some(by_use) = self.by_last_use.get_mut(&entry.mask.slot.format)
                     && let Some(cell) = by_use.remove(&current_order)
                 {
-                    by_use.extend([(resident.use_order(), cell)]);
+                    by_use.extend([(entry.mask.use_order(), cell)]);
                 }
             }
         }
         for (key, before) in self.unsubmitted.slots.drain() {
-            if let Some(changed) = self.slots.remove(&key)
-                && let Some(by_use) = self.by_last_use.get_mut(&changed.slot.format)
-            {
-                drop(by_use.remove(&changed.use_order()));
+            if let Some(changed_index) = self.slots.remove(&key) {
+                if let Some(changed) = self.residents.get_mut(changed_index).and_then(Option::take)
+                    && let Some(by_use) = self.by_last_use.get_mut(&changed.mask.slot.format)
+                {
+                    assert!(by_use.remove(&changed.mask.use_order()).is_some());
+                }
+                self.free_residents.push(changed_index);
             }
-            if let Some(before) = before {
+            if let Some((before_index, before_mask)) = before {
                 let used = UsedCell {
-                    key: key.clone(),
-                    room: before.room,
+                    resident: before_index,
+                    room: before_mask.room,
                 };
                 self.by_last_use
-                    .entry(before.slot.format)
+                    .entry(before_mask.slot.format)
                     .or_default()
-                    .extend([(before.use_order(), used)]);
-                self.slots.extend([(key, before)]);
+                    .extend([(before_mask.use_order(), used)]);
+                self.residents[before_index] = Some(ResidentEntry {
+                    key: key.clone(),
+                    mask: before_mask,
+                });
+                self.slots.extend([(key, before_index)]);
             }
         }
+        self.unsubmitted.freed_on_commit.clear();
     }
 }

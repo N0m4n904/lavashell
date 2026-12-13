@@ -100,8 +100,7 @@ impl GlyphAtlas {
     fn retire_format_for_consolidation(&mut self, format: AtlasFormat, target_side: u32) {
         drop(self.pages.remove(&format));
         drop(self.by_last_use.remove(&format));
-        self.slots
-            .retain(|_key, resident| resident.slot.format != format);
+        self.remove_residents_without_live_pages();
         self.consolidated_side.extend([(format, target_side)]);
     }
 }

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::hull::{convex_hull_of_segments, hull_transformed_bounds};
 use crate::DrawError;
+use crate::fast_hash::FastHasher;
 use crate::geometry::{AffineTransform, PixelRect, pixel_at_or_below};
 use crate::path::{FillRule, FlatSegment};
 use crate::scalar::{canonical_bits, require_finite};
-use std::hash::{DefaultHasher, Hasher};
+use std::hash::Hasher;
 use std::sync::{Arc, OnceLock};
 
 #[derive(Debug)]
@@ -308,7 +309,7 @@ pub(crate) fn shifted_coordinate_bits(
 }
 
 pub(crate) fn hash_shifted_segments(segments: &[FlatSegment], origin: [i32; 2]) -> u64 {
-    let mut hasher = DefaultHasher::new();
+    let mut hasher = FastHasher::new();
     hasher.write_usize(segments.len());
     for bits in shifted_coordinate_bits(segments, origin) {
         hasher.write_u64(bits);
@@ -318,7 +319,7 @@ pub(crate) fn hash_shifted_segments(segments: &[FlatSegment], origin: [i32; 2]) 
 
 #[must_use]
 pub fn hash_raw_segments(segments: &[FlatSegment]) -> u64 {
-    let mut hasher = DefaultHasher::new();
+    let mut hasher = FastHasher::new();
     hasher.write_usize(segments.len());
     for segment in segments {
         for coord in segment.start().into_iter().chain(segment.end()) {

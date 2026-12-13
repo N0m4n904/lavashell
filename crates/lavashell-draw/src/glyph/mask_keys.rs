@@ -4,6 +4,7 @@ use super::{GlyphMask, GlyphMaskKey, GlyphMaskPixels, coverage_byte};
 use crate::DrawError;
 use crate::color::{SRGB_LINEAR_SLOPE, WorkingColor, nearest_f16_bits};
 use crate::coverage::PixelCoverage;
+use crate::fast_hash::FastHasher;
 use crate::geometry::{
     AffineTransform, PixelExtent, PixelRect, pixel_at_or_above, pixel_at_or_below,
 };
@@ -14,7 +15,7 @@ use crate::shape::{
     CanonicalGeometry, CanonicalPath, PathShape, hash_shifted_segments, shifted_coordinate_bits,
 };
 use lavashell_enum_values::enum_with_values;
-use std::hash::{DefaultHasher, Hash, Hasher};
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 mod shadow_mask;
@@ -73,7 +74,7 @@ impl PathMaskKey {
         extent: [u32; 2],
         segments_hash: u64,
     ) -> Self {
-        let mut hasher = DefaultHasher::new();
+        let mut hasher = FastHasher::new();
         precision.hash(&mut hasher);
         rule.hash(&mut hasher);
         extent.hash(&mut hasher);

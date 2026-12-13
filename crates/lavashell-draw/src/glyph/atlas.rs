@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{AtlasMaskKey, GlyphMask, GlyphMaskKey, GlyphMaskPixels};
 use crate::FramesInFlight;
+use crate::fast_hash::FastHashBuilder;
 use lavashell_enum_values::enum_with_values;
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use std::collections::{BTreeMap, HashMap};
@@ -11,6 +12,7 @@ mod consolidation;
 mod pages;
 mod sizing;
 mod unsubmitted;
+mod working_set;
 
 use pages::{Cell, FormatPages};
 use sizing::page_bytes;
@@ -78,7 +80,9 @@ pub struct GlyphAtlas {
     last_submitted: Option<u64>,
     spare_memory_bytes: Option<u64>,
     pages: HashMap<AtlasFormat, FormatPages>,
-    slots: HashMap<AtlasMaskKey, ResidentMask>,
+    slots: HashMap<AtlasMaskKey, usize, FastHashBuilder>,
+    residents: Vec<Option<ResidentEntry>>,
+    free_residents: Vec<usize>,
     by_last_use: HashMap<AtlasFormat, BTreeMap<UseOrder, UsedCell>>,
     consolidated_side: HashMap<AtlasFormat, u32>,
     kept_pages: HashMap<AtlasFormat, Vec<bool>>,
@@ -93,10 +97,16 @@ struct UseOrder {
     left: u32,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 struct UsedCell {
-    key: AtlasMaskKey,
+    resident: usize,
     room: [u32; 2],
+}
+
+#[derive(Clone, Debug)]
+struct ResidentEntry {
+    key: AtlasMaskKey,
+    mask: ResidentMask,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -154,7 +164,9 @@ impl GlyphAtlas {
             last_submitted: None,
             spare_memory_bytes: host.spare_memory_bytes(),
             pages: HashMap::new(),
-            slots: HashMap::new(),
+            slots: HashMap::with_hasher(FastHashBuilder::new()),
+            residents: Vec::new(),
+            free_residents: Vec::new(),
             by_last_use: HashMap::new(),
             consolidated_side: HashMap::new(),
             kept_pages: HashMap::new(),
@@ -182,6 +194,7 @@ impl GlyphAtlas {
 
     pub fn start_frame(&mut self, host: &dyn GlyphAtlasHost) {
         self.undo_unsubmitted_changes();
+        self.trim_trailing_free_residents();
         self.frames = host.frames_in_flight();
         self.spare_memory_bytes = host.spare_memory_bytes();
         if self
@@ -193,73 +206,14 @@ impl GlyphAtlas {
     }
 
     pub fn commit_frame(&mut self) {
-        self.unsubmitted.clear();
+        self.unsubmitted.commit_into(&mut self.free_residents);
         self.last_submitted = Some(self.frames.drawing());
         self.drop_pages_outside_the_working_set();
+        self.trim_trailing_free_residents();
         for format in AtlasFormat::ALL {
             if self.page_count(format) <= 1 {
                 self.consolidated_side.retain(|&kept, _| kept != format);
             }
-        }
-    }
-
-    fn in_the_working_set(&self, resident: &ResidentMask) -> bool {
-        in_working_set_at(self.frames, self.last_submitted, resident.last_used)
-    }
-
-    fn working_set_residents(
-        &self,
-        format: AtlasFormat,
-    ) -> impl Iterator<Item = &ResidentMask> + '_ {
-        self.slots.values().filter(move |resident| {
-            resident.slot.format == format && self.in_the_working_set(resident)
-        })
-    }
-
-    fn drop_pages_outside_the_working_set(&mut self) {
-        let mut unread_pages = 0_usize;
-        for (&format, pages) in &self.pages {
-            let marks = self.kept_pages.entry(format).or_default();
-            marks.clear();
-            marks.resize(pages.pages.len(), false);
-            unread_pages += pages.pages.iter().flatten().count();
-        }
-        if unread_pages == 0 {
-            return;
-        }
-        let frames = self.frames;
-        let last_submitted = self.last_submitted;
-        for resident in self.slots.values() {
-            if in_working_set_at(frames, last_submitted, resident.last_used)
-                && let Some(marks) = self.kept_pages.get_mut(&resident.slot.format)
-                && let Some(marked) = marks.get_mut(resident.slot.page)
-                && !*marked
-            {
-                *marked = true;
-                unread_pages -= 1;
-                if unread_pages == 0 {
-                    return;
-                }
-            }
-        }
-        for (&format, pages) in &mut self.pages {
-            let marks = self.kept_pages.get(&format);
-            pages.keep_only(|page| {
-                marks
-                    .and_then(|marks| marks.get(page))
-                    .is_some_and(|&kept| kept)
-            });
-        }
-        let pages = &self.pages;
-        let on_a_kept_page = |format: AtlasFormat, page: usize| {
-            (pages.get(&format))
-                .and_then(|pages| pages.pages.get(page))
-                .is_some_and(Option::is_some)
-        };
-        (self.slots)
-            .retain(|_key, resident| on_a_kept_page(resident.slot.format, resident.slot.page));
-        for (&format, by_use) in &mut self.by_last_use {
-            by_use.retain(|order, _cell| on_a_kept_page(format, order.page));
         }
     }
 
@@ -303,12 +257,14 @@ impl GlyphAtlas {
 
     pub fn resident_mask(&mut self, key: &AtlasMaskKey) -> Option<AtlasSlot> {
         let drawing = self.frames.drawing();
-        let resident = self.slots.get_mut(key)?;
-        if resident.last_used != drawing {
-            self.unsubmitted.record_touch(key, resident.last_used);
-            resident.last_used = drawing;
+        let resident_index = *self.slots.get(key)?;
+        let entry = self.residents.get_mut(resident_index)?.as_mut()?;
+        if entry.mask.last_used != drawing {
+            self.unsubmitted
+                .record_touch(resident_index, entry.mask.last_used);
+            entry.mask.last_used = drawing;
         }
-        Some(resident.slot)
+        Some(entry.mask.slot)
     }
 
     pub fn place(
@@ -397,6 +353,15 @@ impl GlyphAtlas {
             .new_page(side, width, height)
     }
 
+    fn allocate_resident_index(&mut self) -> usize {
+        if let Some(index) = self.free_residents.pop() {
+            return index;
+        }
+        let index = self.residents.len();
+        self.residents.push(None);
+        index
+    }
+
     fn record_placement(
         &mut self,
         key: AtlasMaskKey,
@@ -420,15 +385,20 @@ impl GlyphAtlas {
             room: cell.room,
             last_used: self.frames.drawing(),
         };
+        let resident_index = self.allocate_resident_index();
+        self.residents[resident_index] = Some(ResidentEntry {
+            key: key.clone(),
+            mask: resident,
+        });
         self.by_last_use.entry(format).or_default().extend([(
             resident.use_order(),
             UsedCell {
-                key: key.clone(),
+                resident: resident_index,
                 room: cell.room,
             },
         )]);
-        self.keep_slot_before_change(key.clone());
-        self.slots.extend([(key, resident)]);
+        self.unsubmitted.record_placement(&key);
+        self.slots.extend([(key, resident_index)]);
         slot
     }
 
@@ -436,25 +406,47 @@ impl GlyphAtlas {
         let frames = self.frames;
         let by_use = self.by_last_use.get_mut(&format)?;
         let mut cursor = Bound::Unbounded;
-        let (order, used_key) = loop {
-            let (&order, used) = by_use.range((cursor, Bound::Unbounded)).next()?;
+        let (order, resident_index) = loop {
+            let (&order, &used) = by_use.range((cursor, Bound::Unbounded)).next()?;
             if frames.may_still_read(order.last_used) {
                 return None;
             }
-            let resident = *self.slots.get(&used.key)?;
-            if resident.last_used != order.last_used {
-                let refreshed = by_use.remove(&order)?;
-                by_use.extend([(resident.use_order(), refreshed)]);
+            let Some(entry) = self.residents.get(used.resident).and_then(Option::as_ref) else {
+                assert!(
+                    self.residents
+                        .get(used.resident)
+                        .is_some_and(Option::is_some)
+                );
+                return None;
+            };
+            if entry.mask.last_used != order.last_used {
+                let new_order = entry.mask.use_order();
+                assert!(by_use.remove(&order).is_some());
+                by_use.extend([(new_order, used)]);
                 continue;
             }
             if used.room[0] >= width && used.room[1] >= height {
-                break (order, used.key.clone());
+                break (order, used.resident);
             }
             cursor = Bound::Excluded(order);
         };
-        drop(by_use.remove(&order));
-        self.keep_slot_before_change(used_key.clone());
-        let resident = self.slots.remove(&used_key)?;
+        let Some(entry) = self
+            .residents
+            .get_mut(resident_index)
+            .and_then(Option::take)
+        else {
+            assert!(
+                self.residents
+                    .get(resident_index)
+                    .is_some_and(Option::is_some)
+            );
+            return None;
+        };
+        assert!(by_use.remove(&order).is_some());
+        assert_eq!(self.slots.remove(&entry.key), Some(resident_index));
+        let resident = entry.mask;
+        self.unsubmitted
+            .record_eviction(entry.key, resident_index, resident);
         Some(Cell {
             page: resident.slot.page,
             page_side: resident.slot.page_side,
@@ -473,17 +465,13 @@ impl GlyphAtlas {
         GlyphAtlasFull {
             format,
             pages: self.page_count(format),
-            masks_in_frame: (self.slots.values())
-                .filter(|resident| resident.last_used == self.frames.drawing())
+            masks_in_frame: (self.residents.iter().flatten())
+                .filter(|entry| entry.mask.last_used == self.frames.drawing())
                 .count(),
             page_bytes: page_bytes(smallest_page_side, format),
             spare_memory_bytes,
         }
     }
-}
-
-fn in_working_set_at(frames: FramesInFlight, last_submitted: Option<u64>, last_used: u64) -> bool {
-    frames.may_still_read(last_used) || last_submitted == Some(last_used)
 }
 
 #[cfg(test)]
