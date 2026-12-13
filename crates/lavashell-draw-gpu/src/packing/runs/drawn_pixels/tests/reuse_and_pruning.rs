@@ -30,8 +30,10 @@ fn clear_resets_touched_words_level_max_runs_and_head_tail_max_runs() -> Result<
     let packed_side = cell_side(8)?;
     let mut packed = DrawnPixels::default();
     for run in 0..80 {
-        packed.add(
+        add_rect(
+            &mut packed,
             square((run % 8) * 8, (run / 8) * 6, 8)?,
+            packed_extent,
             usize::try_from(run)? + 50,
         );
     }
@@ -46,7 +48,7 @@ fn clear_resets_touched_words_level_max_runs_and_head_tail_max_runs() -> Result<
     );
     packed.clear();
     assert_grid_cleared(&packed)?;
-    packed.add(square(0, 0, 8)?, 2);
+    add_rect(&mut packed, square(0, 0, 8)?, packed_extent, 2);
     assert_eq!(
         query(&mut packed, square(0, 0, 64)?, packed_extent, packed_side)?,
         Some(2)
@@ -54,7 +56,7 @@ fn clear_resets_touched_words_level_max_runs_and_head_tail_max_runs() -> Result<
     assert_eq!(grid_of(&packed)?.levels[0].max_run, Some(2));
     assert_eq!(grid_of(&packed)?.levels[0].touched_words.len(), 1);
     assert_eq!(head_tail_max_run(grid_of(&packed)?, 0, 0), Some(2));
-    packed.add(square(8, 0, 8)?, 0);
+    add_rect(&mut packed, square(8, 0, 8)?, packed_extent, 0);
     assert_eq!(
         query(&mut packed, square(8, 0, 8)?, packed_extent, packed_side)?,
         Some(0)
@@ -65,8 +67,8 @@ fn clear_resets_touched_words_level_max_runs_and_head_tail_max_runs() -> Result<
     let extent = PixelExtent::new(1024, 1024)?;
     let side = cell_side(2)?;
     let mut sparse = DrawnPixels::default();
-    sparse.add(square(100, 100, 2)?, 42);
-    sparse.add(square(500, 500, 2)?, 17);
+    add_rect(&mut sparse, square(100, 100, 2)?, extent, 42);
+    add_rect(&mut sparse, square(500, 500, 2)?, extent, 17);
     assert_eq!(
         query(&mut sparse, square(100, 100, 2)?, extent, side)?,
         Some(42)
@@ -74,7 +76,7 @@ fn clear_resets_touched_words_level_max_runs_and_head_tail_max_runs() -> Result<
     assert_eq!(grid_of(&sparse)?.levels[0].touched_words.len(), 2);
     sparse.clear();
     assert_grid_cleared(&sparse)?;
-    sparse.add(square(100, 100, 2)?, 2);
+    add_rect(&mut sparse, square(100, 100, 2)?, extent, 2);
     assert_eq!(
         query(&mut sparse, square(100, 100, 2)?, extent, side)?,
         Some(2)
@@ -116,7 +118,7 @@ fn tail_max_run_tracks_chain_suffix_max_for_non_monotonic_insertions() -> Result
         (square(16, 8, 4)?, 3),
     ];
     for &(piece, run) in &entries {
-        drawn.add(piece, run);
+        add_rect(&mut drawn, piece, extent, run);
     }
 
     assert_eq!(query(&mut drawn, square(0, 0, 4)?, extent, side)?, Some(5));
@@ -128,7 +130,8 @@ fn tail_max_run_tracks_chain_suffix_max_for_non_monotonic_insertions() -> Result
     assert_eq!(query(&mut drawn, square(24, 24, 4)?, extent, side)?, None);
 
     assert_eq!(
-        drawn.last_run_over(
+        query_many(
+            &mut drawn,
             &[square(0, 0, 4)?],
             extent,
             side,
@@ -137,7 +140,8 @@ fn tail_max_run_tracks_chain_suffix_max_for_non_monotonic_insertions() -> Result
         Some(5)
     );
     assert_eq!(
-        drawn.last_run_over(
+        query_many(
+            &mut drawn,
             &[square(0, 0, 4)?],
             extent,
             side,
@@ -146,7 +150,8 @@ fn tail_max_run_tracks_chain_suffix_max_for_non_monotonic_insertions() -> Result
         None
     );
     assert_eq!(
-        drawn.last_run_over(
+        query_many(
+            &mut drawn,
             &[square(0, 8, 4)?],
             extent,
             side,
@@ -155,7 +160,8 @@ fn tail_max_run_tracks_chain_suffix_max_for_non_monotonic_insertions() -> Result
         None
     );
     assert_eq!(
-        drawn.last_run_over(
+        query_many(
+            &mut drawn,
             &[square(8, 8, 4)?],
             extent,
             side,
@@ -164,7 +170,8 @@ fn tail_max_run_tracks_chain_suffix_max_for_non_monotonic_insertions() -> Result
         Some(7)
     );
     assert_eq!(
-        drawn.last_run_over(
+        query_many(
+            &mut drawn,
             &[square(8, 8, 4)?],
             extent,
             side,
@@ -206,12 +213,12 @@ fn sparse_touched_words_deduplicate_cells_in_the_same_word_and_clear_completely(
     let extent = PixelExtent::new(1024, 512)?;
     let side = cell_side(2)?;
     let mut drawn = DrawnPixels::default();
-    drawn.add(square(0, 0, 2)?, 3);
-    drawn.add(square(0, 0, 2)?, 9);
-    drawn.add(square(20, 0, 2)?, 4);
-    drawn.add(square(126, 0, 2)?, 6);
-    drawn.add(square(128, 0, 2)?, 11);
-    drawn.add(square(500, 400, 2)?, 7);
+    add_rect(&mut drawn, square(0, 0, 2)?, extent, 3);
+    add_rect(&mut drawn, square(0, 0, 2)?, extent, 9);
+    add_rect(&mut drawn, square(20, 0, 2)?, extent, 4);
+    add_rect(&mut drawn, square(126, 0, 2)?, extent, 6);
+    add_rect(&mut drawn, square(128, 0, 2)?, extent, 11);
+    add_rect(&mut drawn, square(500, 400, 2)?, extent, 7);
 
     assert_eq!(query(&mut drawn, square(0, 0, 2)?, extent, side)?, Some(9));
     assert_eq!(
@@ -229,7 +236,7 @@ fn sparse_touched_words_deduplicate_cells_in_the_same_word_and_clear_completely(
     drawn.clear();
     assert_grid_cleared(&drawn)?;
 
-    drawn.add(square(0, 0, 2)?, 1);
+    add_rect(&mut drawn, square(0, 0, 2)?, extent, 1);
     assert_eq!(query(&mut drawn, square(0, 0, 2)?, extent, side)?, Some(1));
     assert_eq!(query(&mut drawn, square(128, 0, 2)?, extent, side)?, None);
     assert_eq!(query(&mut drawn, square(500, 400, 2)?, extent, side)?, None);
@@ -243,7 +250,7 @@ fn grid_reuses_levels_across_coarser_and_finer_cell_sides_on_the_same_extent()
     let extent = PixelExtent::new(512, 512)?;
     let mut drawn = DrawnPixels::default();
 
-    drawn.add(square(10, 10, 20)?, 4);
+    add_rect(&mut drawn, square(10, 10, 20)?, extent, 4);
     assert_eq!(
         query(&mut drawn, square(15, 15, 4)?, extent, cell_side(64)?)?,
         Some(4)
@@ -253,7 +260,7 @@ fn grid_reuses_levels_across_coarser_and_finer_cell_sides_on_the_same_extent()
     assert_eq!(grid_of(&drawn)?.start_level, 0);
 
     drawn.clear();
-    drawn.add(square(100, 100, 40)?, 7);
+    add_rect(&mut drawn, square(100, 100, 40)?, extent, 7);
     assert_eq!(
         query(&mut drawn, square(110, 110, 8)?, extent, cell_side(256)?)?,
         Some(7)
@@ -266,7 +273,7 @@ fn grid_reuses_levels_across_coarser_and_finer_cell_sides_on_the_same_extent()
     assert_eq!(grid_of(&drawn)?.levels[0].touched_words, [0_u32; 0]);
 
     drawn.clear();
-    drawn.add(square(200, 200, 40)?, 12);
+    add_rect(&mut drawn, square(200, 200, 40)?, extent, 12);
     assert_eq!(
         query(&mut drawn, square(210, 210, 8)?, extent, cell_side(2048)?)?,
         Some(12)
@@ -278,7 +285,7 @@ fn grid_reuses_levels_across_coarser_and_finer_cell_sides_on_the_same_extent()
     );
 
     drawn.clear();
-    drawn.add(square(30, 30, 10)?, 5);
+    add_rect(&mut drawn, square(30, 30, 10)?, extent, 5);
     assert_eq!(
         query(&mut drawn, square(32, 32, 4)?, extent, cell_side(16)?)?,
         Some(5)
@@ -299,7 +306,7 @@ fn changing_cell_side_without_clearing_preserves_previously_indexed_pieces()
     let mut expected = Vec::new();
 
     let first = square(10, 10, 6)?;
-    drawn.add(first, 2);
+    add_rect(&mut drawn, first, extent, 2);
     expected.push((first, 2));
     assert_eq!(
         query(&mut drawn, square(12, 12, 4)?, extent, cell_side(32)?)?,
@@ -307,7 +314,7 @@ fn changing_cell_side_without_clearing_preserves_previously_indexed_pieces()
     );
 
     let second = square(12, 12, 6)?;
-    drawn.add(second, 5);
+    add_rect(&mut drawn, second, extent, 5);
     expected.push((second, 5));
     assert_eq!(
         query(&mut drawn, square(11, 11, 2)?, extent, cell_side(128)?)?,
@@ -315,7 +322,7 @@ fn changing_cell_side_without_clearing_preserves_previously_indexed_pieces()
     );
 
     let third = square(100, 100, 6)?;
-    drawn.add(third, 9);
+    add_rect(&mut drawn, third, extent, 9);
     expected.push((third, 9));
     assert_eq!(
         query(&mut drawn, square(11, 11, 2)?, extent, cell_side(8)?)?,
@@ -354,4 +361,84 @@ fn pixel_box_handles_u32_coordinates_beyond_u16_max() {
         columns: 70_012..70_020,
         rows: 80_020..80_030,
     })));
+}
+
+#[test]
+fn word_max_run_tracks_per_word_maximum_prunes_and_resets_after_clear()
+-> Result<(), GridTestFailure> {
+    let extent = PixelExtent::new(512, 32)?;
+    let side = cell_side(2)?;
+    let mut drawn = DrawnPixels::default();
+    add_rect(&mut drawn, square(0, 0, 2)?, extent, 10);
+    add_rect(&mut drawn, square(4, 0, 2)?, extent, 4);
+    add_rect(&mut drawn, square(128, 0, 2)?, extent, 30);
+    add_rect(&mut drawn, square(132, 0, 2)?, extent, 20);
+    add_rect(&mut drawn, square(256, 0, 2)?, extent, 15);
+
+    assert_eq!(
+        query(&mut drawn, rect_at(0, 0, 512, 2)?, extent, side)?,
+        Some(30)
+    );
+    let level = &grid_of(&drawn)?.levels[0];
+    assert_eq!(level.word_max_run[0], 10);
+    assert_eq!(level.word_max_run[1], 30);
+    assert_eq!(level.word_max_run[2], 15);
+
+    assert_eq!(
+        query_many(
+            &mut drawn,
+            &[rect_at(0, 0, 128, 2)?],
+            extent,
+            side,
+            RunQueryBounds::between(10, 40)
+        )?,
+        None
+    );
+    assert_eq!(
+        query_many(
+            &mut drawn,
+            &[rect_at(0, 0, 256, 2)?],
+            extent,
+            side,
+            RunQueryBounds::between(10, 40)
+        )?,
+        Some(30)
+    );
+    assert_eq!(
+        query_many(
+            &mut drawn,
+            &[rect_at(0, 0, 384, 2)?],
+            extent,
+            side,
+            RunQueryBounds::between(29, 40)
+        )?,
+        Some(30)
+    );
+
+    drawn.clear();
+    assert_grid_cleared(&drawn)?;
+    add_rect(&mut drawn, square(0, 0, 2)?, extent, 1);
+    add_rect(&mut drawn, square(128, 0, 2)?, extent, 2);
+    assert_eq!(
+        query(&mut drawn, rect_at(0, 0, 128, 2)?, extent, side)?,
+        Some(1)
+    );
+    assert_eq!(
+        query(&mut drawn, rect_at(128, 0, 128, 2)?, extent, side)?,
+        Some(2)
+    );
+    let level = &grid_of(&drawn)?.levels[0];
+    assert_eq!(level.word_max_run[0], 1);
+    assert_eq!(level.word_max_run[1], 2);
+    assert_eq!(
+        query_many(
+            &mut drawn,
+            &[rect_at(0, 0, 256, 2)?],
+            extent,
+            side,
+            RunQueryBounds::between(2, 40)
+        )?,
+        None
+    );
+    Ok(())
 }

@@ -51,62 +51,31 @@ fn bounded_queries_handle_zero_and_candidate_boundary_cases() -> Result<(), Grid
     let extent = PixelExtent::new(256, 256)?;
     let side = cell_side(8)?;
     let mut drawn = DrawnPixels::default();
-    drawn.add(square(10, 10, 12)?, 0);
-    drawn.add(square(40, 10, 12)?, 0);
-    drawn.add(square(40, 10, 12)?, 3);
-    drawn.add(square(70, 10, 12)?, 2);
-    drawn.add(square(70, 10, 12)?, 5);
-    drawn.add(square(70, 10, 12)?, 9);
+    add_rect(&mut drawn, square(10, 10, 12)?, extent, 0);
+    add_rect(&mut drawn, square(40, 10, 12)?, extent, 0);
+    add_rect(&mut drawn, square(40, 10, 12)?, extent, 3);
+    add_rect(&mut drawn, square(70, 10, 12)?, extent, 2);
+    add_rect(&mut drawn, square(70, 10, 12)?, extent, 5);
+    add_rect(&mut drawn, square(70, 10, 12)?, extent, 9);
 
     let on_zero = [square(12, 12, 4)?];
     let on_three = [square(42, 12, 4)?];
     let on_nine = [square(72, 12, 4)?];
     let empty_area = [square(200, 200, 4)?];
+    let mut check =
+        |rects: &[PixelRect], bounds| query_many(&mut drawn, rects, extent, side, bounds);
 
-    assert_eq!(
-        drawn.last_run_over(&on_zero, extent, side, RunQueryBounds::at_least(0))?,
-        Some(0)
-    );
-    assert_eq!(
-        drawn.last_run_over(&empty_area, extent, side, RunQueryBounds::at_least(0))?,
-        None
-    );
-    assert_eq!(
-        drawn.last_run_over(&on_zero, extent, side, RunQueryBounds::at_least(1))?,
-        None
-    );
-    assert_eq!(
-        drawn.last_run_over(&on_three, extent, side, RunQueryBounds::at_least(3))?,
-        Some(3)
-    );
-    assert_eq!(
-        drawn.last_run_over(&on_three, extent, side, RunQueryBounds::at_least(4))?,
-        None
-    );
-    assert_eq!(
-        drawn.last_run_over(&on_zero, extent, side, RunQueryBounds::between(0, 5))?,
-        None
-    );
-    assert_eq!(
-        drawn.last_run_over(&on_three, extent, side, RunQueryBounds::between(3, 5))?,
-        None
-    );
-    assert_eq!(
-        drawn.last_run_over(&on_three, extent, side, RunQueryBounds::between(2, 5))?,
-        Some(3)
-    );
-    assert_eq!(
-        drawn.last_run_over(&on_nine, extent, side, RunQueryBounds::between(1, 5))?,
-        Some(9)
-    );
-    assert_eq!(
-        drawn.last_run_over(&on_nine, extent, side, RunQueryBounds::between(1, 9))?,
-        Some(9)
-    );
-    assert_eq!(
-        drawn.last_run_over(&[], extent, side, RunQueryBounds::at_least(0))?,
-        None
-    );
+    assert_eq!(check(&on_zero, RunQueryBounds::at_least(0))?, Some(0));
+    assert_eq!(check(&empty_area, RunQueryBounds::at_least(0))?, None);
+    assert_eq!(check(&on_zero, RunQueryBounds::at_least(1))?, None);
+    assert_eq!(check(&on_three, RunQueryBounds::at_least(3))?, Some(3));
+    assert_eq!(check(&on_three, RunQueryBounds::at_least(4))?, None);
+    assert_eq!(check(&on_zero, RunQueryBounds::between(0, 5))?, None);
+    assert_eq!(check(&on_three, RunQueryBounds::between(3, 5))?, None);
+    assert_eq!(check(&on_three, RunQueryBounds::between(2, 5))?, Some(3));
+    assert_eq!(check(&on_nine, RunQueryBounds::between(1, 5))?, Some(9));
+    assert_eq!(check(&on_nine, RunQueryBounds::between(1, 9))?, Some(9));
+    assert_eq!(check(&[], RunQueryBounds::at_least(0))?, None);
     Ok(())
 }
 
@@ -116,20 +85,32 @@ fn multi_quad_bounded_queries_carry_best_and_short_circuit_at_stop_bound()
     let extent = PixelExtent::new(256, 256)?;
     let side = cell_side(8)?;
     let mut drawn = DrawnPixels::default();
-    drawn.add(square(10, 10, 10)?, 4);
-    drawn.add(square(50, 10, 10)?, 2);
-    drawn.add(square(90, 10, 10)?, 6);
-    drawn.add(square(130, 10, 10)?, 11);
+    add_rect(&mut drawn, square(10, 10, 10)?, extent, 4);
+    add_rect(&mut drawn, square(50, 10, 10)?, extent, 2);
+    add_rect(&mut drawn, square(90, 10, 10)?, extent, 6);
+    add_rect(&mut drawn, square(130, 10, 10)?, extent, 11);
 
     let descending = [square(12, 12, 4)?, square(52, 12, 4)?];
     assert_eq!(
-        drawn.last_run_over(&descending, extent, side, RunQueryBounds::between(1, 8))?,
+        query_many(
+            &mut drawn,
+            &descending,
+            extent,
+            side,
+            RunQueryBounds::between(1, 8)
+        )?,
         Some(4)
     );
 
     let ascending = [square(12, 12, 4)?, square(92, 12, 4)?];
     assert_eq!(
-        drawn.last_run_over(&ascending, extent, side, RunQueryBounds::between(1, 8))?,
+        query_many(
+            &mut drawn,
+            &ascending,
+            extent,
+            side,
+            RunQueryBounds::between(1, 8)
+        )?,
         Some(6)
     );
 
@@ -138,12 +119,19 @@ fn multi_quad_bounded_queries_carry_best_and_short_circuit_at_stop_bound()
         square(92, 12, 4)?,
         square(300, 300, 10)?,
     ];
-    let stopped = drawn.last_run_over(&early_stop, extent, side, RunQueryBounds::between(1, 8))?;
+    let stopped = query_many(
+        &mut drawn,
+        &early_stop,
+        extent,
+        side,
+        RunQueryBounds::between(1, 8),
+    )?;
     assert!(stopped.is_some_and(|hit| hit >= 9));
 
     let leading_outside = [square(300, 300, 10)?, square(92, 12, 4)?];
     assert_eq!(
-        drawn.last_run_over(
+        query_many(
+            &mut drawn,
             &leading_outside,
             extent,
             side,
@@ -154,7 +142,13 @@ fn multi_quad_bounded_queries_carry_best_and_short_circuit_at_stop_bound()
 
     let all_outside = [square(300, 300, 10)?, square(400, 400, 10)?];
     assert_eq!(
-        drawn.last_run_over(&all_outside, extent, side, RunQueryBounds::at_least(0))?,
+        query_many(
+            &mut drawn,
+            &all_outside,
+            extent,
+            side,
+            RunQueryBounds::at_least(0)
+        )?,
         None
     );
     Ok(())
@@ -166,8 +160,8 @@ fn finest_cell_side_clears_reused_scratch_between_passes() -> Result<(), GridTes
     let mut sides = Vec::new();
     let large_pass = squares_in_a_row(40, 120, 4)?;
     let small_pass = squares_in_a_row(120, 9, 4)?;
-    let first = finest_cell_side(&large_pass, extent, &mut sides)?;
-    let second = finest_cell_side(&small_pass, extent, &mut sides)?;
+    let first = finest_cell_side(&boxes_of(&large_pass, extent), extent, &mut sides)?;
+    let second = finest_cell_side(&boxes_of(&small_pass, extent), extent, &mut sides)?;
     assert_eq!(first, finest_side(&large_pass, extent)?);
     assert_eq!(second, finest_side(&small_pass, extent)?);
     assert!(second.get() < first.get());
@@ -199,7 +193,7 @@ fn randomized_bounded_single_and_multi_quad_queries_match_candidate_selection()
                     rng.next_u32_below(max_side)? + 1,
                 )?;
                 let run = rng.next_usize_below(48)?;
-                drawn.add(piece, run);
+                add_rect(&mut drawn, piece, extent, run);
                 expected.push((piece, run));
             }
             for _ in 0..60_u32 {
@@ -214,7 +208,7 @@ fn randomized_bounded_single_and_multi_quad_queries_match_candidate_selection()
                     )?);
                 }
                 let truth = linear_last_run_over_many(&expected, &quads, extent);
-                let unbounded = drawn.last_run_over(&quads, extent, side, UNBOUNDED)?;
+                let unbounded = query_many(&mut drawn, &quads, extent, side, UNBOUNDED)?;
                 assert_eq!(unbounded, truth);
 
                 let a = rng.next_usize_below(48)?;
@@ -225,7 +219,7 @@ fn randomized_bounded_single_and_multi_quad_queries_match_candidate_selection()
                 candidates.dedup();
 
                 let between = RunQueryBounds::between(first, last);
-                let bounded_between = drawn.last_run_over(&quads, extent, side, between)?;
+                let bounded_between = query_many(&mut drawn, &quads, extent, side, between)?;
                 assert_bounded_matches_truth(bounded_between, truth, between);
                 assert_eq!(
                     candidates.partition_point(|&idx| idx < bounded_between.unwrap_or(0)),
@@ -233,7 +227,7 @@ fn randomized_bounded_single_and_multi_quad_queries_match_candidate_selection()
                 );
 
                 let at_least = RunQueryBounds::at_least(last);
-                let bounded_at_least = drawn.last_run_over(&quads, extent, side, at_least)?;
+                let bounded_at_least = query_many(&mut drawn, &quads, extent, side, at_least)?;
                 assert_bounded_matches_truth(bounded_at_least, truth, at_least);
             }
         }

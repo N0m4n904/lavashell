@@ -1,0 +1,84 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use lavashell_draw::{PixelExtent, PixelRange, PixelRect};
+use std::ops::Range;
+
+#[derive(Debug, Default)]
+pub(in super::super) struct PassPixelBoxes {
+    boxes: Vec<PixelBox>,
+    ends: Vec<usize>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(in super::super) struct PixelBox {
+    pub(super) left: u32,
+    pub(super) right: u32,
+    pub(super) top: u32,
+    pub(super) bottom: u32,
+}
+
+pub(in super::super) fn common_pixels(one: &PixelRange, other: &PixelRange) -> Option<PixelRange> {
+    let common = |one: &Range<u32>, other: &Range<u32>| {
+        let common = one.start.max(other.start)..one.end.min(other.end);
+        (!common.is_empty()).then_some(common)
+    };
+    Some(PixelRange {
+        columns: common(&one.columns, &other.columns)?,
+        rows: common(&one.rows, &other.rows)?,
+    })
+}
+
+impl PassPixelBoxes {
+    pub(in super::super) fn clear(&mut self) {
+        self.boxes.clear();
+        self.ends.clear();
+    }
+
+    pub(in super::super) fn push_rects(&mut self, rects: &[PixelRect], extent: PixelExtent) {
+        self.boxes
+            .extend((rects.iter()).filter_map(|&rect| PixelBox::from_rect(rect, extent)));
+        self.ends.push(self.boxes.len());
+    }
+
+    pub(in super::super) fn all(&self) -> &[PixelBox] {
+        &self.boxes
+    }
+
+    pub(in super::super) fn item(&self, index: usize) -> &[PixelBox] {
+        let start = index.checked_sub(1).map_or(0, |prev| self.ends[prev]);
+        &self.boxes[start..self.ends[index]]
+    }
+}
+
+impl PixelBox {
+    pub(in super::super) fn from_rect(rect: PixelRect, extent: PixelExtent) -> Option<Self> {
+        rect.pixel_range(extent)
+            .map(|pixels| Self::from_range(&pixels))
+    }
+
+    pub(super) const fn from_range(pixels: &PixelRange) -> Self {
+        Self {
+            left: pixels.columns.start,
+            right: pixels.columns.end,
+            top: pixels.rows.start,
+            bottom: pixels.rows.end,
+        }
+    }
+
+    pub(super) fn longest_side(self) -> u32 {
+        let width = self.right.saturating_sub(self.left);
+        let height = self.bottom.saturating_sub(self.top);
+        width.max(height)
+    }
+
+    pub(super) fn pixel_count(self) -> u64 {
+        u64::from(self.right.saturating_sub(self.left))
+            * u64::from(self.bottom.saturating_sub(self.top))
+    }
+
+    pub(super) const fn overlaps(self, other: Self) -> bool {
+        self.left < other.right
+            && other.left < self.right
+            && self.top < other.bottom
+            && other.top < self.bottom
+    }
+}

@@ -99,3 +99,32 @@ fn a_piece_inside_the_hollow_middle_of_a_four_strip_ring_does_not_falsely_overla
     assert_eq!(planned_overlap.drawn()?, pieces(&[&[0], &[1], &[2]]));
     Ok(())
 }
+
+#[test]
+fn multi_candidate_latest_run_still_picks_earliest_or_middle_or_latest_candidate()
+-> Result<(), RunTestFailure> {
+    let rects = ShaderFeatures::default();
+    let edges = ShaderFeatures::new([ShaderFeature::Edges]);
+    let mut pass = PassPieces::default();
+    let batch = pass.start_batch(BlendMode::SrcOver, None);
+    pass.add(batch, shape(0, rects, [0, 0, 40, 40])?);
+    pass.add(batch, shape(1, edges, [0, 0, 40, 40])?);
+    pass.add(batch, shape(2, rects, [0, 0, 40, 40])?);
+    pass.add(batch, shape(3, edges, [0, 0, 40, 40])?);
+    pass.add(batch, shape(4, rects, [0, 0, 40, 40])?);
+    pass.add(batch, shape(5, edges, [100, 0, 140, 40])?);
+    pass.add(batch, shape(6, rects, [100, 0, 140, 40])?);
+    pass.add(batch, shape(7, rects, [200, 0, 240, 40])?);
+    pass.add(batch, shape(8, rects, [0, 0, 40, 40])?);
+    let partition = Partition::specialized();
+    let mut routing = PieceRouting {
+        partition: &partition,
+        workload: None,
+    };
+    let planned = planned_by(&mut pass, pass_extent()?, &mut routing)?;
+    assert_eq!(
+        planned.drawn()?,
+        pieces(&[&[0, 7], &[1, 5], &[2, 6], &[3], &[4, 8]])
+    );
+    Ok(())
+}
