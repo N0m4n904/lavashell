@@ -3,11 +3,10 @@ use super::device_target::HeldTarget;
 use super::device_target::PRESENTED_OUTPUT;
 use super::{TestDevice, VulkanTestFailure, rounded, with_test_device};
 use lavashell_draw::{
-    BackdropBlur, BlendMode, BlurEdgeMode, CanvasBackend, DestinationBlur, DrawError,
-    ExecutionPlan, FramePlanner, FrameSession, GradientExtend, GradientKind, GradientSpec,
-    GradientStop, GradientStops, Group, InterpolationSpace, LeafDraft, NonNegativeScalar, Paint,
-    PixelExtent, PositiveScalar, ProgramCall, RoundedBox, RoundedRect, TimingLabel, UnitInterval,
-    VectorPoint, WorkingColor,
+    BackdropBlur, BlendMode, BlurEdgeMode, DestinationBlur, DrawError, ExecutionPlan, FramePlanner,
+    FrameSession, GradientExtend, GradientKind, GradientSpec, GradientStop, GradientStops, Group,
+    InterpolationSpace, LeafDraft, NonNegativeScalar, Paint, PixelExtent, PositiveScalar,
+    ProgramCall, RoundedBox, RoundedRect, TimingLabel, UnitInterval, VectorPoint, WorkingColor,
 };
 use lavashell_draw_glass::{Optics, RoundedLens};
 use std::sync::Arc;

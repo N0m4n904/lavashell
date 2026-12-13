@@ -8,15 +8,15 @@ use super::parity::solid;
 use super::{VulkanTestFailure, record, rect, reference_frame, rounded, with_test_device};
 use ash::vk;
 use lavashell_draw::{
-    BackdropBlur, BlendMode, BlurEdgeMode, CanvasBackend, CompletedFrame, DrawError, ExecutionPlan,
-    FramePlanner, FrameSceneRef, FrameSession, GlyphMaskKind, GradientExtend, GradientKind,
-    GradientSpec, GradientStop, GradientStops, HuePath, InterpolationSpace, LinearRec2020,
-    OutputColorSpace, Paint, PixelExtent, PixelRect, PositiveScalar, RoundedRect, RoundedShadow,
-    ShadowInterior, UnitInterval, VectorPoint, WorkingColor,
+    BackdropBlur, BlendMode, BlurEdgeMode, CompletedFrame, DrawError, ExecutionPlan, FramePlanner,
+    FrameSceneRef, FrameSession, GlyphMaskKind, GradientExtend, GradientKind, GradientSpec,
+    GradientStop, GradientStops, HuePath, InterpolationSpace, LinearRec2020, OutputColorSpace,
+    Paint, PixelExtent, PixelRect, PositiveScalar, RoundedRect, RoundedShadow, ShadowInterior,
+    UnitInterval, VectorPoint, WorkingColor,
 };
 use lavashell_test_draw_reference::{PixelBuffer, ReferencePrecision};
 use lavashell_test_vulkan_readback::{ImageContents, ReadableImageRequest, TargetRest};
-use lavashell_vulkan::{ColorFormat, RenderTarget};
+use lavashell_vulkan::ColorFormat;
 use std::sync::Arc;
 
 pub(super) use r8_masks::{draw_on_sampled_target, draw_sampled_pass_counts};
@@ -410,7 +410,7 @@ fn verify_direct_srgb_promotion(
             .reader
             .with_reader(|reader| reader.read(&target))?;
         let third_pixels = pixels_of(DIRECT_SRGB_OUTPUT.format, extent, &third_bytes)?;
-        CanvasBackend::<RenderTarget>::retire(&mut test_device.backend, target.key());
+        test_device.backend.retire(target.key());
         Ok((
             PromotionPassCounts {
                 first: first_done.metrics.pass_count,

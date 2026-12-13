@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::VulkanDrawBackend;
 use crate::steps::Step;
 use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device};
+use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
     CanvasBackend, DrawError, FramePlanner, FrameSession, GlyphFaceId, GlyphMask, GlyphMaskKey,
@@ -106,7 +106,8 @@ fn resident_glyphs_on_three_pages_drawn_in_turn_without_sharing_a_pixel_take_one
     let extent = PixelExtent::new(COLUMNS * MASK_SIDE, band_height * 2)?;
     let device = open_test_device()?;
     let cache = PipelineCache::new(&device, None)?;
-    let mut backend = VulkanDrawBackend::new(&cache, &ProgramLayer::default())?;
+    let mut backend =
+        VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_render_target(
         &device,
         vk::Extent2D {
@@ -174,7 +175,8 @@ fn fragmented_glyph_pages_consolidate_to_one_run_on_the_next_frame() -> Result<(
     let extent = PixelExtent::new(COLUMNS * MASK_SIDE, GLYPHS / COLUMNS * MASK_SIDE)?;
     let device = open_test_device()?;
     let cache = PipelineCache::new(&device, None)?;
-    let mut backend = VulkanDrawBackend::new(&cache, &ProgramLayer::default())?;
+    let mut backend =
+        VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_render_target(
         &device,
         vk::Extent2D {

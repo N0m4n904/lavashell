@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{Painter, PixelShading};
-use crate::coverage::{coverage_of_glyph_outline, coverage_of_primitive};
+use crate::coverage::{PixelCoverage, coverage_of_glyph_outline, coverage_of_primitive};
 use lavashell_draw::{
-    DrawError, GlyphDrawing, GlyphsShape, PixelCoverage, PixelRect, PrimitiveOp, ShapeArena,
-    UnitInterval, WorkingImage, WorkingPixel,
+    DrawError, GlyphDrawing, GlyphsShape, PixelRect, PrimitiveOp, ShapeArena, UnitInterval,
+    WorkingImage, WorkingPixel,
 };
 
 struct GlyphTarget<'frame, Source, Blend> {

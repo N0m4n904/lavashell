@@ -70,13 +70,6 @@ pub struct VulkanDrawBackend {
 }
 
 impl VulkanDrawBackend {
-    pub fn new(
-        cache: &Arc<PipelineCache>,
-        programs: &ProgramLayer,
-    ) -> Result<Self, VulkanDrawError> {
-        Self::with_stores(cache, programs, BackendStores::default())
-    }
-
     pub(crate) fn with_stores(
         cache: &Arc<PipelineCache>,
         programs: &ProgramLayer,

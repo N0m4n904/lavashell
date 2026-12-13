@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::VulkanDrawBackend;
 use crate::frame_slots::FRAMES_IN_FLIGHT;
 use crate::test_device::DeviceTestFailure;
+use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
     BackdropBlur, BlurEdgeMode, CanvasBackend, CornerRadii, ExecutionPlan, FrameId, FramePlanner,
@@ -64,9 +64,10 @@ fn on_validated_device<Tested>(
         DeviceFeature::SamplerYcbcrConversion,
         DeviceFeature::RobustBufferAccess,
     ]))?;
-    let backend = VulkanDrawBackend::new(
+    let backend = VulkanDrawBackend::with_stores(
         &PipelineCache::new(&device, None)?,
         &ProgramLayer::default(),
+        BackendStores::default(),
     )?;
     let reader = Reader::new(&device)?;
     let tested = test(&mut PresentingDevice {

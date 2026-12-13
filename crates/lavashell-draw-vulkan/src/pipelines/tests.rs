@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{PipelineKey, Pipelines, ProgramWords, TargetFormat};
-use crate::VulkanDrawBackend;
 use crate::output_encode::OutputTexels;
 use crate::test_device::{
     DeviceTestFailure, create_render_target, open_test_device, open_test_device_with,
 };
+use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
     BlendMode, CanvasBackend, CornerRadii, FramePlanner, FrameSession, Paint, PixelExtent,
@@ -166,9 +166,10 @@ fn a_device_without_dual_source_blending_gets_no_dual_source_pipeline()
 fn a_frame_of_one_solid_rect_parses_only_the_program_it_draws_with() -> Result<(), DeviceTestFailure>
 {
     let device = open_test_device()?;
-    let mut backend = VulkanDrawBackend::new(
+    let mut backend = VulkanDrawBackend::with_stores(
         &PipelineCache::new(&device, None)?,
         &ProgramLayer::default(),
+        BackendStores::default(),
     )?;
     let extent = PixelExtent::new(32, 32)?;
     let rect = RoundedRect::new(

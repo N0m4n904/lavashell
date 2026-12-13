@@ -4,8 +4,8 @@ use lavashell_draw::{
     AffineTransform, BlurEdgeMode, ContourField, DestinationBlur, DrawError, FillRule,
     FrameSession, Group, LayerProgramCall, LeafDraft, NonNegativeScalar, Paint, PathCommand,
     PathContour, PathData, PixelExtent, PixelRect, PositiveScalar, Program, ProgramCall,
-    ProgramLayer, ProgramRegisteredTwice, ReadsCoverage, ReadsDestination, ReadsLayer, RoundedBox,
-    RoundedRect, UnitInterval, VectorPoint, WorkingColor, WorkingPixel, register_program,
+    ProgramRegisteredTwice, ReadsCoverage, ReadsDestination, ReadsLayer, RoundedBox, RoundedRect,
+    UnitInterval, VectorPoint, WorkingColor, WorkingPixel, register_program,
 };
 use lavashell_draw_glass::{BoxUnion, Optics, OutlineLens, RoundedLens, UnionLens};
 use lavashell_enum_values::enum_with_values;
@@ -56,7 +56,7 @@ impl Program for Dim {
     type Reads = ReadsLayer;
 }
 
-fn program_registrations() -> Store {
+pub(super) fn program_registrations() -> Store {
     let mut registered = Store::default();
     lavashell_draw_glass::register::register(&mut registered);
     lavashell_test_draw_glass_reference::register::register(&mut registered);
@@ -130,10 +130,6 @@ fn run_program(local: vec2<f32>) -> vec4<f32> {
         }))?)
     });
     registered
-}
-
-pub(super) fn registered_programs() -> Result<ProgramLayer, ProgramRegisteredTwice> {
-    ProgramLayer::registered_in(&program_registrations())
 }
 
 pub(super) fn reference_programs() -> Result<ReferencePrograms, ProgramRegisteredTwice> {

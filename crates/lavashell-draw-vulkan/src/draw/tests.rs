@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::VulkanDrawBackend;
 use crate::frame_path::frame_pipelines;
 use crate::pipelines::{PipelineKey, TargetFormat};
 use crate::steps::Step;
 use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device};
+use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
     BackdropBlur, BlurEdgeMode, CanvasBackend, CornerRadii, FramePlanner, FrameSession, Group,
@@ -24,9 +24,10 @@ const SIDE: u32 = 64;
 fn a_fade_inside_a_discarded_scope_reads_through_to_the_scratch_target_the_scope_drew_on()
 -> Result<(), DeviceTestFailure> {
     let device = open_test_device()?;
-    let mut backend = VulkanDrawBackend::new(
+    let mut backend = VulkanDrawBackend::with_stores(
         &PipelineCache::new(&device, None)?,
         &ProgramLayer::default(),
+        BackendStores::default(),
     )?;
     let mut target = create_render_target(
         &device,

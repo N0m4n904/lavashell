@@ -30,13 +30,6 @@ pub struct LoweredMember {
     exact: Option<ExactMemberArea>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum FieldResolution {
-    Clear,
-    Member(usize),
-    Blended,
-}
-
 #[derive(Clone, Debug, PartialEq)]
 pub struct FieldShape {
     field: Arc<UnionField>,
@@ -161,13 +154,6 @@ impl ExactMemberArea {
         Ok(Some(Self::Rings(ids)))
     }
 
-    fn holds_somewhere(&self) -> bool {
-        match self {
-            Self::Rings(rings) => !rings.is_empty(),
-            Self::Polygon(_) => true,
-        }
-    }
-
     fn shifted(&self, shape_base: usize) -> Self {
         match self {
             Self::Rings(rings) => {
@@ -285,20 +271,6 @@ impl FieldShape {
                 .collect(),
             reached: self.reached,
             bounds: self.bounds,
-        }
-    }
-
-    pub(crate) fn resolution_at(&self, pixel: [f64; 2]) -> FieldResolution {
-        let mut reaching = (self.members.iter().enumerate())
-            .filter(|(_, member)| member.reach.reaches_pixel(pixel));
-        match (reaching.next(), reaching.next()) {
-            (None, _) => FieldResolution::Clear,
-            (Some((index, member)), None) => match &member.exact {
-                Some(exact) if exact.holds_somewhere() => FieldResolution::Member(index),
-                Some(_) => FieldResolution::Clear,
-                None => FieldResolution::Blended,
-            },
-            (Some(_), Some(_)) => FieldResolution::Blended,
         }
     }
 }

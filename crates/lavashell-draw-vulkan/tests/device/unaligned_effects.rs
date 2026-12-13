@@ -6,9 +6,9 @@ use super::{
     record, rect, rounded,
 };
 use lavashell_draw::{
-    BackdropBlur, BlendMode, BlurEdgeMode, CanvasBackend, DrawError, ExecutionPlan, FramePlanner,
-    FrameSession, Group, LeafDraft, PixelExtent, PositiveScalar, RoundedRect, UnitInterval,
-    WorkingColor, WorkingImage,
+    BackdropBlur, BlendMode, BlurEdgeMode, DrawError, ExecutionPlan, FramePlanner, FrameSession,
+    Group, LeafDraft, PixelExtent, PositiveScalar, RoundedRect, UnitInterval, WorkingColor,
+    WorkingImage,
 };
 
 const WIDTH: u32 = 160;

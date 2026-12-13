@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::BACKEND_NAME;
 use crate::error::{BackendStep, WebGpuDrawError};
-use crate::frame_constants::FrameConstants;
+use crate::frame_constants::{ConstantBlocks, FrameConstants};
 use crate::frame_passes::{PassPlanner, PlannedFrame, UniformGroups};
 use crate::glyph_pages::mask_staging;
 use crate::instance_buffer::reserve_space;
@@ -13,7 +13,7 @@ use crate::shadow_masks::plan_shadow_masks;
 use crate::steps::{FrameData, NoExternalImages};
 use crate::surface_state::{FrameBuffers, SurfaceState};
 use crate::textures::TargetTexture;
-use crate::uploaded_images::UploadedImages;
+use crate::uploaded_images::{GeneratedLevels, UploadedImages};
 use crate::uploads::FrameUploads;
 use lavashell_draw::{
     CompletedFrame, DrawError, ExecutionPlan, FrameMetrics, FramesInFlight, ThreadCpuStamp,
@@ -141,41 +141,24 @@ impl DrawResources {
             .with_room(device, order_bytes.len())?;
         let generated = images.generated_levels(device)?;
         let prepared = ThreadCpuStamp::now();
-        let mut passes = PassPlanner::new(&pipelines, self.constants.blocks());
-        for levels in &generated {
-            levels.plan(&mut passes)?;
-        }
-        plan_shadow_masks(
-            &mut passes,
-            &surface.glyphs,
-            &self.frame.shadow_mask_renders,
+        let planned = plan_frame_passes(
+            PassInputs {
+                pipelines: &pipelines,
+                frame: &self.frame,
+                plan,
+                target,
+                output: &output,
+                root: &surface.root,
+                textures: FrameTextures {
+                    surface: &surface.textures,
+                    glyphs: &surface.glyphs,
+                    uploaded: &images,
+                    blank: &self.blank,
+                },
+                generated: &generated,
+            },
+            self.constants.blocks(),
         )?;
-        let targets: Vec<_> = std::iter::once(&surface.root)
-            .chain(surface.textures.offscreen())
-            .collect();
-        if let Some((decoded, clear)) = self.frame.clear_over_host_pixels() {
-            output.plan_decode(&mut passes, target, &targets[decoded].view, clear)?;
-        }
-        let textures = FrameTextures {
-            surface: &surface.textures,
-            glyphs: &surface.glyphs,
-            uploaded: &images,
-            blank: &self.blank,
-        };
-        let working = WorkingImages {
-            targets,
-            fade_views: surface.textures.fade_views().iter().collect(),
-            destination_copy: surface.textures.copy(),
-        };
-        let recorder = Recorder::new(&mut passes, textures, plan.extent());
-        let mut walker = StepWalker::new(recorder, working, plan.extent());
-        for step in &self.frame.steps {
-            walker.record(step)?;
-        }
-        if let Some(region) = output.encoded_region(plan) {
-            output.plan_encode(&mut passes, &surface.root.view, target, &region)?;
-        }
-        let planned = passes.finish();
         let counts = planned.counts();
         self.constants.reserve(device, &planned.constants)?;
         let buffers = FrameBuffers {
@@ -234,6 +217,56 @@ impl From<WebGpuDrawError> for FrameFailure {
     fn from(failure: WebGpuDrawError) -> Self {
         Self::Preparing(failure.into())
     }
+}
+
+struct PassInputs<'frame> {
+    pipelines: &'frame WebGpuPipelines,
+    frame: &'frame FrameData,
+    plan: &'frame ExecutionPlan,
+    target: &'frame WebGpuRenderTarget,
+    output: &'frame OutputImage,
+    root: &'frame TargetTexture,
+    textures: FrameTextures<'frame>,
+    generated: &'frame [GeneratedLevels<'frame>],
+}
+
+fn plan_frame_passes(
+    inputs: PassInputs<'_>,
+    blocks: ConstantBlocks,
+) -> Result<PlannedFrame<'_>, DrawError> {
+    let mut passes = PassPlanner::new(inputs.pipelines, blocks);
+    for levels in inputs.generated {
+        levels.plan(&mut passes)?;
+    }
+    plan_shadow_masks(
+        &mut passes,
+        inputs.textures.glyphs,
+        &inputs.frame.shadow_mask_renders,
+    )?;
+    let targets: Vec<_> = std::iter::once(inputs.root)
+        .chain(inputs.textures.surface.offscreen())
+        .collect();
+    if let Some((decoded, clear)) = inputs.frame.clear_over_host_pixels() {
+        inputs
+            .output
+            .plan_decode(&mut passes, inputs.target, &targets[decoded].view, clear)?;
+    }
+    let working = WorkingImages {
+        targets,
+        fade_views: inputs.textures.surface.fade_views().iter().collect(),
+        destination_copy: inputs.textures.surface.copy(),
+    };
+    let recorder = Recorder::new(&mut passes, inputs.textures, inputs.plan.extent());
+    let mut walker = StepWalker::new(recorder, working, inputs.plan.extent());
+    for step in &inputs.frame.steps {
+        walker.record(step)?;
+    }
+    if let Some(region) = inputs.output.encoded_region(inputs.plan) {
+        inputs
+            .output
+            .plan_encode(&mut passes, &inputs.root.view, inputs.target, &region)?;
+    }
+    Ok(passes.finish())
 }
 
 fn record<'frame>(

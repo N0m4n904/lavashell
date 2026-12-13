@@ -1,9 +1,36 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::CoverageRegion;
-use crate::clip::ClipSide;
-use crate::field::{ExactField, FieldArea};
-use crate::geometry::PixelRect;
-use crate::shape::{ExactMemberArea, FieldResolution, FieldShape, ShapeArena};
+use super::pixel::CoverageRegion;
+use lavashell_draw::{
+    ClipSide, ExactField, ExactMemberArea, FieldArea, FieldShape, PixelRect, ShapeArena,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) enum FieldResolution {
+    Clear,
+    Member(usize),
+    Blended,
+}
+
+fn exact_area_holds_somewhere(exact: &ExactMemberArea) -> bool {
+    match exact {
+        ExactMemberArea::Rings(rings) => !rings.is_empty(),
+        ExactMemberArea::Polygon(_) => true,
+    }
+}
+
+pub(super) fn resolve_field_at(shape: &FieldShape, pixel: [f64; 2]) -> FieldResolution {
+    let mut reaching = (shape.members().iter().enumerate())
+        .filter(|(_, member)| member.reach().reaches_pixel(pixel));
+    match (reaching.next(), reaching.next()) {
+        (None, _) => FieldResolution::Clear,
+        (Some((index, member)), None) => match member.exact() {
+            Some(exact) if exact_area_holds_somewhere(exact) => FieldResolution::Member(index),
+            Some(_) => FieldResolution::Clear,
+            None => FieldResolution::Blended,
+        },
+        (Some(_), Some(_)) => FieldResolution::Blended,
+    }
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct FieldRegion {
@@ -57,7 +84,7 @@ impl FieldRegion {
     }
 
     pub(super) fn resolution_at(&self, pixel: [f64; 2]) -> FieldResolution {
-        self.shape.resolution_at(self.own_pixel(pixel))
+        resolve_field_at(&self.shape, self.own_pixel(pixel))
     }
 
     pub(super) fn member_region(&self, member: usize) -> Option<&CoverageRegion> {

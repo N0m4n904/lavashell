@@ -3,26 +3,25 @@ use super::device_target::{
     HeldTarget, TARGET_USAGE, TargetReader, WORKING_OUTPUT, target_request, working_of,
 };
 use super::{
-    TestDevice, VulkanTestFailure, WORKING_STEP_PER_WRITE, max_scaled_working_error, rect, rounded,
-    with_test_device,
+    TestBackend, TestDevice, VulkanTestFailure, WORKING_STEP_PER_WRITE, max_scaled_working_error,
+    rect, rounded, with_test_device,
 };
 use ash::vk;
 use lavashell_draw::{
     BackdropBlur, BlurEdgeMode, CanvasBackend, ExecutionPlan, FramePlanner, FrameSession,
     OutputColorSpace, Paint, PixelExtent, PixelRect, PositiveScalar, WorkingColor, WorkingImage,
 };
-use lavashell_draw_vulkan::VulkanDrawBackend;
 use lavashell_test_draw_reference::{HostTarget, ReferenceBackend, ReferencePrecision};
 use lavashell_test_vulkan_readback::{
     ImageContents, ReadableImageRequest, ReadableTarget, TargetRest,
 };
-use lavashell_vulkan::{Device, ImageState, QueueFamily, RenderTarget};
+use lavashell_vulkan::{Device, ImageState, QueueFamily};
 use std::sync::Arc;
 
 pub(super) fn draw_into_held_target<Drawn>(
     extent: PixelExtent,
     held: [f32; 4],
-    draw: impl FnOnce(&mut VulkanDrawBackend, &mut HeldTarget) -> Result<Drawn, VulkanTestFailure>,
+    draw: impl FnOnce(&mut TestBackend, &mut HeldTarget) -> Result<Drawn, VulkanTestFailure>,
 ) -> Result<Drawn, VulkanTestFailure> {
     with_test_device(
         |TestDevice {
@@ -139,7 +138,7 @@ fn vulkan_draws_into_a_render_target_that_rests_in_the_external_queue_family()
             let _held_frame = target.draw(|frame| backend.execute_plan(frame, &filled))??;
             let _card_frame = target.draw(|frame| backend.execute_plan(frame, &card))??;
             let working = working_of(reader, &target, extent);
-            CanvasBackend::<RenderTarget>::retire(backend, target.key());
+            backend.retire(target.key());
             working
         },
     )?;
@@ -284,7 +283,7 @@ fn vulkan_redraws_a_damage_over_a_backdrop_on_the_clear_over_the_pixels_a_hosted
                 let mut target = hosted_render_target(device, reader, extent, hosted)?;
                 let _drawn_frame = target.draw(|frame| backend.execute_plan(frame, plan))??;
                 let drawn = working_of(reader, &target, extent);
-                CanvasBackend::<RenderTarget>::retire(backend, target.key());
+                backend.retire(target.key());
                 Ok::<_, VulkanTestFailure>(damaged_pixels_of(&drawn?, damage))
             };
             Ok((
@@ -336,7 +335,7 @@ fn vulkan_encodes_every_pixel_of_a_target_that_does_not_keep_its_pixels()
             assert!(!target.draw(|frame| frame.keeps_its_pixels())?);
             let _drawn_frame = target.draw(|frame| backend.execute_plan(frame, &whole))??;
             let output = working_of(reader, &target, extent);
-            CanvasBackend::<RenderTarget>::retire(backend, target.key());
+            backend.retire(target.key());
             output
         },
     )?;

@@ -1,14 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{FieldRegion, tangent_share_below};
-use crate::DrawError;
-use crate::clip::ClipSide;
+use super::{FieldRegion, FieldResolution, resolve_field_at, tangent_share_below};
 use crate::coverage::{CoverageRegion, PixelCoverage};
-use crate::field::{ExactField, FieldArea, FieldMember, RoundedBox, UnionField};
-use crate::geometry::{AffineTransform, CornerRadii, PixelRect, RoundedRect};
-use crate::placement::Placement;
-use crate::scalar::{FiniteScalar, NonNegativeScalar};
-use crate::shape::{FieldShape, RoundedRectShape, ShapeArena};
+use lavashell_draw::{
+    AffineTransform, Clip, ClipShape, ClipSide, ContourField, CornerRadii, DrawError, ExactField,
+    FieldArea, FieldMember, FieldShape, FiniteScalar, LoweringScope, NonNegativeScalar, Paint,
+    PathCache, PixelRect, Placement, PrimitiveCommand, PrimitiveOp, PrimitiveShape, RoundedBox,
+    RoundedRect, RoundedRectShape, SMOOTH_MIN_QUADRATIC_FACTOR, ShapeArena, UnionField,
+    VectorPoint, WorkingColor,
+};
 use std::f64::consts::FRAC_PI_4;
+use std::sync::Arc;
 
 #[derive(Debug, thiserror::Error)]
 enum FieldCoverageTestFailure {
@@ -88,6 +89,18 @@ fn rounded_rect(edges: [f64; 4], radius: f64) -> Result<RoundedRect, DrawError> 
     ))
 }
 
+fn rounded(edges: [f64; 4], radius: f64) -> Result<RoundedBox, DrawError> {
+    RoundedBox::of(&rounded_rect(edges, radius)?)
+}
+
+fn union_of(
+    first: FieldMember,
+    rest: Vec<FieldMember>,
+    spacing: f64,
+) -> Result<UnionField, DrawError> {
+    UnionField::new(first, rest, NonNegativeScalar::new(spacing)?)
+}
+
 fn lone_member(shape: &RoundedRect) -> Result<UnionField, DrawError> {
     UnionField::new(
         FieldMember::Rounded(RoundedBox::of(shape)?),
@@ -102,8 +115,33 @@ fn lowered(
     transform: AffineTransform,
     shapes: &mut ShapeArena,
 ) -> Result<FieldShape, FieldCoverageTestFailure> {
-    FieldShape::lowered(field, area, transform, shapes)?
-        .ok_or(FieldCoverageTestFailure::NothingReached)
+    let command = PrimitiveCommand::FillField {
+        field: Arc::new(field.clone()),
+        area,
+        paint: Paint::solid(WorkingColor::TRANSPARENT),
+    };
+    let scope = LoweringScope {
+        transform,
+        ..LoweringScope::ROOT
+    };
+    let op = PrimitiveOp::lower(&command, scope, shapes, &mut PathCache::default())?
+        .ok_or(FieldCoverageTestFailure::NothingReached)?;
+    match op.shape() {
+        PrimitiveShape::Field(shape) => Ok(shape.clone()),
+        _ => Err(FieldCoverageTestFailure::NothingReached),
+    }
+}
+
+fn untransformed(
+    field: &UnionField,
+    area: FieldArea,
+) -> Result<FieldShape, FieldCoverageTestFailure> {
+    let mut shapes = ShapeArena::default();
+    lowered(field, area, AffineTransform::IDENTITY, &mut shapes)
+}
+
+fn below(level: f64) -> Result<FieldArea, DrawError> {
+    Ok(FieldArea::Below(FiniteScalar::new(level)?))
 }
 
 #[test]
@@ -120,7 +158,7 @@ fn a_lone_member_fills_exactly_like_its_rounded_rect() -> Result<(), FieldCovera
     for transform in transforms {
         for level in [0.0, 1.5, -2.25] {
             let mut shapes = ShapeArena::default();
-            let area = FieldArea::Below(FiniteScalar::new(level)?);
+            let area = below(level)?;
             let lowered = lowered(&field, area, transform, &mut shapes)?;
             let grown = RoundedBox::of(&shape)?
                 .grown(level)
@@ -195,7 +233,7 @@ fn inside_and_outside_shares_of_a_blend_make_a_whole_pixel() -> Result<(), Field
 #[test]
 fn a_rect_clipped_inside_and_outside_a_field_adds_up_to_the_unclipped_rect()
 -> Result<(), FieldCoverageTestFailure> {
-    let field = fused_pair()?;
+    let field = Arc::new(fused_pair()?);
     let transform =
         AffineTransform::translation(4.0, 6.0)?.concat(AffineTransform::rotation(0.2)?)?;
     let card = RoundedRectShape::new(rounded_rect([2.5, 1.25, 30.75, 22.5], 3.0)?, transform)?;
@@ -203,12 +241,21 @@ fn a_rect_clipped_inside_and_outside_a_field_adds_up_to_the_unclipped_rect()
         let mut shapes = ShapeArena::default();
         let clip = match side {
             Some(side) => {
-                let shape = lowered(&field, FieldArea::INSIDE, transform, &mut shapes)?;
-                Some(
-                    shapes
-                        .clip_by_field(None, shape, side)
-                        .ok_or(FieldCoverageTestFailure::NothingReached)?,
-                )
+                let scope = LoweringScope {
+                    transform,
+                    ..LoweringScope::ROOT
+                };
+                let clipped = scope
+                    .clipped_by(
+                        &Clip {
+                            shape: ClipShape::Field(Arc::clone(&field)),
+                            side,
+                        },
+                        &mut shapes,
+                        &mut PathCache::default(),
+                    )?
+                    .ok_or(FieldCoverageTestFailure::NothingReached)?;
+                clipped.clip
             }
             None => None,
         };
@@ -242,5 +289,123 @@ fn a_rect_clipped_inside_and_outside_a_field_adds_up_to_the_unclipped_rect()
             "{inside} + {outside} != {whole}"
         );
     }
+    Ok(())
+}
+
+fn triangle() -> Result<ContourField, DrawError> {
+    let points = [[0.0, 0.0], [24.0, 0.0], [0.0, 18.0]]
+        .map(|[x, y]| VectorPoint::new(x, y))
+        .into_iter()
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(ContourField::new(&points))
+}
+
+#[test]
+fn a_hollow_member_whose_hole_escapes_its_outer_ring_resolves_as_blended()
+-> Result<(), FieldCoverageTestFailure> {
+    let outer = rounded([0.0, 0.0, 40.0, 30.0], 8.0)?;
+    let hole = rounded([4.0, 4.0, 36.0, 26.0], 3.0)?;
+    let field = union_of(FieldMember::Hollow { outer, hole }, Vec::new(), 0.0)?;
+    let shape = untransformed(&field, below(-5.0)?)?;
+    assert_eq!(
+        resolve_field_at(&shape, [1.0, 1.0]),
+        FieldResolution::Blended
+    );
+    Ok(())
+}
+
+#[test]
+fn a_contour_member_resolves_as_member_only_inside_its_zero_level()
+-> Result<(), FieldCoverageTestFailure> {
+    let field = union_of(FieldMember::Contour(triangle()?), Vec::new(), 0.0)?;
+    let inside = untransformed(&field, FieldArea::INSIDE)?;
+    assert_eq!(
+        resolve_field_at(&inside, [4.0, 4.0]),
+        FieldResolution::Member(0)
+    );
+    let grown = untransformed(&field, below(1.0)?)?;
+    assert_eq!(
+        resolve_field_at(&grown, [4.0, 4.0]),
+        FieldResolution::Blended
+    );
+    Ok(())
+}
+
+#[test]
+fn pixels_reached_by_one_member_take_its_rings_and_by_two_blend()
+-> Result<(), FieldCoverageTestFailure> {
+    let left = rounded([0.0, 0.0, 20.0, 20.0], 4.0)?;
+    let right = rounded([24.0, 0.0, 44.0, 20.0], 4.0)?;
+    let field = union_of(
+        FieldMember::Rounded(left),
+        vec![FieldMember::Rounded(right)],
+        2.0,
+    )?;
+    let shape = untransformed(&field, FieldArea::INSIDE)?;
+    let reach = 2.0 * field.blend();
+    assert_eq!(
+        resolve_field_at(&shape, [1.0, 10.0]),
+        FieldResolution::Member(0)
+    );
+    assert_eq!(
+        resolve_field_at(&shape, [42.0, 10.0]),
+        FieldResolution::Member(1)
+    );
+    assert_eq!(
+        resolve_field_at(&shape, [22.0, 10.0]),
+        FieldResolution::Blended
+    );
+    assert_eq!(
+        resolve_field_at(&shape, [44.0 + reach, 10.0]),
+        FieldResolution::Clear
+    );
+    assert_eq!(
+        resolve_field_at(&shape, [43.0 + reach, 10.0]),
+        FieldResolution::Member(1)
+    );
+    Ok(())
+}
+
+#[test]
+fn member_pixels_hold_the_union_level_exactly_beside_coincident_blended_members()
+-> Result<(), FieldCoverageTestFailure> {
+    let near = rounded([0.0, 0.0, 19.5, 20.0], 0.0)?;
+    let far = rounded([25.0, 0.0, 45.0, 20.0], 0.0)?;
+    let members = (std::iter::repeat_n(FieldMember::Rounded(far), 11))
+        .chain(std::iter::once(FieldMember::Rounded(near)))
+        .collect();
+    let field = union_of(FieldMember::Rounded(far), members, 2.0)?;
+    let blend = field.blend();
+    let witness = [19.55, 10.0];
+    assert!(field.distance(witness) < 0.0);
+    assert!(near.distance(witness) > 0.0);
+    assert!(far.distance(witness) > (1.0 + SMOOTH_MIN_QUADRATIC_FACTOR) * blend);
+    let shape = untransformed(&field, FieldArea::INSIDE)?;
+    let mut member_pixels = 0;
+    for y in -12..32 {
+        for x in -12..58 {
+            let pixel = [f64::from(x), f64::from(y)];
+            let FieldResolution::Member(member) = resolve_field_at(&shape, pixel) else {
+                continue;
+            };
+            member_pixels += 1;
+            let alone = field
+                .members()
+                .nth(member)
+                .ok_or(FieldCoverageTestFailure::NothingReached)?;
+            for step in 0..64 {
+                let sample = [
+                    pixel[0] + (f64::from(step % 8) + 0.5) / 8.0,
+                    pixel[1] + (f64::from(step / 8) + 0.5) / 8.0,
+                ];
+                assert_eq!(
+                    field.distance(sample) < 0.0,
+                    alone.exact(sample).distance < 0.0,
+                    "{sample:?}"
+                );
+            }
+        }
+    }
+    assert!(member_pixels > 0);
     Ok(())
 }

@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{ExactMemberArea, FieldResolution, FieldShape, ShapeArena};
+use super::{ExactMemberArea, FieldShape, ShapeArena};
 use crate::DrawError;
-use crate::field::{
-    ContourField, FieldArea, FieldBand, FieldMember, RoundedBox, SMOOTH_MIN_QUADRATIC_FACTOR,
-    UnionField,
-};
+use crate::field::{ContourField, FieldArea, FieldBand, FieldMember, RoundedBox, UnionField};
 use crate::geometry::{AffineTransform, CornerRadii, PixelRect, RoundedRect, VectorPoint};
 use crate::scalar::{FiniteScalar, NonNegativeScalar};
 use crate::shape::RoundedRectShape;
@@ -168,7 +165,6 @@ fn a_hollow_member_whose_hole_escapes_its_outer_ring_blends() -> Result<(), Fiel
             .iter()
             .all(|member| member.exact().is_none())
     );
-    assert_eq!(shape.resolution_at([1.0, 1.0]), FieldResolution::Blended);
     Ok(())
 }
 
@@ -184,85 +180,11 @@ fn triangle() -> Result<ContourField, DrawError> {
 fn a_contour_member_is_exact_only_inside_its_zero_level() -> Result<(), FieldShapeTestFailure> {
     let field = union_of(FieldMember::Contour(triangle()?), Vec::new(), 0.0)?;
     let inside = untransformed(&field, FieldArea::INSIDE)?;
-    assert_eq!(inside.resolution_at([4.0, 4.0]), FieldResolution::Member(0));
     assert!(matches!(
         inside.members()[0].exact(),
         Some(ExactMemberArea::Polygon(_))
     ));
     let grown = untransformed(&field, below(1.0)?)?;
-    assert_eq!(grown.resolution_at([4.0, 4.0]), FieldResolution::Blended);
-    Ok(())
-}
-
-#[test]
-fn pixels_reached_by_one_member_take_its_rings_and_by_two_blend()
--> Result<(), FieldShapeTestFailure> {
-    let left = rounded([0.0, 0.0, 20.0, 20.0], 4.0)?;
-    let right = rounded([24.0, 0.0, 44.0, 20.0], 4.0)?;
-    let field = union_of(
-        FieldMember::Rounded(left),
-        vec![FieldMember::Rounded(right)],
-        2.0,
-    )?;
-    let shape = untransformed(&field, FieldArea::INSIDE)?;
-    let reach = 2.0 * field.blend();
-    assert_eq!(shape.resolution_at([1.0, 10.0]), FieldResolution::Member(0));
-    assert_eq!(
-        shape.resolution_at([42.0, 10.0]),
-        FieldResolution::Member(1)
-    );
-    assert_eq!(shape.resolution_at([22.0, 10.0]), FieldResolution::Blended);
-    assert_eq!(
-        shape.resolution_at([44.0 + reach, 10.0]),
-        FieldResolution::Clear
-    );
-    assert_eq!(
-        shape.resolution_at([43.0 + reach, 10.0]),
-        FieldResolution::Member(1)
-    );
-    Ok(())
-}
-
-#[test]
-fn member_pixels_hold_the_union_level_exactly_beside_coincident_blended_members()
--> Result<(), FieldShapeTestFailure> {
-    let near = rounded([0.0, 0.0, 19.5, 20.0], 0.0)?;
-    let far = rounded([25.0, 0.0, 45.0, 20.0], 0.0)?;
-    let members = (std::iter::repeat_n(FieldMember::Rounded(far), 11))
-        .chain(std::iter::once(FieldMember::Rounded(near)))
-        .collect();
-    let field = union_of(FieldMember::Rounded(far), members, 2.0)?;
-    let blend = field.blend();
-    let witness = [19.55, 10.0];
-    assert!(field.distance(witness) < 0.0);
-    assert!(near.distance(witness) > 0.0);
-    assert!(far.distance(witness) > (1.0 + SMOOTH_MIN_QUADRATIC_FACTOR) * blend);
-    let shape = untransformed(&field, FieldArea::INSIDE)?;
-    let mut member_pixels = 0;
-    for y in -12..32 {
-        for x in -12..58 {
-            let pixel = [f64::from(x), f64::from(y)];
-            let FieldResolution::Member(member) = shape.resolution_at(pixel) else {
-                continue;
-            };
-            member_pixels += 1;
-            let alone = field
-                .members()
-                .nth(member)
-                .ok_or(FieldShapeTestFailure::NothingReached)?;
-            for step in 0..64 {
-                let sample = [
-                    pixel[0] + (f64::from(step % 8) + 0.5) / 8.0,
-                    pixel[1] + (f64::from(step / 8) + 0.5) / 8.0,
-                ];
-                assert_eq!(
-                    field.distance(sample) < 0.0,
-                    alone.exact(sample).distance < 0.0,
-                    "{sample:?}"
-                );
-            }
-        }
-    }
-    assert!(member_pixels > 0);
+    assert!(grown.members()[0].exact().is_none());
     Ok(())
 }

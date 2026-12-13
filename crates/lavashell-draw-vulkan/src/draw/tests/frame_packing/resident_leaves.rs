@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{AXIS_BAND_QUADS, AXIS_CARD_QUADS, INDEX_BYTES, PLACEMENT_BYTES};
-use crate::VulkanDrawBackend;
 use crate::frame_slots::FRAMES_IN_FLIGHT;
 use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device};
+use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
     AffineTransform, CanvasBackend, ColorPrimaries, CornerRadii, DrawError, ExecutionPlan,
@@ -50,7 +50,8 @@ fn resident_leaves_upload_only_their_instance_order_and_a_leaf_moved_by_whole_pi
     let mut plan = ExecutionPlan::empty(extent);
     let device = open_test_device()?;
     let cache = PipelineCache::new(&device, None)?;
-    let mut backend = VulkanDrawBackend::new(&cache, &ProgramLayer::default())?;
+    let mut backend =
+        VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_render_target(
         &device,
         vk::Extent2D {
@@ -97,7 +98,8 @@ fn a_frame_that_fails_before_its_submission_leaves_the_resident_leaves_as_the_la
     let mut plan = ExecutionPlan::empty(extent);
     let device = open_test_device()?;
     let cache = PipelineCache::new(&device, None)?;
-    let mut backend = VulkanDrawBackend::new(&cache, &ProgramLayer::default())?;
+    let mut backend =
+        VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_render_target(
         &device,
         vk::Extent2D {
@@ -160,7 +162,8 @@ fn a_resident_leaf_is_packed_again_when_the_external_image_it_draws_is_bound_at_
     let mut plan = ExecutionPlan::empty(extent);
     let device = open_test_device()?;
     let cache = PipelineCache::new(&device, None)?;
-    let mut backend = VulkanDrawBackend::new(&cache, &ProgramLayer::default())?;
+    let mut backend =
+        VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_render_target(
         &device,
         vk::Extent2D {

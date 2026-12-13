@@ -199,7 +199,8 @@ impl PixelRect {
         Self::computed(min_x, min_y, max_x, max_y)
     }
 
-    pub(crate) fn translated(self, [x, y]: [f64; 2]) -> Self {
+    #[must_use]
+    pub fn translated(self, [x, y]: [f64; 2]) -> Self {
         Self {
             min_x: self.min_x + x,
             min_y: self.min_y + y,

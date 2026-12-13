@@ -1,8 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod edge;
+mod field;
+mod pixel;
+mod polynomial;
+mod shadow;
+mod sweep;
+
+pub(crate) use pixel::{CoverageRegion, PixelCoverage};
+
 use lavashell_draw::{
-    AffineTransform, ClipSide, ClipStack, CoverageRegion, DrawError, PathData, PathShape,
-    PixelCoverage, PixelRect, Placement, PrimitiveOp, PrimitiveShape, RoundedRectShape,
-    ShadowInterior, ShapeArena,
+    AffineTransform, ClipSide, ClipStack, DrawError, PathData, PathShape, PixelRect, Placement,
+    PrimitiveOp, PrimitiveShape, RoundedRectShape, ShadowInterior, ShapeArena,
 };
 
 pub(crate) fn coverage_of_primitive(op: &PrimitiveOp, shapes: &ShapeArena) -> PixelCoverage {

@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::VulkanDrawBackend;
 use crate::test_device::{
     DeviceTestFailure, copy_offset_alignment, create_render_target, open_test_device,
 };
+use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
     AtlasFormat, CanvasBackend, DrawError, FramePlanner, FrameSession, GlyphAtlas, GlyphFaceId,
@@ -190,9 +190,10 @@ fn a_mask_uploads_once_and_its_page_goes_once_every_frame_that_read_it_finished(
 -> Result<(), DeviceTestFailure> {
     let device = open_test_device()?;
     let mut surface = Surface {
-        backend: VulkanDrawBackend::new(
+        backend: VulkanDrawBackend::with_stores(
             &PipelineCache::new(&device, None)?,
             &ProgramLayer::default(),
+            BackendStores::default(),
         )?,
         target: create_render_target(
             &device,
@@ -224,9 +225,10 @@ fn the_pages_of_a_surface_grow_to_hold_a_larger_working_set_of_masks()
 -> Result<(), DeviceTestFailure> {
     let device = open_test_device()?;
     let mut surface = Surface {
-        backend: VulkanDrawBackend::new(
+        backend: VulkanDrawBackend::with_stores(
             &PipelineCache::new(&device, None)?,
             &ProgramLayer::default(),
+            BackendStores::default(),
         )?,
         target: create_render_target(
             &device,

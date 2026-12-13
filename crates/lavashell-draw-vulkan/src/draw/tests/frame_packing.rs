@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::VulkanDrawBackend;
 use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device};
+use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
     CanvasBackend, CornerRadii, DrawError, ExecutionPlan, FrameMetrics, FramePlanner, FrameSession,
@@ -137,7 +137,8 @@ fn a_50_card_frame_takes_one_geometry_and_one_encode_pass_and_uploads_its_instan
     let mut plan = ExecutionPlan::empty(extent);
     let device = open_test_device()?;
     let cache = PipelineCache::new(&device, None)?;
-    let mut backend = VulkanDrawBackend::new(&cache, &ProgramLayer::default())?;
+    let mut backend =
+        VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_render_target(
         &device,
         vk::Extent2D {

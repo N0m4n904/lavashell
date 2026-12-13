@@ -7,13 +7,13 @@ use super::{
 };
 use ash::vk;
 use lavashell_draw::{
-    BackdropBlur, BlurEdgeMode, CanvasBackend, FramePlanner, FrameSceneRef, FrameSession,
-    LinearRec2020, OutputColorSpace, Paint, PassKind, PixelExtent, PositiveScalar, UnitInterval,
-    WorkingColor, whole_number_at_or_below,
+    BackdropBlur, BlurEdgeMode, FramePlanner, FrameSceneRef, FrameSession, LinearRec2020,
+    OutputColorSpace, Paint, PassKind, PixelExtent, PositiveScalar, UnitInterval, WorkingColor,
+    whole_number_at_or_below,
 };
 use lavashell_test_draw_reference::{PixelBuffer, ReferencePrecision};
 use lavashell_test_vulkan_readback::{ImageContents, ReadableImageRequest, TargetRest};
-use lavashell_vulkan::{ColorFormat, RenderTarget};
+use lavashell_vulkan::ColorFormat;
 
 const SIGMAS: [f64; 8] = [1.0, 2.0, 4.0, 8.0, 16.0, 32.0, 56.0, 84.0];
 
@@ -51,7 +51,7 @@ fn draw_direct_srgb(
     })?;
     let _completed = target.draw(|frame| backend.execute_plan(frame, &plan))??;
     let bytes = reader.with_reader(|reader| reader.read(&target))?;
-    CanvasBackend::<RenderTarget>::retire(backend, target.key());
+    backend.retire(target.key());
     pixels_of(DIRECT_SRGB_OUTPUT.format, plan.extent(), &bytes)
 }
 

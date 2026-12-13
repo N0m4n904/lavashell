@@ -222,14 +222,16 @@ impl FlatSegment {
         (length > 0.0).then(|| [(by - ay) / length, (ax - bx) / length])
     }
 
-    pub(crate) fn y_range(self) -> (f64, f64) {
+    #[must_use]
+    pub fn y_range(self) -> (f64, f64) {
         (
             self.start[1].min(self.end[1]),
             self.start[1].max(self.end[1]),
         )
     }
 
-    pub(crate) fn winding(self) -> i32 {
+    #[must_use]
+    pub fn winding(self) -> i32 {
         if self.start[1] < self.end[1] { 1 } else { -1 }
     }
 }

@@ -7,11 +7,11 @@ use super::{
     rect, rounded, with_test_device, working_excess,
 };
 use lavashell_draw::{
-    BackdropBlur, BlurEdgeMode, CanvasBackend, DestinationBlur, DrawError, ExecutionPlan,
-    FramePlanner, FrameSceneRef, FrameSession, GradientExtend, GradientKind, GradientSpec,
-    GradientStop, GradientStops, InterpolationSpace, NonNegativeScalar, OutputColorSpace, Paint,
-    PassKind, PixelExtent, PixelRect, PositiveScalar, ProgramCall, RetainedLeaf, RoundedBox,
-    RoundedRect, RoundedShadow, ShadowInterior, UnitInterval, VectorPoint, WorkingColor,
+    BackdropBlur, BlurEdgeMode, DestinationBlur, DrawError, ExecutionPlan, FramePlanner,
+    FrameSceneRef, FrameSession, GradientExtend, GradientKind, GradientSpec, GradientStop,
+    GradientStops, InterpolationSpace, NonNegativeScalar, OutputColorSpace, Paint, PassKind,
+    PixelExtent, PixelRect, PositiveScalar, ProgramCall, RetainedLeaf, RoundedBox, RoundedRect,
+    RoundedShadow, ShadowInterior, UnitInterval, VectorPoint, WorkingColor,
 };
 use lavashell_draw_glass::{Optics, RoundedLens};
 use lavashell_test_draw_reference::WriteCounts;

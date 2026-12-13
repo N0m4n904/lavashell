@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
-use crate::VulkanDrawError;
 use crate::pipelines::TargetFormat;
 use crate::test_device::{DeviceTestFailure, open_test_device};
+use crate::{BackendStores, VulkanDrawError};
 use lavashell_actor::{Receiver, mailbox};
 use lavashell_draw::{BlendMode, ProgramLayer};
 use lavashell_draw_shaders::{BlendRoute, Brushing, MenuGroup, ShaderGroup};
@@ -33,7 +33,8 @@ fn started_worker(
 ) -> Result<(ProbeWorker, Receiver<ProbeReply>), CalibrationTestFailure> {
     let device = open_test_device()?;
     let cache = PipelineCache::new(&device, None)?;
-    let renderer = VulkanDrawBackend::new(&cache, &ProgramLayer::default())?;
+    let renderer =
+        VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
     let probing = VulkanDrawBackend::probing(renderer.resources.pipelines.sharing_shapes(&cache))?;
     let (replies_to, replies) = mailbox();
     let cancelled = Arc::new(AtomicBool::new(cancelled));

@@ -15,7 +15,6 @@ pub(crate) use canonical::{
     CanonicalGeometry, CanonicalPath, hash_shifted_segments, shifted_coordinate_bits,
 };
 pub use canonical::{PathShape, hash_raw_segments};
-pub(crate) use field::FieldResolution;
 pub use field::{ExactMemberArea, FieldShape, LoweredMember, ReachBox};
 
 const CORNER_DIRECTIONS: [((f64, f64), (f64, f64)); 4] = [

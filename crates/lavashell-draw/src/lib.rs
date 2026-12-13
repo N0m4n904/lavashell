@@ -57,10 +57,7 @@ pub use color::{
     SCRGB_WORKING_SCALE, ToneMapping, TransferFunction, UNPREMULTIPLIED_ALPHA_FLOOR, WorkingColor,
     WorkingPixel, ordered_dither_offsets,
 };
-pub use coverage::{
-    BranchSide, ConvexOutline, CoverageRegion, CoverageRow, EdgeLine, EllipseBranch, OutlineEdge,
-    OutlinePiece, PixelCoverage,
-};
+pub use coverage::{BranchSide, ConvexOutline, EdgeLine, EllipseBranch, OutlineEdge, OutlinePiece};
 pub use error::DrawError;
 pub use external_color::{ExternalAlpha, ExternalColor, ExternalToneMap, SampledTransfer};
 pub use fast_hash::FastHashBuilder;

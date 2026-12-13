@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::UploadedImage;
-use crate::VulkanDrawBackend;
 use crate::pipelines::WORKING_FORMAT;
 use crate::test_device::{
     DeviceTestFailure, copy_offset_alignment, create_render_target, open_test_device,
 };
+use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
     CanvasBackend, DrawError, FramePlanner, FrameSession, ImageBrush, ImageHandle, ImageSampling,
@@ -51,9 +51,10 @@ impl Surfaces {
             height: SIDE,
         };
         Ok(Self {
-            backend: VulkanDrawBackend::new(
+            backend: VulkanDrawBackend::with_stores(
                 &PipelineCache::new(&device, None)?,
                 &ProgramLayer::default(),
+                BackendStores::default(),
             )?,
             targets: (0..count)
                 .map(|_| create_render_target(&device, extent))

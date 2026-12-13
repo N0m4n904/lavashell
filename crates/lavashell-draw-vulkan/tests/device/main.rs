@@ -48,7 +48,7 @@ use lavashell_draw::{
     FrameSession, OutputColorSpace, PixelExtent, PixelRect, ProgramRegisteredTwice, RoundedRect,
     ScalarError, SurfaceBackend, WorkingColor, WorkingImage, select_backend,
 };
-use lavashell_draw_vulkan::{BACKEND_NAME, VulkanDrawBackend, VulkanDrawError};
+use lavashell_draw_vulkan::{BACKEND_NAME, VulkanDrawError};
 use lavashell_enum_values::FlagSet;
 use lavashell_enum_values::enum_with_values;
 use lavashell_store::{SelectionError, Store};
@@ -58,9 +58,7 @@ use lavashell_test_draw_reference::{
 use lavashell_test_vulkan::{
     DebugMessenger, TestDeviceError, open_test_device, open_test_device_reporting_render_area_tiles,
 };
-use lavashell_vulkan::{
-    Device, DeviceFeature, Features, OfferedDevice, PipelineCache, RenderTarget,
-};
+use lavashell_vulkan::{Device, DeviceFeature, Features, OfferedDevice, RenderTarget};
 use std::error::Error;
 use std::iter::successors;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -151,12 +149,14 @@ enum_with_values! {
     const ALL;
 }
 
+type TestBackend = Box<dyn SurfaceBackend<RenderTarget, vk::SurfaceFormatKHR>>;
+
 struct TestDevice {
     dual_source: DualSourceBlending,
     render_areas: RenderAreas,
     device: Arc<Device>,
     messenger: DebugMessenger,
-    backend: VulkanDrawBackend,
+    backend: TestBackend,
     reader: TargetReader,
 }
 
@@ -185,8 +185,13 @@ impl TestDevice {
                 open_test_device_reporting_render_area_tiles::<32, 16>(features)?
             }
         };
-        let cache = PipelineCache::new(&device, None)?;
-        let backend = VulkanDrawBackend::new(&cache, &programs::registered_programs()?)?;
+        let mut registered = programs::program_registrations();
+        lavashell_draw_vulkan::register::register(&mut registered);
+        let backend = select_backend::<dyn SurfaceBackend<RenderTarget, vk::SurfaceFormatKHR>>(
+            &registered,
+            &offered(Arc::clone(&device)),
+        )?
+        .value;
         let reader = TargetReader::new(&device)?;
         Ok(Self {
             dual_source,
@@ -321,7 +326,7 @@ impl Parity {
 }
 
 fn draw_on_target(
-    backend: &mut VulkanDrawBackend,
+    backend: &mut TestBackend,
     target: &mut PairedTarget,
     scene: FrameSceneRef<'_>,
 ) -> Result<(ExecutionPlan, DrawnFrame), VulkanTestFailure> {

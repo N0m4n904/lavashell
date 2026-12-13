@@ -1,10 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::VulkanTestFailure;
+use super::{TestBackend, VulkanTestFailure};
 use ash::vk;
-use lavashell_draw::{
-    CanvasBackend, CompletedFrame, ExecutionPlan, OutputColorSpace, PixelExtent, WorkingImage,
-};
-use lavashell_draw_vulkan::VulkanDrawBackend;
+use lavashell_draw::{CompletedFrame, ExecutionPlan, OutputColorSpace, PixelExtent, WorkingImage};
 use lavashell_test_draw_reference::{PixelBuffer, PixelStorage, Rgb10A2Pixel, from_f16_bits};
 use lavashell_test_vulkan_readback::{
     ImageContents, ReadableImageRequest, ReadableTarget, Reader, TargetRest,
@@ -142,8 +139,8 @@ impl HeldTarget {
         working_image_of(&self.pixels()?)
     }
 
-    pub(super) fn retire(self, backend: &mut VulkanDrawBackend) {
-        CanvasBackend::<RenderTarget>::retire(backend, self.target.key());
+    pub(super) fn retire(self, backend: &mut TestBackend) {
+        backend.retire(self.target.key());
     }
 }
 
@@ -250,7 +247,7 @@ impl PairedTarget {
 
     pub(super) fn draw(
         &mut self,
-        backend: &mut VulkanDrawBackend,
+        backend: &mut TestBackend,
         plan: &ExecutionPlan,
     ) -> Result<DrawnFrame, VulkanTestFailure> {
         let completed = self
@@ -266,7 +263,7 @@ impl PairedTarget {
         })
     }
 
-    pub(super) fn retire(self, backend: &mut VulkanDrawBackend) {
+    pub(super) fn retire(self, backend: &mut TestBackend) {
         self.output.retire(backend);
         self.working.retire(backend);
     }

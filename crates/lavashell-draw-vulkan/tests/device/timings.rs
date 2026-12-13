@@ -2,8 +2,8 @@
 use super::device_target::{HeldTarget, PRESENTED_OUTPUT};
 use super::{TestDevice, VulkanTestFailure, rounded, with_test_device};
 use lavashell_draw::{
-    CanvasBackend, ExecutionPlan, FrameId, FramePlanner, FrameSession, FrameTimings, Group,
-    LeafDraft, Paint, PixelExtent, TimingLabel, UnitInterval, WorkingColor,
+    ExecutionPlan, FrameId, FramePlanner, FrameSession, FrameTimings, Group, LeafDraft, Paint,
+    PixelExtent, TimingLabel, UnitInterval, WorkingColor,
 };
 
 fn plan_of(

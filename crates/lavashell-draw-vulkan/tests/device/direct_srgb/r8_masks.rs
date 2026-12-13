@@ -7,10 +7,10 @@ use super::super::{
 use super::{DIRECT_SRGB_OUTPUT, assert_parity, point};
 use ash::vk;
 use lavashell_draw::{
-    AffineTransform, AtlasFormat, CanvasBackend, CompletedFrame, DrawError, ExecutionPlan,
-    FillRule, FramePlanner, FrameSceneRef, FrameSession, FramesInFlight, GlyphAtlas,
-    OutputColorSpace, Paint, PathCommand, PathContour, PathData, PixelExtent, PositiveScalar,
-    RoundedRect, RoundedShadow, ShadowInterior, WorkingColor,
+    AffineTransform, AtlasFormat, CompletedFrame, DrawError, ExecutionPlan, FillRule, FramePlanner,
+    FrameSceneRef, FrameSession, FramesInFlight, GlyphAtlas, OutputColorSpace, Paint, PathCommand,
+    PathContour, PathData, PixelExtent, PositiveScalar, RoundedRect, RoundedShadow, ShadowInterior,
+    WorkingColor,
 };
 use lavashell_draw_gpu::{
     FrameData, FrameShading, InstanceSpace, PathTileCache, PieceRouting, RootInputs, RootStart,
@@ -21,7 +21,6 @@ use lavashell_draw_vulkan::VulkanDrawError;
 use lavashell_test_draw_gpu::StandInSampling;
 use lavashell_test_draw_reference::PixelBuffer;
 use lavashell_test_vulkan_readback::{ImageContents, ReadableImageRequest, TargetRest};
-use lavashell_vulkan::RenderTarget;
 use std::sync::Arc;
 
 fn draw_sampled_frames(
@@ -53,7 +52,7 @@ fn draw_sampled_frames(
         let bytes = test_device
             .reader
             .with_reader(|reader| reader.read(&target))?;
-        CanvasBackend::<RenderTarget>::retire(&mut test_device.backend, target.key());
+        test_device.backend.retire(target.key());
         Ok((completed, pixels_of(output.format, plan.extent(), &bytes)?))
     })
 }

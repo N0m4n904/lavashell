@@ -4,16 +4,16 @@ use super::external_images::{EncodedImage, srgb_encoded};
 use super::programs::{ProgramInput, ProgramsByInput, dimmed_layer};
 use super::{TestDevice, VulkanTestFailure, record, rect, rounded, with_test_device};
 use lavashell_draw::{
-    AffineTransform, BackdropBlur, BlendMode, BlurEdgeMode, Brush, CanvasBackend, Clip, ClipShape,
-    ClipSide, CommandKind, ContourField, DrawError, ExternalAlpha, ExternalColor, FieldArea,
-    FieldBand, FieldMember, FillRule, FiniteScalar, FramePlanner, FrameSession, GlyphFaceId,
-    GlyphMaskKey, GlyphMaskKind, GlyphMasks, GlyphPositioning, GlyphRun, GradientExtend,
-    GradientKind, GradientSpec, GradientStop, GradientStops, Group, GroupLayer, ImageBrush,
-    ImageFilter, ImageHandle, ImageSampling, ImageSource, InterpolationSpace, LeafDraft,
-    NonNegativeScalar, Paint, PathCommand, PathContour, PathData, PixelExtent, PixelRange,
-    PositionedGlyph, PositiveScalar, RoundedBox, RoundedRect, RoundedShadow, RunGlyph,
-    ShadowInterior, Stroke, StrokeCap, StrokeJoin, SweepDirection, TimingLabel, UnionField,
-    UnitInterval, VectorPoint, WorkingColor, WorkingImage, WorkingPixel,
+    AffineTransform, BackdropBlur, BlendMode, BlurEdgeMode, Brush, Clip, ClipShape, ClipSide,
+    CommandKind, ContourField, DrawError, ExternalAlpha, ExternalColor, FieldArea, FieldBand,
+    FieldMember, FillRule, FiniteScalar, FramePlanner, FrameSession, GlyphFaceId, GlyphMaskKey,
+    GlyphMaskKind, GlyphMasks, GlyphPositioning, GlyphRun, GradientExtend, GradientKind,
+    GradientSpec, GradientStop, GradientStops, Group, GroupLayer, ImageBrush, ImageFilter,
+    ImageHandle, ImageSampling, ImageSource, InterpolationSpace, LeafDraft, NonNegativeScalar,
+    Paint, PathCommand, PathContour, PathData, PixelExtent, PixelRange, PositionedGlyph,
+    PositiveScalar, RoundedBox, RoundedRect, RoundedShadow, RunGlyph, ShadowInterior, Stroke,
+    StrokeCap, StrokeJoin, SweepDirection, TimingLabel, UnionField, UnitInterval, VectorPoint,
+    WorkingColor, WorkingImage, WorkingPixel,
 };
 use lavashell_error_chain::erased_failure::ErasedFailure;
 use lavashell_ids::ExternalImageId;

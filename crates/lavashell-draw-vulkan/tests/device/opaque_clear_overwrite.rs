@@ -6,9 +6,9 @@ use super::{
 };
 use ash::vk;
 use lavashell_draw::{
-    CanvasBackend, DrawError, ExecutionPlan, FramePlanner, FrameSession, GradientExtend,
-    GradientKind, GradientSpec, GradientStop, GradientStops, InterpolationSpace, Paint,
-    PixelExtent, RoundedRect, UnitInterval, VectorPoint, WorkingColor,
+    DrawError, ExecutionPlan, FramePlanner, FrameSession, GradientExtend, GradientKind,
+    GradientSpec, GradientStop, GradientStops, InterpolationSpace, Paint, PixelExtent, RoundedRect,
+    UnitInterval, VectorPoint, WorkingColor,
 };
 use lavashell_test_draw_reference::PixelBuffer;
 use lavashell_vulkan::ColorFormat;

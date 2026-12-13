@@ -6,9 +6,9 @@ use super::{
     SIDE, SIDE_EXTENT, awaited, calibration_of, drawn, rounded, solid,
     without_a_stored_calibration, working,
 };
-use crate::VulkanDrawBackend;
 use crate::pipelines::{PipelineKey, Pipelines, TargetFormat};
 use crate::test_device::{DeviceTestFailure, open_test_device};
+use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
     BlendMode, Clip, ClipShape, ClipSide, ExecutionPlan, FramePlanner, FrameSession, PixelExtent,
@@ -171,7 +171,8 @@ fn srgb_direct_target_builds_specialized_directly_and_falls_back_to_built_supers
 -> Result<(), DeviceTestFailure> {
     let device = open_test_device()?;
     let cache = PipelineCache::new(&device, None)?;
-    let mut backend = VulkanDrawBackend::new(&cache, &ProgramLayer::default())?;
+    let mut backend =
+        VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_srgb_render_target(&device)?;
     let rect_plan = rect_scene()?;
     let clipped_plan = clipped_scene()?;
@@ -235,9 +236,10 @@ fn forbidden_probes_and_new_backend_compile_asynchronously_without_probing()
 
     let backends = [
         without_a_stored_calibration(&device, ShaderProbes::Forbidden)?,
-        VulkanDrawBackend::new(
+        VulkanDrawBackend::with_stores(
             &PipelineCache::new(&device, None)?,
             &ProgramLayer::default(),
+            BackendStores::default(),
         )?,
     ];
     for mut backend in backends {

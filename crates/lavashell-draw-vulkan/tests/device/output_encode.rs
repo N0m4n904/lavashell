@@ -5,8 +5,8 @@ use super::parity::{HDR_BOUND, max_hdr_error};
 use super::{TestDevice, VulkanTestFailure, record, reference_frame, rounded, with_test_device};
 use ash::vk;
 use lavashell_draw::{
-    CanvasBackend, ExecutionPlan, FramePlanner, FrameSceneRef, FrameSession, LinearRec2020,
-    OutputColorSpace, Paint, PixelExtent, PixelRect, UnitInterval, WorkingColor,
+    ExecutionPlan, FramePlanner, FrameSceneRef, FrameSession, LinearRec2020, OutputColorSpace,
+    Paint, PixelExtent, PixelRect, UnitInterval, WorkingColor,
 };
 use lavashell_test_draw_reference::{
     HostOutputEncoder, PixelBuffer, PixelStorage, ReferencePrecision, f16_channels,

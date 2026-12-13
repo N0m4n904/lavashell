@@ -1,17 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{coverage_of_primitive, coverage_of_region};
+use super::{PixelCoverage, coverage_of_primitive, coverage_of_region};
 use lavashell_draw::{
     AffineTransform, ClipStack, CornerRadii, CornerRadius, DrawError, EllipseRadii, FillRule,
     FlatSegment, LoweringScope, Paint, PathCache, PathCommand, PathContour, PathData, PathShape,
-    PixelCoverage, PixelRect, Placement, PositiveScalar, PrimitiveCommand, PrimitiveOp,
-    PrimitiveShape, RoundedRect, RoundedRectShape, RoundedShadow, ShadowInterior, ShapeArena,
-    VectorPoint, WorkingColor,
+    PixelRect, Placement, PositiveScalar, PrimitiveCommand, PrimitiveOp, PrimitiveShape,
+    RoundedRect, RoundedRectShape, RoundedShadow, ShadowInterior, ShapeArena, VectorPoint,
+    WorkingColor,
 };
 use std::ops::Range;
 use std::sync::Arc;
 
 mod clips;
 mod inscribed_bands;
+mod path_raster;
 
 #[derive(Debug, thiserror::Error)]
 enum CoverageTestFailure {

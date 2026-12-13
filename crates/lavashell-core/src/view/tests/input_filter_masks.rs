@@ -47,7 +47,7 @@ fn delivered(inbox: &GraftInbox) -> Vec<InputEvent> {
         .collect()
 }
 
-fn click_tagged(view: &mut View, tag: &'static str) -> Result<(), TestError> {
+fn press_tagged(view: &mut View, tag: &'static str) -> Result<(), TestError> {
     let center = view.tagged_center(&tag)?;
     press_and_release_at(view, center);
     Ok(())
@@ -57,15 +57,15 @@ fn click_tagged(view: &mut View, tag: &'static str) -> Result<(), TestError> {
 fn slot_only_scroll_frame_reuses_input_filter_masks_and_updates_scrolled_hits() -> TestResult {
     let scroll = ScrollState::new(Axis::Vertical);
     let list = scroll.clone();
-    let clicks = State::new(Vec::<&'static str>::new());
-    let first_clicks = clicks.clone();
-    let disabled_clicks = clicks.clone();
-    let lower_clicks = clicks.clone();
+    let presses = State::new(Vec::<&'static str>::new());
+    let first_presses = presses.clone();
+    let disabled_presses = presses.clone();
+    let lower_presses = presses.clone();
     let mut scene = Scene::default();
     let mut view = View::new(crate::platform::fixture::facts(), move |ui| {
-        let first_clicks = first_clicks.clone();
-        let disabled_clicks = disabled_clicks.clone();
-        let lower_clicks = lower_clicks.clone();
+        let first_presses = first_presses.clone();
+        let disabled_presses = disabled_presses.clone();
+        let lower_presses = lower_presses.clone();
         ui.scroll(
             list.clone(),
             Modifier::new().size(200.dp(), 100.dp()),
@@ -75,7 +75,7 @@ fn slot_only_scroll_frame_reuses_input_filter_masks_and_updates_scrolled_hits() 
                     50.dp(),
                     Modifier::new()
                         .tag("first")
-                        .on_activate(move |_| first_clicks.update(|log| log.push("first"))),
+                        .on_activate(move |_| first_presses.update(|log| log.push("first"))),
                 );
                 ui.spacer(
                     200.dp(),
@@ -83,14 +83,14 @@ fn slot_only_scroll_frame_reuses_input_filter_masks_and_updates_scrolled_hits() 
                     Modifier::new()
                         .tag("disabled")
                         .enabled(false)
-                        .on_activate(move |_| disabled_clicks.update(|log| log.push("disabled"))),
+                        .on_activate(move |_| disabled_presses.update(|log| log.push("disabled"))),
                 );
                 ui.spacer(
                     200.dp(),
                     50.dp(),
                     Modifier::new()
                         .tag("lower")
-                        .on_activate(move |_| lower_clicks.update(|log| log.push("lower"))),
+                        .on_activate(move |_| lower_presses.update(|log| log.push("lower"))),
                 );
                 ui.spacer(200.dp(), 150.dp(), Modifier::new());
             },
@@ -98,9 +98,9 @@ fn slot_only_scroll_frame_reuses_input_filter_masks_and_updates_scrolled_hits() 
     });
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 0)?;
     assert!(view.routing.input_filter_masks.is_some());
-    click_tagged(&mut view, "first")?;
+    press_tagged(&mut view, "first")?;
     press_and_release_at(&mut view, Point::new(50.dp(), 75.dp()));
-    assert_eq!(clicks.get(), ["first"]);
+    assert_eq!(presses.get(), ["first"]);
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 10)?;
 
     let before = view.stats();
@@ -117,7 +117,7 @@ fn slot_only_scroll_frame_reuses_input_filter_masks_and_updates_scrolled_hits() 
 
     view.nodes[lower].enabled = true;
     press_and_release_at(&mut view, Point::new(50.dp(), 25.dp()));
-    assert_eq!(clicks.get(), ["first", "lower"]);
+    assert_eq!(presses.get(), ["first", "lower"]);
 
     view.nodes[lower].enabled = false;
     view.routing.invalidate_input_filter_masks();
@@ -130,8 +130,8 @@ fn slot_only_scroll_frame_reuses_input_filter_masks_and_updates_scrolled_hits() 
 fn enabled_change_invalidates_cached_input_filter_masks() -> TestResult {
     let enabled = State::new(true);
     let read = enabled.clone();
-    let clicks = State::new(0_u32);
-    let count = clicks.clone();
+    let presses = State::new(0_u32);
+    let count = presses.clone();
     let mut scene = Scene::default();
     let mut view = View::new(crate::platform::fixture::facts(), move |ui| {
         let read = read.clone();
@@ -149,18 +149,18 @@ fn enabled_change_invalidates_cached_input_filter_masks() -> TestResult {
         });
     });
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 0)?;
-    click_tagged(&mut view, "button")?;
-    assert_eq!(clicks.get(), 1);
+    press_tagged(&mut view, "button")?;
+    assert_eq!(presses.get(), 1);
 
     enabled.set(false);
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 16)?;
-    click_tagged(&mut view, "button")?;
-    assert_eq!(clicks.get(), 1);
+    press_tagged(&mut view, "button")?;
+    assert_eq!(presses.get(), 1);
 
     enabled.set(true);
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 32)?;
-    click_tagged(&mut view, "button")?;
-    assert_eq!(clicks.get(), 2);
+    press_tagged(&mut view, "button")?;
+    assert_eq!(presses.get(), 2);
     Ok(())
 }
 
@@ -168,8 +168,8 @@ fn enabled_change_invalidates_cached_input_filter_masks() -> TestResult {
 fn in_place_static_semantics_disabled_change_invalidates_cached_input_filter_masks() -> TestResult {
     let disabled = State::new(false);
     let read = disabled.clone();
-    let clicks = State::new(0_u32);
-    let count = clicks.clone();
+    let presses = State::new(0_u32);
+    let count = presses.clone();
     let mut scene = Scene::default();
     let mut view = View::new(crate::platform::fixture::facts(), move |ui| {
         let read = read.clone();
@@ -189,21 +189,21 @@ fn in_place_static_semantics_disabled_change_invalidates_cached_input_filter_mas
         });
     });
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 0)?;
-    click_tagged(&mut view, "button")?;
-    assert_eq!(clicks.get(), 1);
+    press_tagged(&mut view, "button")?;
+    assert_eq!(presses.get(), 1);
 
     let layouts_before = view.stats().layouts;
     disabled.set(true);
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 16)?;
     assert_eq!(view.stats().layouts, layouts_before);
-    click_tagged(&mut view, "button")?;
-    assert_eq!(clicks.get(), 1);
+    press_tagged(&mut view, "button")?;
+    assert_eq!(presses.get(), 1);
 
     disabled.set(false);
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 32)?;
     assert_eq!(view.stats().layouts, layouts_before);
-    click_tagged(&mut view, "button")?;
-    assert_eq!(clicks.get(), 2);
+    press_tagged(&mut view, "button")?;
+    assert_eq!(presses.get(), 2);
     Ok(())
 }
 
@@ -211,8 +211,8 @@ fn in_place_static_semantics_disabled_change_invalidates_cached_input_filter_mas
 fn visibility_change_invalidates_cached_input_filter_masks() -> TestResult {
     let visible = State::new(true);
     let read = visible.clone();
-    let clicks = State::new(0_u32);
-    let count = clicks.clone();
+    let presses = State::new(0_u32);
+    let count = presses.clone();
     let mut scene = Scene::default();
     let mut view = View::new(crate::platform::fixture::facts(), move |ui| {
         let count = count.clone();
@@ -226,18 +226,18 @@ fn visibility_change_invalidates_cached_input_filter_masks() -> TestResult {
         );
     });
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 0)?;
-    click_tagged(&mut view, "button")?;
-    assert_eq!(clicks.get(), 1);
+    press_tagged(&mut view, "button")?;
+    assert_eq!(presses.get(), 1);
 
     visible.set(false);
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 16)?;
     press_and_release_at(&mut view, Point::new(50.dp(), 20.dp()));
-    assert_eq!(clicks.get(), 1);
+    assert_eq!(presses.get(), 1);
 
     visible.set(true);
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 32)?;
-    click_tagged(&mut view, "button")?;
-    assert_eq!(clicks.get(), 2);
+    press_tagged(&mut view, "button")?;
+    assert_eq!(presses.get(), 2);
     Ok(())
 }
 
@@ -245,20 +245,20 @@ fn visibility_change_invalidates_cached_input_filter_masks() -> TestResult {
 fn modal_change_invalidates_cached_input_filter_masks() -> TestResult {
     let modal_open = State::new(false);
     let read = modal_open.clone();
-    let clicks = State::new(Vec::<&'static str>::new());
-    let bg_clicks = clicks.clone();
-    let modal_clicks = clicks.clone();
+    let presses = State::new(Vec::<&'static str>::new());
+    let bg_presses = presses.clone();
+    let modal_presses = presses.clone();
     let mut scene = Scene::default();
     let mut view = View::new(crate::platform::fixture::facts(), move |ui| {
-        let bg_clicks = bg_clicks.clone();
-        let modal_clicks = modal_clicks.clone();
+        let bg_presses = bg_presses.clone();
+        let modal_presses = modal_presses.clone();
         ui.layout(Arrangement::Overlay, Modifier::new(), |ui| {
             ui.spacer(
                 100.dp(),
                 40.dp(),
                 Modifier::new()
                     .tag("bg")
-                    .on_activate(move |_| bg_clicks.update(|log| log.push("bg"))),
+                    .on_activate(move |_| bg_presses.update(|log| log.push("bg"))),
             );
             ui.layout(
                 Axis::Vertical,
@@ -269,7 +269,7 @@ fn modal_change_invalidates_cached_input_filter_masks() -> TestResult {
                         40.dp(),
                         Modifier::new()
                             .tag("modal")
-                            .on_activate(move |_| modal_clicks.update(|log| log.push("modal"))),
+                            .on_activate(move |_| modal_presses.update(|log| log.push("modal"))),
                     );
                 },
             );
@@ -277,18 +277,18 @@ fn modal_change_invalidates_cached_input_filter_masks() -> TestResult {
     });
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 0)?;
     press_and_release_at(&mut view, Point::new(80.dp(), 20.dp()));
-    assert_eq!(clicks.get(), ["bg"]);
+    assert_eq!(presses.get(), ["bg"]);
 
     modal_open.set(true);
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 16)?;
     press_and_release_at(&mut view, Point::new(80.dp(), 20.dp()));
     press_and_release_at(&mut view, Point::new(20.dp(), 20.dp()));
-    assert_eq!(clicks.get(), ["bg", "modal"]);
+    assert_eq!(presses.get(), ["bg", "modal"]);
 
     modal_open.set(false);
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 32)?;
     press_and_release_at(&mut view, Point::new(80.dp(), 20.dp()));
-    assert_eq!(clicks.get(), ["bg", "modal", "bg"]);
+    assert_eq!(presses.get(), ["bg", "modal", "bg"]);
     Ok(())
 }
 
@@ -342,8 +342,8 @@ fn pointer_stop_change_invalidates_cached_input_filter_masks() -> TestResult {
 fn accessibility_disabled_change_invalidates_cached_input_filter_masks() -> TestResult {
     let disabled = State::new(false);
     let read = disabled.clone();
-    let clicks = State::new(0_u32);
-    let count = clicks.clone();
+    let presses = State::new(0_u32);
+    let count = presses.clone();
     let mut scene = Scene::default();
     let mut view = View::new(crate::platform::fixture::facts(), move |ui| {
         let read = read.clone();
@@ -360,20 +360,20 @@ fn accessibility_disabled_change_invalidates_cached_input_filter_masks() -> Test
         );
     });
     show_frame(&mut scene, &mut view, WINDOW_SIZE, 0)?;
-    click_tagged(&mut view, "button")?;
-    assert_eq!(clicks.get(), 1);
+    press_tagged(&mut view, "button")?;
+    assert_eq!(presses.get(), 1);
 
     let before = view.stats();
     disabled.set(true);
     view.update_accessibility();
     assert_eq!(view.stats().paints, before.paints);
     assert_eq!(view.stats().layouts, before.layouts);
-    click_tagged(&mut view, "button")?;
-    assert_eq!(clicks.get(), 1);
+    press_tagged(&mut view, "button")?;
+    assert_eq!(presses.get(), 1);
 
     disabled.set(false);
-    click_tagged(&mut view, "button")?;
-    assert_eq!(clicks.get(), 2);
+    press_tagged(&mut view, "button")?;
+    assert_eq!(presses.get(), 2);
     Ok(())
 }
 
