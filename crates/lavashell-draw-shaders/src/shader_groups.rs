@@ -179,11 +179,18 @@ impl MenuGroup {
     }
 
     #[must_use]
-    pub fn class_of(needs: ShaderFeatures) -> Self {
+    pub fn smallest_serving(
+        needs: ShaderFeatures,
+        mut allowed: impl FnMut(Self) -> bool,
+    ) -> Option<Self> {
         (Self::ALL.into_iter())
-            .filter(|menu| menu.group().serves(needs))
+            .filter(|&menu| menu.group().serves(needs) && allowed(menu))
             .min_by_key(|menu| menu.rank_from_the_smallest())
-            .unwrap_or(Self::Full)
+    }
+
+    #[must_use]
+    pub fn class_of(needs: ShaderFeatures) -> Self {
+        Self::smallest_serving(needs, |_menu| true).unwrap_or(Self::Full)
     }
 }
 

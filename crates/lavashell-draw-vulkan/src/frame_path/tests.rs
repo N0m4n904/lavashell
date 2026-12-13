@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod fallback;
 mod swapchain_targets;
 
 use super::*;

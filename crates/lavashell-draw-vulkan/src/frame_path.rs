@@ -13,7 +13,7 @@ use lavashell_draw::{
     PrimitiveShape, TargetStart, WorkingTargetId,
 };
 use lavashell_draw_gpu::{BlurJob, PassClear, RootStart, WorkingImages, WorkingSpace};
-use lavashell_draw_shaders::{Coverage, DualSource, ShaderGroup};
+use lavashell_draw_shaders::{Coverage, DualSource, MenuGroup, ShaderGroup};
 use lavashell_vulkan::{Recording, RenderTarget};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -311,9 +311,18 @@ pub(crate) fn fall_back_unbuilt_specialized(
             if pipelines.is_built(key) {
                 continue;
             }
-            let full_shading = Shading::Built(brushing, ShaderGroup::full());
+            let fallback_group = MenuGroup::smallest_serving(group.features(), |menu| {
+                pipelines.is_built(PipelineKey::Draw(
+                    brushing,
+                    run.route,
+                    menu.group(),
+                    target_format,
+                ))
+            })
+            .unwrap_or(MenuGroup::Full)
+            .group();
             missing.push(key);
-            run.shading = full_shading;
+            run.shading = Shading::Built(brushing, fallback_group);
         }
     }
     missing

@@ -1,0 +1,158 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use super::*;
+use lavashell_draw_gpu::GeometryRun;
+use lavashell_draw_shaders::{BlendRoute, Brushing};
+
+const SHAPE_ROUTE: BlendRoute = BlendRoute::SingleSource(BlendMode::SrcOver);
+
+const fn draw_key(
+    brushing: Brushing,
+    route: BlendRoute,
+    group: ShaderGroup,
+    format: TargetFormat,
+) -> PipelineKey {
+    PipelineKey::Draw(brushing, route, group, format)
+}
+
+const fn shape_key(group: ShaderGroup, format: TargetFormat) -> PipelineKey {
+    draw_key(Brushing::Shape, SHAPE_ROUTE, group, format)
+}
+
+fn step_with(brushing: Brushing, route: BlendRoute, group: ShaderGroup) -> Step {
+    Step::Geometry {
+        target: 0,
+        start: None,
+        runs: vec![GeometryRun::Draw(DrawRun {
+            shading: Shading::Built(brushing, group),
+            mode: BlendMode::SrcOver,
+            route,
+            instances: 0..1,
+            reads: None,
+            scissor: PixelRange {
+                columns: 0..1,
+                rows: 0..1,
+            },
+            mask: None,
+            image: None,
+        })],
+    }
+}
+
+fn resolve_run(
+    (brushing, route, format): (Brushing, BlendRoute, TargetFormat),
+    requested: MenuGroup,
+    pipelines: &Pipelines,
+) -> Result<(Shading, Vec<PipelineKey>), DeviceTestFailure> {
+    let mut steps = [step_with(brushing, route, requested.group())];
+    let missing = fall_back_unbuilt_specialized(&mut steps, format, pipelines);
+    let shading = (steps[0].runs().into_iter())
+        .next()
+        .ok_or(DeviceTestFailure::Missing("resolved draw run"))?
+        .shading;
+    Ok((shading, missing))
+}
+
+fn assert_falls_back(
+    pipelines: &Pipelines,
+    run: (Brushing, BlendRoute, TargetFormat),
+    requested: MenuGroup,
+    expected_fallback: MenuGroup,
+) -> Result<(), DeviceTestFailure> {
+    let (brushing, route, format) = run;
+    let (shading, missing) = resolve_run(run, requested, pipelines)?;
+    assert_eq!(shading, Shading::Built(brushing, expected_fallback.group()));
+    assert_eq!(
+        missing,
+        vec![draw_key(brushing, route, requested.group(), format)]
+    );
+    Ok(())
+}
+
+#[test]
+fn unbuilt_specialized_run_picks_smallest_built_superset_and_queues_specialized_key()
+-> Result<(), DeviceTestFailure> {
+    let device = open_test_device()?;
+    let mut pipelines = Pipelines::new(
+        &PipelineCache::new(&device, None)?,
+        &ProgramLayer::default(),
+    )?;
+    let f16 = TargetFormat::Rgba16F;
+    let shape_f16 = (Brushing::Shape, SHAPE_ROUTE, f16);
+
+    assert_falls_back(
+        &pipelines,
+        shape_f16,
+        MenuGroup::RectGradients,
+        MenuGroup::Full,
+    )?;
+
+    pipelines.prepare([
+        shape_key(ShaderGroup::full(), f16),
+        shape_key(MenuGroup::Shadows.group(), f16),
+    ])?;
+    assert_falls_back(
+        &pipelines,
+        shape_f16,
+        MenuGroup::RectGradients,
+        MenuGroup::Full,
+    )?;
+    assert_falls_back(
+        &pipelines,
+        shape_f16,
+        MenuGroup::PureShadows,
+        MenuGroup::Shadows,
+    )?;
+
+    pipelines.prepare([shape_key(MenuGroup::ClippedGradients.group(), f16)])?;
+    assert_falls_back(
+        &pipelines,
+        shape_f16,
+        MenuGroup::RectGradients,
+        MenuGroup::ClippedGradients,
+    )?;
+
+    pipelines.prepare([
+        shape_key(MenuGroup::Gradients.group(), f16),
+        shape_key(MenuGroup::Curves.group(), f16),
+    ])?;
+    assert_falls_back(
+        &pipelines,
+        shape_f16,
+        MenuGroup::RectGradients,
+        MenuGroup::Gradients,
+    )?;
+    assert_falls_back(
+        &pipelines,
+        shape_f16,
+        MenuGroup::AxisRounded,
+        MenuGroup::Curves,
+    )?;
+
+    let (shading, missing) = resolve_run(shape_f16, MenuGroup::Curves, &pipelines)?;
+    assert_eq!(
+        shading,
+        Shading::Built(Brushing::Shape, MenuGroup::Curves.group())
+    );
+    assert_eq!(missing, Vec::<PipelineKey>::new());
+
+    assert_falls_back(
+        &pipelines,
+        (Brushing::Shape, SHAPE_ROUTE, TargetFormat::Rgba8Srgb),
+        MenuGroup::RectGradients,
+        MenuGroup::Full,
+    )?;
+    assert_falls_back(
+        &pipelines,
+        (Brushing::Glyph, SHAPE_ROUTE, f16),
+        MenuGroup::AxisRounded,
+        MenuGroup::Full,
+    )?;
+    assert_falls_back(
+        &pipelines,
+        (Brushing::Shape, BlendRoute::Overwrite, f16),
+        MenuGroup::AxisRounded,
+        MenuGroup::Full,
+    )?;
+
+    Ok(())
+}
