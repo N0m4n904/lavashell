@@ -140,11 +140,6 @@ fn axis_rrect_area(at: u32, origin: vec2<f32>, domain: vec4<f32>) -> f32 {
         return domain_area(clipped);
     }
     var area = domain_area(clipped);
-    if (!(in_left && in_right) && !(in_top && in_bottom)) {
-        let row_radii = select(top_radii, bottom_radii, in_bottom);
-        area -= axis_rrect_corner_cut(bounds, clipped, row_radii, in_right, in_bottom);
-        return max(0.0, area);
-    }
     let x_start = select(1u, 0u, in_left);
     let x_end = select(1u, 2u, in_right);
     let y_start = select(1u, 0u, in_top);
