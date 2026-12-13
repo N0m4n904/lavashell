@@ -615,7 +615,7 @@
   },
   "seedHashes": {
     "x86_64-unknown-linux-gnu": {
-      "engine": "5d4db832d14d6bd2b2d68021a6fae96d7b84f1375184d113cb8e3f5cd97401e8"
+      "engine": "cc2ab133cb0b108f50423e95c01ed907de5096907900f371a55370a3ef8a5a55"
     }
   },
   "engineLock": {
@@ -682,6 +682,7 @@
         "name": "lavashell-build-run-activations",
         "version": "0.0.0",
         "dependencies": [
+          "linux-raw-sys",
           "rustix",
           "syn"
         ]
@@ -712,6 +713,7 @@
         "name": "lavashell-test-run-activations",
         "version": "0.0.0",
         "dependencies": [
+          "linux-raw-sys",
           "rustix",
           "syn"
         ]
@@ -858,6 +860,24 @@
   "features": {
     "build": {
       "dependencies": {
+        "linux-raw-sys-0_12_1": {
+          "package": "linux-raw-sys",
+          "version": "=0.12.1",
+          "default-features": false,
+          "features": [
+            "auxvec",
+            "elf",
+            "errno",
+            "general",
+            "if_ether",
+            "ioctl",
+            "net",
+            "netlink",
+            "no_std",
+            "prctl",
+            "xdp"
+          ]
+        },
         "rustix-1_1_6": {
           "package": "rustix",
           "version": "=1.1.6",
@@ -866,7 +886,9 @@
             "alloc",
             "default",
             "net",
+            "process",
             "std",
+            "thread",
             "time"
           ]
         }
@@ -892,6 +914,24 @@
     },
     "test": {
       "dependencies": {
+        "linux-raw-sys-0_12_1": {
+          "package": "linux-raw-sys",
+          "version": "=0.12.1",
+          "default-features": false,
+          "features": [
+            "auxvec",
+            "elf",
+            "errno",
+            "general",
+            "if_ether",
+            "ioctl",
+            "net",
+            "netlink",
+            "no_std",
+            "prctl",
+            "xdp"
+          ]
+        },
         "rustix-1_1_6": {
           "package": "rustix",
           "version": "=1.1.6",
@@ -902,7 +942,9 @@
             "event",
             "fs",
             "net",
+            "process",
             "std",
+            "thread",
             "time"
           ]
         }

@@ -3958,7 +3958,7 @@
   },
   "seedHashes": {
     "x86_64-unknown-linux-gnu": {
-      "engine": "a5f9ef323826386b898f078883c3b36f052226821b5d6b73d30528fa34bd34b8"
+      "engine": "2c0f802815bb8b235b321d3468799aa97c98a1902b59a1e622c260c36f4a80b4"
     }
   },
   "engineLock": {
@@ -4535,6 +4535,7 @@
             "process",
             "shm",
             "std",
+            "thread",
             "time"
           ]
         },
@@ -4608,6 +4609,7 @@
             "process",
             "shm",
             "std",
+            "thread",
             "time"
           ]
         },
