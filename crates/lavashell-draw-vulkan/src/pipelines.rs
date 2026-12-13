@@ -2,6 +2,7 @@
 mod shapes;
 
 use crate::blend_state::pipeline_blend;
+use crate::drawn_pipelines::PersistablePipelineKey;
 use crate::error::VulkanDrawError;
 use crate::external_layouts::{EXTERNAL_PAIR, ExternalBuild, ExternalLayouts, ExternalRoute};
 use crate::output_encode::OutputTexels;
@@ -250,7 +251,7 @@ impl Pipelines {
         for key in keys {
             if !self.built.contains_key(&key) {
                 let pipeline = self.build(key)?;
-                drop(self.built.insert(key, pipeline));
+                self.built.extend([(key, pipeline)]);
             }
         }
         Ok(())
@@ -267,6 +268,25 @@ impl Pipelines {
 
     pub(crate) fn is_built(&self, key: PipelineKey) -> bool {
         self.built.contains_key(&key)
+    }
+
+    pub(crate) fn supports_persistable(&self, key: PersistablePipelineKey) -> bool {
+        match key {
+            PersistablePipelineKey::Draw(_, route, _, format) => {
+                let route_supported = !matches!(route, BlendRoute::DualSource(_))
+                    || self.shapes.dual_source == DualSource::Supported;
+                route_supported && self.shapes.passes_for(format).is_some()
+            }
+            PersistablePipelineKey::Copy(format) => self.shapes.passes_for(format).is_some(),
+            PersistablePipelineKey::Encode(texels) => self
+                .device()
+                .physical_device()
+                .renders_into(texels.format()),
+            PersistablePipelineKey::Blur(..)
+            | PersistablePipelineKey::Decode
+            | PersistablePipelineKey::HalveLevel
+            | PersistablePipelineKey::PlaceLevel => true,
+        }
     }
 
     pub(crate) fn adopt(&mut self, prebuilt: Vec<(PipelineKey, Arc<GraphicsPipeline>)>) {

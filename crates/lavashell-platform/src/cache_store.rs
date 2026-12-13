@@ -15,6 +15,7 @@ mod envelope;
 pub enum CacheEntry {
     PipelineCache,
     ShaderCalibration,
+    DrawnPipelines,
 }
 
 impl CacheEntry {
@@ -23,6 +24,7 @@ impl CacheEntry {
         match self {
             Self::PipelineCache => "pipeline-cache",
             Self::ShaderCalibration => "shader-calibration",
+            Self::DrawnPipelines => "drawn-pipelines",
         }
     }
 }

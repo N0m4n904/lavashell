@@ -185,8 +185,17 @@ fn store_read_and_write_failures_preserve_the_cause_chain_and_next_step() -> Res
 fn each_cache_entry_has_a_distinct_stable_name() {
     assert_eq!(CacheEntry::PipelineCache.name(), "pipeline-cache");
     assert_eq!(CacheEntry::ShaderCalibration.name(), "shader-calibration");
+    assert_eq!(CacheEntry::DrawnPipelines.name(), "drawn-pipelines");
     assert_ne!(
         CacheEntry::PipelineCache.name(),
         CacheEntry::ShaderCalibration.name()
+    );
+    assert_ne!(
+        CacheEntry::PipelineCache.name(),
+        CacheEntry::DrawnPipelines.name()
+    );
+    assert_ne!(
+        CacheEntry::ShaderCalibration.name(),
+        CacheEntry::DrawnPipelines.name()
     );
 }

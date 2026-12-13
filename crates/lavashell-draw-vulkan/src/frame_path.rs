@@ -15,6 +15,7 @@ use lavashell_draw::{
 use lavashell_draw_gpu::{BlurJob, PassClear, RootStart, WorkingImages, WorkingSpace};
 use lavashell_draw_shaders::{Coverage, DualSource, MenuGroup, ShaderGroup};
 use lavashell_vulkan::{Recording, RenderTarget};
+use std::collections::HashSet;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum FramePath {
@@ -299,6 +300,7 @@ pub(crate) fn fall_back_unbuilt_specialized(
     pipelines: &Pipelines,
 ) -> Vec<PipelineKey> {
     let mut missing = Vec::new();
+    let mut seen = HashSet::new();
     for step in steps {
         for run in step.runs_mut() {
             let Shading::Built(brushing, group) = run.shading else {
@@ -320,7 +322,9 @@ pub(crate) fn fall_back_unbuilt_specialized(
                 ))
             }) {
                 run.shading = Shading::Built(brushing, fallback.group());
-                missing.push(key);
+                if seen.insert(key) {
+                    missing.push(key);
+                }
             }
         }
     }

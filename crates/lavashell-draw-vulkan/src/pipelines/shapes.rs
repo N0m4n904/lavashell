@@ -12,7 +12,7 @@ use lavashell_draw_shaders::records::{
 use lavashell_draw_shaders::{
     BlendRoute, BlurOutput, DualSource, FRAME_GROUP, ProgramBrushing, ShaderResource, TEXTURE_GROUP,
 };
-use lavashell_enum_values::FlagSet;
+use lavashell_enum_values::{FlagSet, enum_with_values};
 use lavashell_vulkan::{
     AttachmentLayout, AttachmentLoad, ColorAttachment, ColorFormat, DescriptorBinding,
     DescriptorKind, DescriptorSetLayout, Device, ImageFormat, PipelineLayout, PushConstantRange,
@@ -28,11 +28,15 @@ pub(crate) const LEVEL_FORMAT: ColorFormat = ColorFormat::R32G32B32A32Sfloat;
 
 pub(crate) const SINGLE_IMAGE_BINDING: u32 = ShaderResource::SourceImage.binding().binding;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum TargetFormat {
-    Rgba16F,
-    Rgba8Srgb,
-    Bgra8Srgb,
+enum_with_values! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub(crate) enum TargetFormat {
+        Rgba16F,
+        Rgba8Srgb,
+        Bgra8Srgb,
+    }
+
+    pub(crate) const ALL;
 }
 
 impl TargetFormat {

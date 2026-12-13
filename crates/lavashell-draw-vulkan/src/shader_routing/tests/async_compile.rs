@@ -20,7 +20,7 @@ use lavashell_vulkan::{
 };
 use std::sync::Arc;
 
-fn rect_scene() -> Result<ExecutionPlan, DeviceTestFailure> {
+pub(super) fn rect_scene() -> Result<ExecutionPlan, DeviceTestFailure> {
     let mut session = FrameSession::default();
     let mut draft = session.begin(PixelExtent::new(SIDE, SIDE)?);
     draft.clear(WorkingColor::from_srgb_u8(20, 24, 32, 255));
@@ -31,7 +31,7 @@ fn rect_scene() -> Result<ExecutionPlan, DeviceTestFailure> {
     Ok(FramePlanner::default().plan(draft.finish_borrowed())?)
 }
 
-fn clipped_scene() -> Result<ExecutionPlan, DeviceTestFailure> {
+pub(super) fn clipped_scene() -> Result<ExecutionPlan, DeviceTestFailure> {
     let mut session = FrameSession::default();
     let mut draft = session.begin(PixelExtent::new(SIDE, SIDE)?);
     draft.clear(WorkingColor::from_srgb_u8(20, 24, 32, 255));
@@ -48,7 +48,7 @@ fn clipped_scene() -> Result<ExecutionPlan, DeviceTestFailure> {
     Ok(FramePlanner::default().plan(draft.finish_borrowed())?)
 }
 
-const fn shape_key(group: ShaderGroup, format: TargetFormat) -> PipelineKey {
+pub(super) const fn shape_key(group: ShaderGroup, format: TargetFormat) -> PipelineKey {
     PipelineKey::Draw(
         Brushing::Shape,
         BlendRoute::SingleSource(BlendMode::SrcOver),
@@ -78,7 +78,7 @@ fn create_srgb_render_target(device: &Arc<Device>) -> Result<RenderTarget, Devic
     Ok(target)
 }
 
-fn drive_until_compiled(
+pub(super) fn drive_until_compiled(
     backend: &mut VulkanDrawBackend,
     keys: &[PipelineKey],
     mut draw_once: impl FnMut(&mut VulkanDrawBackend) -> Result<(), DeviceTestFailure>,

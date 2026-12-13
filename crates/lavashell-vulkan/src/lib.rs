@@ -10,6 +10,7 @@ mod device;
 mod device_identity;
 mod discardable_image;
 mod dma_buf;
+mod drawn_pipelines;
 mod error;
 mod export;
 mod extensions;
@@ -69,6 +70,7 @@ pub use dma_buf::{
     DMA_BUF_EXTENSIONS, DRM_FORMAT_MOD_LINEAR, DmaBufAccess, DmaBufBuffer, DmaBufError,
     DmaBufLayout, DmaBufPlan, DmaBufPlane,
 };
+pub use drawn_pipelines::{OfferedDrawnPipelines, RecordedDrawnPipelines};
 pub use error::Error;
 pub use export::{ExportableImage, OpaqueFdExport};
 pub use extensions::{ExtensionSet, Extensions};

@@ -5,7 +5,9 @@ pub mod register;
 
 mod blank_texture;
 mod blend_state;
+mod device_record;
 mod draw;
+mod drawn_pipelines;
 mod error;
 mod external_layouts;
 mod external_sampling;
@@ -41,17 +43,25 @@ mod uploaded_images;
 pub use error::{BackendStep, VulkanDrawError};
 
 use draw::DrawResources;
+use drawn_pipelines::DrawnPipelinesStore;
 use lavashell_draw::ProgramLayer;
 use lavashell_draw_shaders::Partition;
 use lavashell_ids::SurfaceKey;
 use lavashell_vulkan::{PipelineCache, ShaderProbes};
 use pipelines::Pipelines;
 use render_target::RenderSurface;
-use shader_routing::{CalibrationStore, ShaderRouting};
+use shader_calibration::CalibrationStore;
+use shader_routing::ShaderRouting;
 use std::collections::HashMap;
 use std::sync::Arc;
 
 pub const BACKEND_NAME: &str = "vulkan";
+
+#[derive(Default)]
+pub(crate) struct BackendStores<'a> {
+    pub(crate) calibration: Option<(CalibrationStore, Option<&'a [u8]>, ShaderProbes)>,
+    pub(crate) drawn_pipelines: Option<DrawnPipelinesStore>,
+}
 
 pub struct VulkanDrawBackend {
     resources: DrawResources,
@@ -63,19 +73,24 @@ impl VulkanDrawBackend {
         cache: &Arc<PipelineCache>,
         programs: &ProgramLayer,
     ) -> Result<Self, VulkanDrawError> {
-        let routing = ShaderRouting::asynchronous(Arc::new(Partition::specialized()));
-        Self::routed(Pipelines::new(cache, programs)?, routing)
+        Self::with_stores(cache, programs, BackendStores::default())
     }
 
-    pub(crate) fn calibrating_shader_groups(
+    pub(crate) fn with_stores(
         cache: &Arc<PipelineCache>,
         programs: &ProgramLayer,
-        store: CalibrationStore,
-        stored: Option<&[u8]>,
-        probes: ShaderProbes,
+        stores: BackendStores<'_>,
     ) -> Result<Self, VulkanDrawError> {
-        let routing = ShaderRouting::calibrating(store, stored, probes);
-        Self::routed(Pipelines::new(cache, programs)?, routing)
+        let pipelines = Pipelines::new(cache, programs)?;
+        let routing = match stores.calibration {
+            Some((store, record, probes)) => ShaderRouting::calibrating(store, record, probes),
+            None => ShaderRouting::asynchronous(Arc::new(Partition::specialized())),
+        };
+        let routing = match stores.drawn_pipelines {
+            Some(drawn_pipelines) => routing.with_drawn_pipelines(drawn_pipelines, &pipelines),
+            None => routing,
+        };
+        Self::routed(pipelines, routing)
     }
 
     pub(crate) fn probing(pipelines: Pipelines) -> Result<Self, VulkanDrawError> {

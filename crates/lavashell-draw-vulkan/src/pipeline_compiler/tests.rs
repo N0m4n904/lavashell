@@ -1,12 +1,23 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use crate::VulkanDrawError;
+use crate::output_encode::OutputTexels;
 use crate::pipelines::TargetFormat;
 use crate::test_device::{DeviceTestFailure, open_test_device};
 use lavashell_actor::{JoinError, SpawnError, mailbox};
-use lavashell_draw::{BlendMode, ProgramLayer};
-use lavashell_draw_shaders::{BlendRoute, Brushing, MenuGroup, ShaderGroup};
+use lavashell_draw::{BlendMode, Program, ProgramId, ProgramLayer, ReadsCoverage};
+use lavashell_draw_shaders::{
+    BlendRoute, BlurStep, Brushing, MenuGroup, ProgramBrushing, ShaderGroup,
+};
 use lavashell_vulkan::PipelineCache;
+
+struct UnregisteredTestProgram;
+
+impl Program for UnregisteredTestProgram {
+    type Parameters = [f32; 4];
+    type Element = ();
+    type Reads = ReadsCoverage;
+}
 
 #[derive(Debug, thiserror::Error)]
 enum CompileTestFailure {
@@ -30,6 +41,18 @@ enum CompileTestFailure {
     CompilerStopped,
     #[error("a test count exceeded its integer range")]
     Range(#[from] std::num::TryFromIntError),
+    #[error("expected a built pipeline reply")]
+    UnexpectedFailureReply,
+}
+
+fn built_keys(replies: Vec<CompileReply>) -> Result<Vec<PipelineKey>, CompileTestFailure> {
+    replies
+        .into_iter()
+        .map(|reply| match reply {
+            CompileReply::Built(key, _) => Ok(key),
+            CompileReply::Failed(_) => Err(CompileTestFailure::UnexpectedFailureReply),
+        })
+        .collect()
 }
 
 const fn shape_key(group: ShaderGroup) -> PipelineKey {
@@ -43,22 +66,26 @@ const fn shape_key(group: ShaderGroup) -> PipelineKey {
 
 struct ControlledCompiler {
     compiler: AsyncCompiler,
-    requests_rx: Receiver<CompileRequest>,
+    commands_rx: Receiver<CompileCommand>,
+    wakes_rx: Receiver<CompileWake>,
     replies_tx: Sender<CompileReply>,
 }
 
 fn controlled_compiler() -> ControlledCompiler {
-    let (requests_tx, requests_rx) = mailbox();
+    let (commands_tx, commands_rx) = mailbox();
+    let (wakes_tx, wakes_rx) = mailbox();
     let (replies_tx, replies_rx) = mailbox();
     let mut compiler = AsyncCompiler::new();
     compiler.worker = Some(CompilerLink {
         replies: replies_rx,
-        requests: requests_tx,
+        commands: commands_tx,
+        wakes: wakes_tx,
         thread: CompilerThread { handle: None },
     });
     ControlledCompiler {
         compiler,
-        requests_rx,
+        commands_rx,
+        wakes_rx,
         replies_tx,
     }
 }
@@ -72,59 +99,89 @@ fn compiler_builds_each_key_sends_incremental_replies_and_batches_merge_until_ba
     let copied = cache.copied()?;
     let worker_cache = Arc::clone(copied.cache());
     let worker_pipelines = main_pipelines.sharing_shapes(copied.cache());
+    let (commands_tx, commands_rx) = mailbox();
     let (replies_tx, replies_rx) = mailbox();
-    let mut compiler = PipelineCompiler::new(worker_pipelines, copied, replies_tx);
+    let mut compiler = PipelineCompiler::new(worker_pipelines, copied, commands_rx, replies_tx);
 
     let rects = shape_key(MenuGroup::Rects.group());
     let curves = shape_key(MenuGroup::Curves.group());
-    assert_eq!(
-        compiler.handle(CompileRequest::Build(rects))?,
-        Flow::Continue
-    );
+    commands_tx.push(CompileCommand::Live(rects))?;
+    commands_tx.push(CompileCommand::Live(curves))?;
+
+    assert_eq!(compiler.step()?, StepOutcome::Processed);
     let built_after_first = worker_cache.pipelines_built();
     assert_ne!(built_after_first, 0);
     assert_eq!(cache.pipelines_built(), 0);
-    let first_reply: Vec<PipelineKey> = replies_rx
-        .take_arrived()?
-        .into_iter()
-        .map(|CompileReply::Built(key, _)| key)
-        .collect();
-    assert_eq!(first_reply, vec![rects]);
+    assert_eq!(built_keys(replies_rx.take_arrived()?)?, vec![rects]);
 
-    assert_eq!(
-        compiler.handle(CompileRequest::BuildAndMerge(curves))?,
-        Flow::Continue
-    );
+    assert_eq!(compiler.step()?, StepOutcome::Processed);
     let built_after_second = worker_cache.pipelines_built();
     assert!(built_after_second > built_after_first);
     assert_eq!(cache.pipelines_built(), built_after_second);
-    let second_reply: Vec<PipelineKey> = replies_rx
-        .take_arrived()?
-        .into_iter()
-        .map(|CompileReply::Built(key, _)| key)
-        .collect();
-    assert_eq!(second_reply, vec![curves]);
+    assert_eq!(built_keys(replies_rx.take_arrived()?)?, vec![curves]);
+    assert_eq!(compiler.step()?, StepOutcome::Idle);
     Ok(())
 }
 
 #[test]
-fn compile_requests_append_in_mailbox_without_overwriting_earlier_keys()
--> Result<(), CompileTestFailure> {
-    let (tx, rx) = mailbox::<CompileRequest>();
-    let first = shape_key(MenuGroup::Rects.group());
-    let second = shape_key(MenuGroup::Curves.group());
-    tx.push(CompileRequest::Build(first))?;
-    tx.push(CompileRequest::BuildAndMerge(second))?;
+fn live_frame_requests_preempt_queued_startup_prebuild_keys() -> Result<(), CompileTestFailure> {
+    let device = open_test_device()?;
+    let cache = PipelineCache::new(&device, None)?;
+    let main_pipelines = Pipelines::new(&cache, &ProgramLayer::default())?;
+    let copied = cache.copied()?;
+    let worker_cache = Arc::clone(copied.cache());
+    let worker_pipelines = main_pipelines.sharing_shapes(copied.cache());
+    let (commands_tx, commands_rx) = mailbox();
+    let (replies_tx, replies_rx) = mailbox();
+    let mut compiler = PipelineCompiler::new(worker_pipelines, copied, commands_rx, replies_tx);
 
-    let arrived: Vec<(PipelineKey, bool)> = rx
-        .take_arrived()?
-        .into_iter()
-        .map(|request| match request {
-            CompileRequest::Build(key) => (key, false),
-            CompileRequest::BuildAndMerge(key) => (key, true),
-        })
-        .collect();
-    assert_eq!(arrived, vec![(first, false), (second, true)]);
+    let prebuild_a = shape_key(MenuGroup::Rects.group());
+    let prebuild_b = shape_key(MenuGroup::Curves.group());
+    let live_urgent = shape_key(MenuGroup::Gradients.group());
+    commands_tx.push(CompileCommand::Prebuild(prebuild_a))?;
+    commands_tx.push(CompileCommand::Prebuild(prebuild_b))?;
+    commands_tx.push(CompileCommand::Live(live_urgent))?;
+    commands_tx.push(CompileCommand::Live(prebuild_b))?;
+
+    assert_eq!(compiler.step()?, StepOutcome::Processed);
+    assert_eq!(compiler.step()?, StepOutcome::Processed);
+    assert_eq!(compiler.step()?, StepOutcome::Processed);
+    assert_eq!(compiler.step()?, StepOutcome::Idle);
+
+    assert_eq!(
+        built_keys(replies_rx.take_arrived()?)?,
+        vec![live_urgent, prebuild_b, prebuild_a]
+    );
+    assert_eq!(worker_cache.pipelines_built(), 3);
+    assert_eq!(cache.pipelines_built(), 3);
+    Ok(())
+}
+
+#[test]
+fn already_built_notice_skips_queued_prebuild_keys_without_compiling()
+-> Result<(), CompileTestFailure> {
+    let device = open_test_device()?;
+    let cache = PipelineCache::new(&device, None)?;
+    let main_pipelines = Pipelines::new(&cache, &ProgramLayer::default())?;
+    let copied = cache.copied()?;
+    let worker_cache = Arc::clone(copied.cache());
+    let worker_pipelines = main_pipelines.sharing_shapes(copied.cache());
+    let (commands_tx, commands_rx) = mailbox();
+    let (replies_tx, replies_rx) = mailbox();
+    let mut compiler = PipelineCompiler::new(worker_pipelines, copied, commands_rx, replies_tx);
+
+    let skipped = shape_key(MenuGroup::Rects.group());
+    let kept = shape_key(MenuGroup::Curves.group());
+    commands_tx.push(CompileCommand::Prebuild(skipped))?;
+    commands_tx.push(CompileCommand::Prebuild(kept))?;
+    commands_tx.push(CompileCommand::AlreadyBuilt(skipped))?;
+
+    assert_eq!(compiler.step()?, StepOutcome::Processed);
+    assert_eq!(compiler.step()?, StepOutcome::Idle);
+
+    assert_eq!(built_keys(replies_rx.take_arrived()?)?, vec![kept]);
+    assert_eq!(worker_cache.pipelines_built(), 1);
+    assert_eq!(cache.pipelines_built(), 1);
     Ok(())
 }
 
@@ -137,14 +194,18 @@ fn compiler_stops_cleanly_and_merges_built_pipelines_on_drop_when_reply_receiver
     let copied = cache.copied()?;
     let worker_cache = Arc::clone(copied.cache());
     let worker_pipelines = main_pipelines.sharing_shapes(copied.cache());
+    let (commands_tx, commands_rx) = mailbox();
     let (replies_tx, replies_rx) = mailbox();
-    let mut compiler = PipelineCompiler::new(worker_pipelines, copied, replies_tx);
+    let mut compiler = PipelineCompiler::new(worker_pipelines, copied, commands_rx, replies_tx);
     drop(replies_rx);
 
-    let key = shape_key(MenuGroup::Rects.group());
-    assert_eq!(compiler.handle(CompileRequest::Build(key))?, Flow::Stop);
+    let first = shape_key(MenuGroup::Rects.group());
+    let second = shape_key(MenuGroup::Curves.group());
+    commands_tx.push(CompileCommand::Live(first))?;
+    commands_tx.push(CompileCommand::Live(second))?;
+    assert_eq!(compiler.handle(CompileWake)?, Flow::Stop);
     let built_before_drop = worker_cache.pipelines_built();
-    assert_ne!(built_before_drop, 0);
+    assert_eq!(built_before_drop, 1);
     assert_eq!(cache.pipelines_built(), 0);
 
     drop(compiler);
@@ -153,7 +214,7 @@ fn compiler_stops_cleanly_and_merges_built_pipelines_on_drop_when_reply_receiver
 }
 
 #[test]
-fn async_compiler_batches_requests_and_adopts_replies_without_merging_on_render_thread()
+fn async_compiler_promotes_prebuild_to_live_and_tracks_mark_built_and_adoption()
 -> Result<(), CompileTestFailure> {
     let device = open_test_device()?;
     let renderer_cache = PipelineCache::new(&device, None)?;
@@ -162,51 +223,62 @@ fn async_compiler_batches_requests_and_adopts_replies_without_merging_on_render_
     let worker_cache = Arc::clone(copied.cache());
     let ControlledCompiler {
         compiler,
-        requests_rx,
+        commands_rx,
+        wakes_rx,
         replies_tx,
     } = controlled_compiler();
 
     let rects = shape_key(MenuGroup::Rects.group());
     let curves = shape_key(MenuGroup::Curves.group());
+    let gradients = shape_key(MenuGroup::Gradients.group());
     let compiler = compiler
-        .request(&pipelines, vec![rects, curves])
+        .prebuild(&pipelines, vec![rects, curves, gradients])
         .ok_or(CompileTestFailure::CompilerStopped)?;
-    let queued: Vec<(PipelineKey, bool)> = requests_rx
-        .take_arrived()?
-        .into_iter()
-        .map(|request| match request {
-            CompileRequest::Build(key) => (key, false),
-            CompileRequest::BuildAndMerge(key) => (key, true),
-        })
-        .collect();
-    assert_eq!(queued, vec![(rects, false), (curves, true)]);
+    assert!(compiler.is_in_flight(rects));
+    assert!(compiler.is_in_flight(curves));
+    assert!(compiler.is_in_flight(gradients));
+
+    let compiler = compiler
+        .request(&pipelines, vec![curves])
+        .ok_or(CompileTestFailure::CompilerStopped)?;
+    let compiler = compiler
+        .mark_built(&[gradients])
+        .ok_or(CompileTestFailure::CompilerStopped)?;
+    assert!(!compiler.is_in_flight(gradients));
+
+    let queued = commands_rx.take_arrived()?;
+    assert_eq!(
+        queued,
+        vec![
+            CompileCommand::Prebuild(rects),
+            CompileCommand::Prebuild(curves),
+            CompileCommand::Prebuild(gradients),
+            CompileCommand::Live(curves),
+            CompileCommand::AlreadyBuilt(gradients),
+        ]
+    );
+    assert!(!wakes_rx.take_arrived()?.is_empty());
 
     let mut worker_pipelines = pipelines.sharing_shapes(&worker_cache);
-    worker_pipelines.prepare([rects])?;
-    let built_after_first = worker_cache.pipelines_built();
-    assert_ne!(built_after_first, 0);
-    assert_eq!(renderer_cache.pipelines_built(), 0);
-
-    let rects_pipeline = Arc::clone(worker_pipelines.pipeline(rects)?);
-    replies_tx.push(CompileReply::Built(rects, rects_pipeline))?;
-    let compiler = compiler
-        .adopt_replies(&mut pipelines)
-        .ok_or(CompileTestFailure::CompilerStopped)?;
-    assert!(pipelines.is_built(rects));
-    assert!(!pipelines.is_built(curves));
-    assert!(compiler.has_in_flight());
-    assert_eq!(renderer_cache.pipelines_built(), 0);
-
     worker_pipelines.prepare([curves])?;
-    assert!(worker_cache.pipelines_built() > built_after_first);
     let curves_pipeline = Arc::clone(worker_pipelines.pipeline(curves)?);
     replies_tx.push(CompileReply::Built(curves, curves_pipeline))?;
     let compiler = compiler
         .adopt_replies(&mut pipelines)
         .ok_or(CompileTestFailure::CompilerStopped)?;
     assert!(pipelines.is_built(curves));
-    assert!(!compiler.has_in_flight());
+    assert!(!pipelines.is_built(rects));
+    assert!(compiler.has_in_flight());
     assert_eq!(renderer_cache.pipelines_built(), 0);
+
+    worker_pipelines.prepare([rects])?;
+    let rects_pipeline = Arc::clone(worker_pipelines.pipeline(rects)?);
+    replies_tx.push(CompileReply::Built(rects, rects_pipeline))?;
+    let compiler = compiler
+        .adopt_replies(&mut pipelines)
+        .ok_or(CompileTestFailure::CompilerStopped)?;
+    assert!(pipelines.is_built(rects));
+    assert!(!compiler.has_in_flight());
     drop(copied);
     Ok(())
 }
@@ -220,18 +292,26 @@ fn worker_stops_without_draining_queued_backlog_and_merges_built_pipelines_on_dr
     let copied = cache.copied()?;
     let worker_cache = Arc::clone(copied.cache());
     let worker_pipelines = pipelines.sharing_shapes(copied.cache());
-    let (requests_tx, requests_rx) = mailbox();
+    let (wakes_tx, wakes_rx) = mailbox();
+    let (commands_tx, commands_rx) = mailbox();
     let (replies_tx, replies_rx) = mailbox();
     let rects = shape_key(MenuGroup::Rects.group());
     let curves = shape_key(MenuGroup::Curves.group());
-    requests_tx.push(CompileRequest::Build(rects))?;
-    requests_tx.push(CompileRequest::BuildAndMerge(curves))?;
+    commands_tx.push(CompileCommand::Live(rects))?;
+    commands_tx.push(CompileCommand::Live(curves))?;
+    wakes_tx.push(CompileWake)?;
     drop(replies_rx);
 
-    let handle = spawn_background("lavashell-test-compiler-cancel", requests_rx, move || {
-        Ok(PipelineCompiler::new(worker_pipelines, copied, replies_tx))
+    let handle = spawn_background("lavashell-test-compiler-cancel", wakes_rx, move || {
+        Ok(PipelineCompiler::new(
+            worker_pipelines,
+            copied,
+            commands_rx,
+            replies_tx,
+        ))
     })?;
-    drop(requests_tx);
+    drop(commands_tx);
+    drop(wakes_tx);
     handle.join()?;
 
     assert_eq!(worker_cache.pipelines_built(), 1);
@@ -255,46 +335,109 @@ fn worker_stops_without_draining_queued_backlog_and_merges_built_pipelines_on_dr
 }
 
 #[test]
-fn worker_merges_built_pipelines_on_worker_thread_before_adoption() -> Result<(), CompileTestFailure>
-{
+fn worker_prebuilds_every_persistable_pipeline_kind_and_merges_before_adoption()
+-> Result<(), CompileTestFailure> {
     let device = open_test_device()?;
     let renderer_cache = PipelineCache::new(&device, None)?;
     let mut pipelines = Pipelines::new(&renderer_cache, &ProgramLayer::default())?;
-    let copied = renderer_cache.copied()?;
-    let worker_cache = Arc::clone(copied.cache());
-    let worker_pipelines = pipelines.sharing_shapes(copied.cache());
-    let (requests_tx, requests_rx) = mailbox();
-    let (replies_tx, replies_rx) = mailbox();
-    let rects = shape_key(MenuGroup::Rects.group());
-    let curves = shape_key(MenuGroup::Curves.group());
-    let handle = spawn_background("lavashell-test-compiler-merge", requests_rx, move || {
-        Ok(PipelineCompiler::new(worker_pipelines, copied, replies_tx))
-    })?;
-    requests_tx.push(CompileRequest::Build(rects))?;
-    requests_tx.push(CompileRequest::BuildAndMerge(curves))?;
-
+    let keys = vec![
+        shape_key(MenuGroup::Rects.group()),
+        PipelineKey::Blur(BlurStep::Downsample, TargetFormat::Rgba8Srgb),
+        PipelineKey::Copy(TargetFormat::Rgba8Srgb),
+        PipelineKey::Encode(OutputTexels::Rgba8Srgb),
+        PipelineKey::Decode,
+        PipelineKey::HalveLevel,
+        PipelineKey::PlaceLevel,
+    ];
+    let compiler = AsyncCompiler::new()
+        .prebuild(&pipelines, keys.clone())
+        .ok_or(CompileTestFailure::CompilerStopped)?;
+    let replies = &compiler
+        .worker
+        .as_ref()
+        .ok_or(CompileTestFailure::CompilerStopped)?
+        .replies;
     let mut received = Vec::new();
-    while received.len() < 2 {
-        received.extend(replies_rx.take()?);
+    while received.len() < keys.len() {
+        received.extend(replies.take()?);
     }
-    assert!(!pipelines.is_built(rects));
-    assert!(!pipelines.is_built(curves));
-    assert_eq!(
-        renderer_cache.pipelines_built(),
-        worker_cache.pipelines_built()
-    );
-    assert_eq!(renderer_cache.pipelines_built(), 2);
+    assert_eq!(renderer_cache.pipelines_built(), u64::try_from(keys.len())?);
+    for &key in &keys {
+        assert!(!pipelines.is_built(key));
+    }
+    let adopted = received
+        .into_iter()
+        .map(|reply| match reply {
+            CompileReply::Built(key, pipeline) => Ok((key, pipeline)),
+            CompileReply::Failed(_) => Err(CompileTestFailure::UnexpectedFailureReply),
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    pipelines.adopt(adopted);
+    for key in keys {
+        assert!(pipelines.is_built(key));
+    }
+    drop(compiler);
+    Ok(())
+}
 
-    pipelines.adopt(
-        received
-            .into_iter()
-            .map(|CompileReply::Built(key, pipeline)| (key, pipeline))
-            .collect(),
+#[test]
+fn prebuild_failure_is_isolated_clears_in_flight_and_keeps_worker_alive()
+-> Result<(), CompileTestFailure> {
+    let device = open_test_device()?;
+    let cache = PipelineCache::new(&device, None)?;
+    let mut main_pipelines = Pipelines::new(&cache, &ProgramLayer::default())?;
+    let copied = cache.copied()?;
+    let worker_pipelines = main_pipelines.sharing_shapes(copied.cache());
+    let (commands_tx, commands_rx) = mailbox();
+    let (replies_tx, replies_rx) = mailbox();
+    let mut compiler = PipelineCompiler::new(worker_pipelines, copied, commands_rx, replies_tx);
+
+    let bad_key = PipelineKey::Program(
+        ProgramId::of::<UnregisteredTestProgram>(),
+        ProgramBrushing::Covered,
     );
-    assert!(pipelines.is_built(rects));
-    assert!(pipelines.is_built(curves));
-    drop(replies_rx);
-    drop(requests_tx);
-    handle.join()?;
+    let good_key = shape_key(MenuGroup::Rects.group());
+    commands_tx.push(CompileCommand::Prebuild(bad_key))?;
+    commands_tx.push(CompileCommand::Prebuild(good_key))?;
+
+    assert_eq!(compiler.step()?, StepOutcome::Processed);
+    assert_eq!(compiler.step()?, StepOutcome::Processed);
+    assert_eq!(compiler.step()?, StepOutcome::Idle);
+    assert_eq!(cache.pipelines_built(), 1);
+
+    let replies = replies_rx.take_arrived()?;
+    assert_eq!(replies.len(), 2);
+    assert!(matches!(replies[0], CompileReply::Failed(key) if key == bad_key));
+    assert!(matches!(replies[1], CompileReply::Built(key, _) if key == good_key));
+
+    let ControlledCompiler {
+        compiler: async_compiler,
+        commands_rx: async_commands_rx,
+        wakes_rx: async_wakes_rx,
+        replies_tx: async_replies_tx,
+    } = controlled_compiler();
+    let async_compiler = async_compiler
+        .prebuild(&main_pipelines, vec![bad_key, good_key])
+        .ok_or(CompileTestFailure::CompilerStopped)?;
+    assert!(async_compiler.is_in_flight(bad_key));
+    assert!(async_compiler.is_in_flight(good_key));
+    assert_eq!(async_commands_rx.take_arrived()?.len(), 2);
+    assert!(!async_wakes_rx.take_arrived()?.is_empty());
+
+    for reply in replies {
+        async_replies_tx.push(reply)?;
+    }
+    let async_compiler = async_compiler
+        .adopt_replies(&mut main_pipelines)
+        .ok_or(CompileTestFailure::CompilerStopped)?;
+    assert!(!async_compiler.has_in_flight());
+    assert!(!main_pipelines.is_built(bad_key));
+    assert!(main_pipelines.is_built(good_key));
+
+    commands_tx.push(CompileCommand::Live(bad_key))?;
+    assert!(matches!(
+        compiler.step(),
+        Err(CompileFailure::Build(DrawError::UnregisteredProgram { .. }))
+    ));
     Ok(())
 }

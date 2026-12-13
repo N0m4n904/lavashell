@@ -6,16 +6,37 @@ use lavashell_actor::{
 use lavashell_draw::DrawError;
 use lavashell_error_chain::message_chain;
 use lavashell_vulkan::{CopiedPipelineCache, GraphicsPipeline};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 
-enum CompileRequest {
-    Build(PipelineKey),
-    BuildAndMerge(PipelineKey),
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompilePriority {
+    Prebuild,
+    Live,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+struct WakePending;
+
+struct CompileWake;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompileCommand {
+    Live(PipelineKey),
+    Prebuild(PipelineKey),
+    AlreadyBuilt(PipelineKey),
 }
 
 enum CompileReply {
     Built(PipelineKey, Arc<GraphicsPipeline>),
+    Failed(PipelineKey),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StepOutcome {
+    Processed,
+    Idle,
+    Stop,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -27,17 +48,23 @@ enum CompileFailure {
 struct PipelineCompiler {
     pipelines: Pipelines,
     built_pipelines: CopiedPipelineCache,
+    commands: Receiver<CompileCommand>,
     replies: Sender<CompileReply>,
+    live: VecDeque<PipelineKey>,
+    prebuild: VecDeque<PipelineKey>,
+    already_built: HashSet<PipelineKey>,
+    built_since_merge: bool,
 }
 
 pub(crate) struct AsyncCompiler {
     worker: Option<CompilerLink>,
-    in_flight: HashSet<PipelineKey>,
+    in_flight: HashMap<PipelineKey, CompilePriority>,
 }
 
 struct CompilerLink {
     replies: Receiver<CompileReply>,
-    requests: Sender<CompileRequest>,
+    commands: Sender<CompileCommand>,
+    wakes: Sender<CompileWake>,
     thread: CompilerThread,
 }
 
@@ -45,7 +72,15 @@ struct CompilerThread {
     handle: Option<Handle<PipelineCompiler>>,
 }
 
-impl Merge for CompileRequest {
+impl Merge for CompileWake {
+    type Key = WakePending;
+
+    fn effect(&self) -> MergeEffect<Self::Key> {
+        MergeEffect::Overwrites(WakePending)
+    }
+}
+
+impl Merge for CompileCommand {
     type Key = ();
 
     fn effect(&self) -> MergeEffect<Self::Key> {
@@ -62,43 +97,155 @@ impl Merge for CompileReply {
 }
 
 impl PipelineCompiler {
-    const fn new(
+    fn new(
         pipelines: Pipelines,
         built_pipelines: CopiedPipelineCache,
+        commands: Receiver<CompileCommand>,
         replies: Sender<CompileReply>,
     ) -> Self {
         Self {
             pipelines,
             built_pipelines,
+            commands,
             replies,
+            live: VecDeque::new(),
+            prebuild: VecDeque::new(),
+            already_built: HashSet::new(),
+            built_since_merge: false,
+        }
+    }
+
+    fn drain_commands(&mut self) -> bool {
+        let Ok(arrived) = self.commands.take_arrived() else {
+            return false;
+        };
+        for command in arrived {
+            match command {
+                CompileCommand::Live(key) => self.live.push_back(key),
+                CompileCommand::Prebuild(key) => self.prebuild.push_back(key),
+                CompileCommand::AlreadyBuilt(key) => {
+                    self.already_built.extend([key]);
+                }
+            }
+        }
+        true
+    }
+
+    fn skip_built(&self, key: PipelineKey) -> bool {
+        self.already_built.contains(&key) || self.pipelines.is_built(key)
+    }
+
+    fn prune_queue(
+        queue: &mut VecDeque<PipelineKey>,
+        already_built: &HashSet<PipelineKey>,
+        pipelines: &Pipelines,
+    ) {
+        queue.retain(|key| !already_built.contains(key) && !pipelines.is_built(*key));
+    }
+
+    fn prune_built(&mut self) {
+        Self::prune_queue(&mut self.live, &self.already_built, &self.pipelines);
+        Self::prune_queue(&mut self.prebuild, &self.already_built, &self.pipelines);
+    }
+
+    fn next_pending(&mut self) -> Option<(CompilePriority, PipelineKey)> {
+        while let Some(key) = self.live.pop_front() {
+            if !self.skip_built(key) {
+                return Some((CompilePriority::Live, key));
+            }
+        }
+        while let Some(key) = self.prebuild.pop_front() {
+            if !self.skip_built(key) {
+                return Some((CompilePriority::Prebuild, key));
+            }
+        }
+        None
+    }
+
+    fn compile_key(
+        &mut self,
+        priority: CompilePriority,
+        key: PipelineKey,
+    ) -> Result<Option<Arc<GraphicsPipeline>>, CompileFailure> {
+        let built = self.pipelines.prepare([key]).and_then(|()| {
+            self.pipelines
+                .pipeline(key)
+                .map(Arc::clone)
+                .map_err(DrawError::from)
+        });
+        match built {
+            Ok(pipeline) => Ok(Some(pipeline)),
+            Err(failure) if priority == CompilePriority::Prebuild => {
+                log::warn!(
+                    "the draw backend skips prebuilding a stored pipeline ({key:?}), since it \
+                     cannot be built; the cause: {}",
+                    message_chain(&failure)
+                );
+                Ok(None)
+            }
+            Err(failure) => Err(CompileFailure::Build(failure)),
+        }
+    }
+
+    fn step(&mut self) -> Result<StepOutcome, CompileFailure> {
+        let open = self.drain_commands();
+        let Some((priority, key)) = self.next_pending() else {
+            if self.built_since_merge {
+                merge_built_pipelines(&mut self.built_pipelines);
+                self.built_since_merge = false;
+            }
+            return Ok(if open {
+                StepOutcome::Idle
+            } else {
+                StepOutcome::Stop
+            });
+        };
+        let reply = match self.compile_key(priority, key)? {
+            Some(pipeline) => {
+                self.built_since_merge = true;
+                CompileReply::Built(key, pipeline)
+            }
+            None => CompileReply::Failed(key),
+        };
+        let open = self.drain_commands() && open;
+        self.prune_built();
+        let batch_complete = match priority {
+            CompilePriority::Live => self.live.is_empty(),
+            CompilePriority::Prebuild => self.live.is_empty() && self.prebuild.is_empty(),
+        };
+        if batch_complete && self.built_since_merge {
+            merge_built_pipelines(&mut self.built_pipelines);
+            self.built_since_merge = false;
+        }
+        match self.replies.push(reply) {
+            Ok(()) if open || !self.live.is_empty() || !self.prebuild.is_empty() => {
+                Ok(StepOutcome::Processed)
+            }
+            Ok(()) | Err(Closed) => Ok(StepOutcome::Stop),
         }
     }
 }
 
 impl Actor for PipelineCompiler {
-    type Input = CompileRequest;
+    type Input = CompileWake;
     type Error = CompileFailure;
 
-    fn handle(&mut self, input: CompileRequest) -> Result<Flow, CompileFailure> {
-        let (key, merge) = match input {
-            CompileRequest::Build(key) => (key, false),
-            CompileRequest::BuildAndMerge(key) => (key, true),
-        };
-        self.pipelines.prepare([key])?;
-        let pipeline = Arc::clone(self.pipelines.pipeline(key).map_err(DrawError::from)?);
-        if merge {
-            merge_built_pipelines(&mut self.built_pipelines);
-        }
-        match self.replies.push(CompileReply::Built(key, pipeline)) {
-            Ok(()) => Ok(Flow::Continue),
-            Err(Closed) => Ok(Flow::Stop),
+    fn handle(&mut self, CompileWake: CompileWake) -> Result<Flow, CompileFailure> {
+        loop {
+            match self.step()? {
+                StepOutcome::Processed => {}
+                StepOutcome::Idle => return Ok(Flow::Continue),
+                StepOutcome::Stop => return Ok(Flow::Stop),
+            }
         }
     }
 }
 
 impl Drop for PipelineCompiler {
     fn drop(&mut self) {
-        merge_built_pipelines(&mut self.built_pipelines);
+        if self.built_since_merge {
+            merge_built_pipelines(&mut self.built_pipelines);
+        }
     }
 }
 
@@ -106,7 +253,7 @@ impl AsyncCompiler {
     pub(crate) fn new() -> Self {
         Self {
             worker: None,
-            in_flight: HashSet::new(),
+            in_flight: HashMap::new(),
         }
     }
 
@@ -115,7 +262,7 @@ impl AsyncCompiler {
     }
 
     pub(crate) fn is_in_flight(&self, key: PipelineKey) -> bool {
-        self.in_flight.contains(&key)
+        self.in_flight.contains_key(&key)
     }
 
     pub(crate) fn adopt_replies(mut self, pipelines: &mut Pipelines) -> Option<Self> {
@@ -129,21 +276,83 @@ impl AsyncCompiler {
         if arrived.is_empty() {
             return Some(self);
         }
-        let adopted: Vec<(PipelineKey, Arc<GraphicsPipeline>)> = arrived
-            .into_iter()
-            .map(|CompileReply::Built(key, pipeline)| (key, pipeline))
-            .collect();
+        let mut completed = HashSet::new();
+        let mut adopted = Vec::new();
+        for reply in arrived {
+            match reply {
+                CompileReply::Built(key, pipeline) => {
+                    completed.extend([key]);
+                    adopted.push((key, pipeline));
+                }
+                CompileReply::Failed(key) => {
+                    completed.extend([key]);
+                }
+            }
+        }
         self.in_flight
-            .retain(|pending| !adopted.iter().any(|(key, _)| key == pending));
-        pipelines.adopt(adopted);
+            .retain(|pending, _| !completed.contains(pending));
+        if !adopted.is_empty() {
+            pipelines.adopt(adopted);
+        }
         Some(self)
     }
 
-    pub(crate) fn request(mut self, pipelines: &Pipelines, keys: Vec<PipelineKey>) -> Option<Self> {
-        let queued: Vec<PipelineKey> = keys
-            .into_iter()
-            .filter(|key| !pipelines.is_built(*key) && self.in_flight.insert(*key))
+    pub(crate) fn request(self, pipelines: &Pipelines, keys: Vec<PipelineKey>) -> Option<Self> {
+        self.enqueue(pipelines, keys, CompilePriority::Live)
+    }
+
+    pub(crate) fn prebuild(self, pipelines: &Pipelines, keys: Vec<PipelineKey>) -> Option<Self> {
+        self.enqueue(pipelines, keys, CompilePriority::Prebuild)
+    }
+
+    pub(crate) fn mark_built(mut self, keys: &[PipelineKey]) -> Option<Self> {
+        let cancelled: Vec<PipelineKey> = keys
+            .iter()
+            .copied()
+            .filter(|key| self.in_flight.contains_key(key))
             .collect();
+        if cancelled.is_empty() {
+            return Some(self);
+        }
+        self.in_flight
+            .retain(|pending, _| !cancelled.contains(pending));
+        let Some(link) = &self.worker else {
+            return Some(self);
+        };
+        let delivered = cancelled.into_iter().all(|key| {
+            link.commands
+                .push(CompileCommand::AlreadyBuilt(key))
+                .is_ok()
+        });
+        if delivered {
+            Some(self)
+        } else {
+            self.stop();
+            None
+        }
+    }
+
+    fn enqueue(
+        mut self,
+        pipelines: &Pipelines,
+        keys: Vec<PipelineKey>,
+        priority: CompilePriority,
+    ) -> Option<Self> {
+        let mut queued = Vec::new();
+        for key in keys {
+            if pipelines.is_built(key) {
+                continue;
+            }
+            if let Some(existing) = self.in_flight.get_mut(&key) {
+                if *existing == CompilePriority::Prebuild && priority == CompilePriority::Live {
+                    *existing = CompilePriority::Live;
+                    queued.push(key);
+                }
+            } else {
+                self.in_flight.extend([(key, priority)]);
+                queued.push(key);
+            }
+        }
         if queued.is_empty() {
             return Some(self);
         }
@@ -151,15 +360,13 @@ impl AsyncCompiler {
             Some(link) => link,
             None => self.worker.insert(CompilerLink::start(pipelines)?),
         };
-        let last = queued.len() - 1;
-        let delivered = queued.into_iter().enumerate().all(|(index, key)| {
-            let request = if index == last {
-                CompileRequest::BuildAndMerge(key)
-            } else {
-                CompileRequest::Build(key)
+        let delivered = queued.into_iter().all(|key| {
+            let command = match priority {
+                CompilePriority::Live => CompileCommand::Live(key),
+                CompilePriority::Prebuild => CompileCommand::Prebuild(key),
             };
-            link.requests.push(request).is_ok()
-        });
+            link.commands.push(command).is_ok()
+        }) && link.wakes.push(CompileWake).is_ok();
         if delivered {
             Some(self)
         } else {
@@ -180,16 +387,19 @@ impl CompilerLink {
     fn stop(self) {
         let Self {
             replies,
-            requests,
+            commands,
+            wakes,
             thread,
         } = self;
         drop(replies);
-        drop(requests);
+        drop(commands);
+        drop(wakes);
         drop(thread);
     }
 
     fn start(pipelines: &Pipelines) -> Option<Self> {
-        let (requests, inbox) = mailbox();
+        let (wakes, wake_inbox) = mailbox();
+        let (commands, command_inbox) = mailbox();
         let (replies_to, replies) = mailbox();
         let built_pipelines = match pipelines.cache().copied() {
             Ok(copied) => copied,
@@ -204,13 +414,19 @@ impl CompilerLink {
             }
         };
         let shared = pipelines.sharing_shapes(built_pipelines.cache());
-        let started = spawn_background("lavashell-pipeline-compiler", inbox, move || {
-            Ok(PipelineCompiler::new(shared, built_pipelines, replies_to))
+        let started = spawn_background("lavashell-pipeline-compiler", wake_inbox, move || {
+            Ok(PipelineCompiler::new(
+                shared,
+                built_pipelines,
+                command_inbox,
+                replies_to,
+            ))
         });
         match started {
             Ok(handle) => Some(Self {
                 replies,
-                requests,
+                commands,
+                wakes,
                 thread: CompilerThread {
                     handle: Some(handle),
                 },

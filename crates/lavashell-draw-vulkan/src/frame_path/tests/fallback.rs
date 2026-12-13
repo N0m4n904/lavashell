@@ -159,3 +159,50 @@ fn unbuilt_specialized_run_uses_smallest_built_superset_or_keeps_specialized()
 
     Ok(())
 }
+
+#[test]
+fn duplicate_unbuilt_specialized_runs_deduplicate_compile_requests() -> Result<(), DeviceTestFailure>
+{
+    let device = open_test_device()?;
+    let mut pipelines = Pipelines::new(
+        &PipelineCache::new(&device, None)?,
+        &ProgramLayer::default(),
+    )?;
+    let f16 = TargetFormat::Rgba16F;
+    pipelines.prepare([shape_key(ShaderGroup::full(), f16)])?;
+    let mut steps = [
+        step_with(
+            Brushing::Shape,
+            SHAPE_ROUTE,
+            MenuGroup::RectGradients.group(),
+        ),
+        step_with(
+            Brushing::Shape,
+            SHAPE_ROUTE,
+            MenuGroup::RectGradients.group(),
+        ),
+        step_with(Brushing::Shape, SHAPE_ROUTE, MenuGroup::AxisRounded.group()),
+        step_with(
+            Brushing::Shape,
+            SHAPE_ROUTE,
+            MenuGroup::RectGradients.group(),
+        ),
+    ];
+    let missing = fall_back_unbuilt_specialized(&mut steps, f16, &pipelines);
+    assert_eq!(
+        missing,
+        vec![
+            shape_key(MenuGroup::RectGradients.group(), f16),
+            shape_key(MenuGroup::AxisRounded.group(), f16),
+        ]
+    );
+    for step in &steps {
+        for run in step.runs() {
+            assert_eq!(
+                run.shading,
+                Shading::Built(Brushing::Shape, ShaderGroup::full())
+            );
+        }
+    }
+    Ok(())
+}

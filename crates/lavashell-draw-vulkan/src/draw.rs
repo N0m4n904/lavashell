@@ -286,10 +286,12 @@ impl DrawResources {
             }
         }
         let decodes = self.frame.clear_over_host_pixels().is_some() || promotion.decodes();
-        let used = (frame_pipelines(&self.frame.steps, target_format))
+        let used: Vec<_> = (frame_pipelines(&self.frame.steps, target_format))
             .chain(root.pipelines(plan, decodes, path.encodes_output()))
-            .chain(images.pipelines());
-        self.pipelines.prepare(used)?;
+            .chain(images.pipelines())
+            .collect();
+        self.pipelines.prepare(used.iter().copied())?;
+        self.routing.record_drawn(&self.pipelines, &used);
         let offscreen = plan.offscreen_target_count();
         (surface.images).prepare(
             &self.device,

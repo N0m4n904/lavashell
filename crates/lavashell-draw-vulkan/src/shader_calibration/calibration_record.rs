@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::device_record::{DeviceRecordKey, RecordReader, Truncated};
 use ash::vk;
 use lavashell_draw_gpu::CostTable;
 use lavashell_draw_shaders::{MenuGroup, MenuGroups, draw_source};
@@ -14,10 +15,7 @@ const CALIBRATION_FORMAT_VERSION: u32 = 2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CalibrationKey {
-    vendor_id: u32,
-    device_id: u32,
-    driver_version: u32,
-    pipeline_cache_uuid: [u8; vk::UUID_SIZE],
+    device: DeviceRecordKey,
     shaders: u64,
 }
 
@@ -48,8 +46,10 @@ pub(crate) enum CalibrationRecordDefect {
     TrailingBytes { count: usize },
 }
 
-struct RecordReader<'record> {
-    left: &'record [u8],
+impl From<Truncated> for CalibrationRecordDefect {
+    fn from(Truncated: Truncated) -> Self {
+        Self::Truncated
+    }
 }
 
 fn fnv_1a(hash: u64, bytes: &[u8]) -> u64 {
@@ -77,54 +77,31 @@ impl CalibrationKey {
             fnv_1a(coded, draw_source(menu.group()).as_bytes())
         });
         Self {
-            vendor_id: properties.vendor_id,
-            device_id: properties.device_id,
-            driver_version: properties.driver_version,
-            pipeline_cache_uuid: properties.pipeline_cache_uuid,
+            device: DeviceRecordKey::of(properties),
             shaders,
         }
     }
 
     fn write_to(&self, record: &mut Vec<u8>) {
-        record.extend(self.vendor_id.to_le_bytes());
-        record.extend(self.device_id.to_le_bytes());
-        record.extend(self.driver_version.to_le_bytes());
-        record.extend(self.pipeline_cache_uuid);
+        self.device.write_to(record);
         record.extend(self.shaders.to_le_bytes());
     }
 
     fn read_from(reader: &mut RecordReader<'_>) -> Result<Self, CalibrationRecordDefect> {
         Ok(Self {
-            vendor_id: u32::from_le_bytes(reader.bytes()?),
-            device_id: u32::from_le_bytes(reader.bytes()?),
-            driver_version: u32::from_le_bytes(reader.bytes()?),
-            pipeline_cache_uuid: reader.bytes()?,
-            shaders: u64::from_le_bytes(reader.bytes()?),
+            device: DeviceRecordKey::read_from(reader)?,
+            shaders: reader.u64_le()?,
         })
     }
 }
 
-impl RecordReader<'_> {
-    fn bytes<const LENGTH: usize>(&mut self) -> Result<[u8; LENGTH], CalibrationRecordDefect> {
-        let (field, left) =
-            (self.left.split_first_chunk::<LENGTH>()).ok_or(CalibrationRecordDefect::Truncated)?;
-        self.left = left;
-        Ok(*field)
-    }
+fn read_menu(reader: &mut RecordReader<'_>) -> Result<MenuGroup, CalibrationRecordDefect> {
+    let code = reader.byte()?;
+    MenuGroup::of_code(code).ok_or(CalibrationRecordDefect::UnknownMenuGroup { code })
+}
 
-    fn byte(&mut self) -> Result<u8, CalibrationRecordDefect> {
-        let [byte] = self.bytes()?;
-        Ok(byte)
-    }
-
-    fn menu(&mut self) -> Result<MenuGroup, CalibrationRecordDefect> {
-        let code = self.byte()?;
-        MenuGroup::of_code(code).ok_or(CalibrationRecordDefect::UnknownMenuGroup { code })
-    }
-
-    fn time(&mut self) -> Result<Duration, CalibrationRecordDefect> {
-        Ok(Duration::from_nanos(u64::from_le_bytes(self.bytes()?)))
-    }
+fn read_time(reader: &mut RecordReader<'_>) -> Result<Duration, CalibrationRecordDefect> {
+    Ok(Duration::from_nanos(reader.u64_le()?))
 }
 
 impl StoredCalibration {
@@ -157,30 +134,30 @@ impl StoredCalibration {
         record: &[u8],
         key: &CalibrationKey,
     ) -> Result<Self, CalibrationRecordDefect> {
-        let mut reader = RecordReader { left: record };
-        let version = u32::from_le_bytes(reader.bytes()?);
+        let mut reader = RecordReader::new(record);
+        let version = reader.u32_le()?;
         if version != CALIBRATION_FORMAT_VERSION {
             return Err(CalibrationRecordDefect::OtherFormat { version });
         }
         if CalibrationKey::read_from(&mut reader)? != *key {
             return Err(CalibrationRecordDefect::MeasuredElsewhere);
         }
-        let probe_pixels = NonZeroU64::new(u64::from_le_bytes(reader.bytes()?))
-            .ok_or(CalibrationRecordDefect::NoProbePixels)?;
+        let probe_pixels =
+            NonZeroU64::new(reader.u64_le()?).ok_or(CalibrationRecordDefect::NoProbePixels)?;
         let mut costs = CostTable::new(probe_pixels);
         for _ in 0..reader.byte()? {
-            let (group, class) = (reader.menu()?, reader.menu()?);
-            costs.set_drawing(group, class, reader.time()?);
+            let (group, class) = (read_menu(&mut reader)?, read_menu(&mut reader)?);
+            costs.set_drawing(group, class, read_time(&mut reader)?);
         }
         for _ in 0..reader.byte()? {
-            let group = reader.menu()?;
-            costs.set_switching(group, reader.time()?);
+            let group = read_menu(&mut reader)?;
+            costs.set_switching(group, read_time(&mut reader)?);
         }
         let mut members = MenuGroups::default();
         for _ in 0..reader.byte()? {
-            members = members.with(reader.menu()?);
+            members = members.with(read_menu(&mut reader)?);
         }
-        match reader.left.len() {
+        match reader.remaining() {
             0 if costs.prices_every_served_class() => Ok(Self { costs, members }),
             0 => Err(CalibrationRecordDefect::Unpriced),
             count => Err(CalibrationRecordDefect::TrailingBytes { count }),

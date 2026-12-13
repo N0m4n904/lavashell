@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::device_record::DeviceRecordKey;
+use crate::drawn_pipelines::DrawnPipelinesStore;
 use crate::error::BackendStep;
-use crate::shader_calibration::CalibrationKey;
-use crate::shader_routing::CalibrationStore;
-use crate::{BACKEND_NAME, VulkanDrawBackend, VulkanDrawError};
+use crate::shader_calibration::{CalibrationKey, CalibrationStore};
+use crate::{BACKEND_NAME, BackendStores, VulkanDrawBackend, VulkanDrawError};
 use ash::vk;
 use lavashell_draw::{DrawError, ProgramLayer, SurfaceBackend, register_backend};
 use lavashell_enum_values::FlagSet;
 use lavashell_store::{ContenderRank, ProbeOutcome, Store};
 use lavashell_vulkan::{
-    Device, DeviceFeature, DeviceFeatureRequests, OfferedDevice, OfferedPipelineCache,
-    OfferedShaderCalibration, PipelineCache, RenderTarget, RequestableFeature,
+    Device, DeviceFeature, DeviceFeatureRequests, OfferedDevice, OfferedDrawnPipelines,
+    OfferedPipelineCache, OfferedShaderCalibration, PipelineCache, RenderTarget,
+    RequestableFeature,
 };
 use std::sync::Arc;
 
@@ -60,20 +62,26 @@ fn start_backend(
         None => PipelineCache::new(device, None),
     };
     let cache = cache.map_err(VulkanDrawError::at(BackendStep::CreatePipelines))?;
-    match offered.get::<OfferedShaderCalibration>() {
-        Some(calibration) => {
-            let key = CalibrationKey::of(&device.physical_device().properties());
+    let properties = device.physical_device().properties();
+    let calibration = offered
+        .get::<OfferedShaderCalibration>()
+        .map(|calibration| {
+            let key = CalibrationKey::of(&properties);
             let store = CalibrationStore::new(key, calibration.measured().clone());
-            VulkanDrawBackend::calibrating_shader_groups(
-                &cache,
-                &programs,
-                store,
-                calibration.stored(),
-                calibration.probes(),
-            )
-        }
-        None => VulkanDrawBackend::new(&cache, &programs),
-    }
+            (store, calibration.stored(), calibration.probes())
+        });
+    let drawn_pipelines = offered.get::<OfferedDrawnPipelines>().map(|offered| {
+        let key = DeviceRecordKey::of(&properties);
+        DrawnPipelinesStore::restore(key, offered.stored(), offered.recorded().clone())
+    });
+    VulkanDrawBackend::with_stores(
+        &cache,
+        &programs,
+        BackendStores {
+            calibration,
+            drawn_pipelines,
+        },
+    )
 }
 
 fn probe<Backend: ?Sized>(
@@ -87,3 +95,6 @@ fn probe<Backend: ?Sized>(
         Some(Err(failure)) => ProbeOutcome::Failed(failure),
     }
 }
+
+#[cfg(test)]
+mod tests;

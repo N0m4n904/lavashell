@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod probe_link;
 
+use crate::drawn_pipelines::DrawnPipelinesStore;
 use crate::pipeline_compiler::AsyncCompiler;
 use crate::pipelines::{PipelineKey, Pipelines, TargetFormat};
-use crate::shader_calibration::{CalibrationKey, ProbeReply, ProbeRequest, StoredCalibration};
+use crate::shader_calibration::{CalibrationStore, ProbeReply, ProbeRequest, StoredCalibration};
 use lavashell_draw_gpu::{CostTable, PieceRouting, WorkloadTracker};
 use lavashell_draw_shaders::Partition;
-use lavashell_vulkan::{MeasuredShaderCalibration, ShaderProbes};
+use lavashell_vulkan::ShaderProbes;
 use probe_link::ProbeLink;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -19,11 +20,7 @@ pub(crate) struct ShaderRouting {
     partition: Arc<Partition>,
     compiler: Option<AsyncCompiler>,
     calibration: Option<Calibration>,
-}
-
-pub(crate) struct CalibrationStore {
-    key: CalibrationKey,
-    measured: MeasuredShaderCalibration,
+    drawn_pipelines: Option<DrawnPipelinesStore>,
 }
 
 struct Calibration {
@@ -141,41 +138,13 @@ impl AppFramePace {
     }
 }
 
-impl CalibrationStore {
-    pub(crate) const fn new(key: CalibrationKey, measured: MeasuredShaderCalibration) -> Self {
-        Self { key, measured }
-    }
-
-    fn restore(&self, stored: Option<&[u8]>) -> Option<StoredCalibration> {
-        match StoredCalibration::decode(stored?, &self.key) {
-            Ok(restored) => Some(restored),
-            Err(defect) => {
-                log::info!(
-                    "the draw backend does not route by the stored shader calibration, since it \
-                     does not apply: {defect}"
-                );
-                None
-            }
-        }
-    }
-
-    fn publish(&self, costs: &CostTable, partition: &Partition) {
-        match StoredCalibration::encode(costs, partition.members(), &self.key) {
-            Ok(record) => self.measured.publish(record),
-            Err(failure) => log::warn!(
-                "the draw backend does not keep its shader calibration for the next start, since \
-                 a measured time is beyond the range of the record; the cause: {failure}"
-            ),
-        }
-    }
-}
-
 impl ShaderRouting {
     pub(crate) const fn fixed(partition: Arc<Partition>) -> Self {
         Self {
             partition,
             compiler: None,
             calibration: None,
+            drawn_pipelines: None,
         }
     }
 
@@ -184,6 +153,7 @@ impl ShaderRouting {
             partition,
             compiler: Some(AsyncCompiler::new()),
             calibration: None,
+            drawn_pipelines: None,
         }
     }
 
@@ -222,7 +192,18 @@ impl ShaderRouting {
             partition,
             compiler: Some(AsyncCompiler::new()),
             calibration,
+            drawn_pipelines: None,
         }
+    }
+
+    pub(crate) fn with_drawn_pipelines(
+        mut self,
+        mut store: DrawnPipelinesStore,
+        pipelines: &Pipelines,
+    ) -> Self {
+        store.retain_supported(&self.partition, pipelines);
+        self.drawn_pipelines = Some(store);
+        self
     }
 
     pub(crate) const fn compiles_asynchronously(&self) -> bool {
@@ -241,6 +222,9 @@ impl ShaderRouting {
 
     pub(crate) fn route_by(&mut self, partition: Arc<Partition>) {
         self.partition = partition;
+        if let Some(store) = &mut self.drawn_pipelines {
+            store.retain_for_partition(&self.partition);
+        }
     }
 
     pub(crate) fn pieces(&mut self, target_format: TargetFormat) -> PieceRouting<'_> {
@@ -255,8 +239,21 @@ impl ShaderRouting {
     pub(crate) fn start_frame(&mut self, pipelines: &mut Pipelines) {
         self.compiler =
             (self.compiler.take()).and_then(|compiler| compiler.adopt_replies(pipelines));
+        let previous_members = self.partition.members();
         self.calibration = (self.calibration.take())
             .and_then(|calibration| calibration.take_replies(pipelines, &mut self.partition));
+        if self.partition.members() != previous_members
+            && let Some(store) = &mut self.drawn_pipelines
+        {
+            store.retain_for_partition(&self.partition);
+        }
+    }
+
+    pub(crate) fn record_drawn(&mut self, pipelines: &Pipelines, keys: &[PipelineKey]) {
+        self.compiler = (self.compiler.take()).and_then(|compiler| compiler.mark_built(keys));
+        if let Some(store) = &mut self.drawn_pipelines {
+            store.record(keys, &self.partition, pipelines);
+        }
     }
 
     pub(crate) fn request_compile(&mut self, pipelines: &Pipelines, keys: Vec<PipelineKey>) {
@@ -273,6 +270,15 @@ impl ShaderRouting {
     }
 
     pub(crate) fn frame_submitted(&mut self, pipelines: &Pipelines, submitted: SubmittedFrame<'_>) {
+        if let Some(keys) = self
+            .drawn_pipelines
+            .as_mut()
+            .map(|store| store.take_pending_prebuild(pipelines))
+            .filter(|keys| !keys.is_empty())
+        {
+            self.compiler =
+                (self.compiler.take()).and_then(|compiler| compiler.prebuild(pipelines, keys));
+        }
         let compiler = self.compiler.as_ref();
         self.calibration = (self.calibration.take()).and_then(|calibration| {
             calibration.request(pipelines, &self.partition, compiler, submitted)
