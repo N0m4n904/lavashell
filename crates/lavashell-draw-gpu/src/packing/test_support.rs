@@ -169,6 +169,19 @@ impl SurfacePacker {
         }
         Ok(())
     }
+
+    pub(super) fn run_atlas_frame<Value, Error: From<DrawError>>(
+        &mut self,
+        work: impl FnOnce(&mut GlyphAtlas) -> Result<Value, Error>,
+    ) -> Result<Value, Error> {
+        let progress = FramesInFlight::new(self.packed_frames, self.packed_frames)?;
+        self.atlas_host.frames = progress;
+        self.atlas.start_frame(&self.atlas_host);
+        let value = work(&mut self.atlas)?;
+        self.atlas.commit_frame();
+        self.packed_frames += 1;
+        Ok(value)
+    }
 }
 
 pub(super) struct PackedSpecialized {

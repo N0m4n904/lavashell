@@ -40,7 +40,7 @@ pub(crate) use leaves::PackedLeaf;
 use leaves::PlacedLeaf;
 pub use path_tile_cache::PathTileCache;
 pub(crate) use range::HEADER_RECORDS;
-use range::{RangePack, stage_words};
+use range::RangePack;
 use runs::PassPieces;
 pub use runs::PieceRouting;
 use std::ops::Range;
@@ -69,6 +69,7 @@ pub struct FrameData<Sampling> {
     leaf_range: RangePack,
     leaves: Vec<PlacedLeaf<Sampling>>,
     order: Vec<OrderEntry>,
+    filtered_clip_scratch: Vec<u32>,
     pass_pieces: Option<Box<PassPieces<Sampling>>>,
     mask_staging: MaskStaging,
     rejected_ramps: FrameCache<RampMaskKey, ()>,
@@ -120,6 +121,7 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
             leaf_range: RangePack::default(),
             leaves: Vec::new(),
             order: Vec::new(),
+            filtered_clip_scratch: Vec::new(),
             pass_pieces: Some(Box::new(PassPieces::default())),
             mask_staging,
             rejected_ramps: FrameCache::default(),
@@ -254,34 +256,9 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
             working_space,
             inputs: Vec::new(),
         };
-        packing.place_leaves(plan, surface.space)?;
-        packing.data.range.restart(surface.space.end());
-        for pass in plan.passes() {
-            let first = packing.data.steps.len();
-            match pass {
-                PassKind::Geometry(geometry) => {
-                    packing.geometry(geometry, pass.timing_labels(), plan)?;
-                }
-                PassKind::BackdropBlur(backdrop) => {
-                    packing.backdrop(backdrop, pass.timing_labels())?;
-                }
-                PassKind::CompositeTarget(composite) => packing.composite(composite)?,
-            }
-            let steps = first..packing.data.steps.len();
-            packing.data.time(pass.timing_labels(), steps);
-        }
-        let mut leaves = std::mem::take(&mut packing.data.leaves);
-        let headers = packing.leaf_headers(&leaves)?;
-        packing.data.resolve_instance_order(&leaves)?;
-        let staged = packing.stage_leaves(&mut leaves, headers, surface.space, progress);
-        packing.data.leaves = leaves;
-        staged?;
-        stage_words(
-            &mut self.staged_bytes,
-            &mut self.space_writes,
-            self.range.words.at(),
-            self.range.image(),
-        )?;
+        packing.pack_plan(plan, surface.space, progress)?;
+        self.range
+            .stage(&mut self.staged_bytes, &mut self.space_writes)?;
         self.space_blocks = self.range.end_block();
         Ok(())
     }
@@ -290,8 +267,17 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
         &mut self,
         leaves: &[PlacedLeaf<Sampling>],
     ) -> Result<(), GpuDrawError> {
+        self.instance_order.reserve(self.order.len());
+        let mut cached: Option<(RangeId, u32)> = None;
         for entry in &self.order {
-            let first = self.range_of(leaves, entry.range).first_instance()?;
+            let first = match cached {
+                Some((range, first)) if range == entry.range => first,
+                _ => {
+                    let first = self.range_of(leaves, entry.range).first_instance()?;
+                    cached = Some((entry.range, first));
+                    first
+                }
+            };
             let instance = (first.checked_add(entry.instance)).ok_or(GpuDrawError::TooLarge {
                 value: CountedValue::InstanceCount,
             })?;
@@ -380,6 +366,36 @@ fn instance_count(length: usize) -> Result<u32, GpuDrawError> {
 }
 
 impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
+    fn pack_plan<Buffer: Clone>(
+        &mut self,
+        plan: &ExecutionPlan,
+        space: &mut InstanceSpace<Sampling, Buffer>,
+        progress: FramesInFlight,
+    ) -> Result<(), GpuDrawError> {
+        self.place_leaves(plan, space)?;
+        self.data.range.restart(space.end());
+        for pass in plan.passes() {
+            let first = self.data.steps.len();
+            match pass {
+                PassKind::Geometry(geometry) => {
+                    self.geometry(geometry, pass.timing_labels(), plan)?;
+                }
+                PassKind::BackdropBlur(backdrop) => {
+                    self.backdrop(backdrop, pass.timing_labels())?;
+                }
+                PassKind::CompositeTarget(composite) => self.composite(composite)?,
+            }
+            let steps = first..self.data.steps.len();
+            self.data.time(pass.timing_labels(), steps);
+        }
+        let mut leaves = std::mem::take(&mut self.data.leaves);
+        let headers = self.leaf_headers(&leaves)?;
+        self.data.resolve_instance_order(&leaves)?;
+        let staged = self.stage_leaves(&mut leaves, headers, space, progress);
+        self.data.leaves = leaves;
+        staged
+    }
+
     fn range(&mut self) -> &mut RangePack {
         match self.target {
             RangeId::Frame => &mut self.data.range,

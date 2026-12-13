@@ -2,6 +2,7 @@
 mod consolidation;
 mod lazy_eviction;
 mod optional_masks;
+mod resident_handle;
 mod slab_rollback;
 
 use super::*;

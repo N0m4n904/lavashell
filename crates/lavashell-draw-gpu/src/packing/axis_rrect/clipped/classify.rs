@@ -359,7 +359,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         if base_quads.is_empty() {
             return Ok(AxisPackOutcome::Packed(Vec::new()));
         }
-        let quads: Vec<PixelRect> = subdivide_against_clips(base_quads, &curved_clips)?
+        let quads: Vec<PixelRect> = subdivide_against_clips(base_quads.to_vec(), &curved_clips)?
             .into_iter()
             .filter(|&quad| !split::is_outside_both(&outer_geo, &outer_narrowed, quad))
             .collect();

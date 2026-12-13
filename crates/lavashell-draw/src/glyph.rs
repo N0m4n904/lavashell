@@ -19,6 +19,7 @@ mod ramp_mask;
 
 pub use atlas::{
     AtlasFormat, AtlasPlacement, AtlasSlot, GlyphAtlas, GlyphAtlasFull, GlyphAtlasHost,
+    ResidentHandle,
 };
 pub use drawing::GlyphDrawing;
 pub use mask_keys::{

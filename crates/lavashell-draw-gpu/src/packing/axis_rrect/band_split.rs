@@ -5,7 +5,7 @@ use super::{AxisPlacementDependence, Packing};
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::packing::drawn_quads::DrawnQuads;
-use crate::packing::geometry::{OpPiece, instance_quads};
+use crate::packing::geometry::{EdgeQuads, OpPiece, instance_quads};
 use crate::packing::needs::PieceNeeds;
 use crate::packing::outlines::{PackedClip, rect_shape_words_for};
 use crate::word_space::{narrow_to_f32, rect_edges};
@@ -16,7 +16,7 @@ use lavashell_draw_shaders::shader_codes::{ShaderCode, ShapeKind};
 
 pub(super) struct BandStrip {
     pub(super) bounds: [f32; 4],
-    pub(super) quads: Vec<PixelRect>,
+    pub(super) quads: EdgeQuads,
 }
 
 pub(super) struct SplitAxisBand {

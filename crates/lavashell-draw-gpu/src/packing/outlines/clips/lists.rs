@@ -77,7 +77,6 @@ pub(super) enum FilteredRoundedClips {
         needs: PieceNeeds,
     },
     Subset {
-        outlines: Vec<u32>,
         outlines_at: u32,
         outline_needs: PieceNeeds,
     },
@@ -236,10 +235,20 @@ impl ClipLists {
         Ok(rounded_needs.and(self.outline_needs).clipped())
     }
 
-    pub(super) fn filter_for(&self, region: ClipRegion) -> Result<FilteredRoundedClips, DrawError> {
+    pub(super) fn filter_for(
+        &self,
+        region: ClipRegion,
+        outlines: &mut Vec<u32>,
+    ) -> Result<FilteredRoundedClips, DrawError> {
         let [all_rounded_at, outlines_at] = self.at;
         let total = self.rounded.len();
-        let kept_count = self.remaining_rounded_count(region)?;
+        outlines.clear();
+        for entry in &self.rounded {
+            if rounded_encloses(entry.bands, entry.axis, region)? == Containment::Protruding {
+                outlines.push(entry.outline_at);
+            }
+        }
+        let kept_count = outlines.len();
         if kept_count == 0 {
             Ok(FilteredRoundedClips::None {
                 outlines_at,
@@ -252,17 +261,68 @@ impl ClipLists {
                 needs: self.needs,
             })
         } else {
-            let mut outlines = Vec::with_capacity(kept_count);
-            for entry in &self.rounded {
-                if rounded_encloses(entry.bands, entry.axis, region)? == Containment::Protruding {
-                    outlines.push(entry.outline_at);
-                }
-            }
             Ok(FilteredRoundedClips::Subset {
-                outlines,
                 outlines_at,
                 outline_needs: self.outline_needs,
             })
         }
     }
+}
+
+pub(super) fn clip_region_needs(
+    lists: Option<&ClipLists>,
+    clip: ClipStack,
+    region: ClipRegion,
+) -> Result<PieceNeeds, GpuDrawError> {
+    let Some(effective) = clip_bounds_intersection(clip, region.quad) else {
+        return Ok(PieceNeeds::default());
+    };
+    let needs = match lists {
+        Some(lists) => {
+            let target = ClipRegion::with_axis_shape(effective, region.axis_shape);
+            lists.needs_within(target)?
+        }
+        None => PieceNeeds::default(),
+    };
+    let box_needs = match box_clip_coverage(Some(clip), [0, 0], &[region.quad.covered_pixels()])? {
+        BoxClipCoverage::Partial => PieceNeeds::partial_coverage(),
+        BoxClipCoverage::Full => PieceNeeds::default(),
+    };
+    Ok(needs.and(box_needs))
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::packing) enum BoxClipCoverage {
+    Full,
+    Partial,
+}
+
+pub(in crate::packing) fn box_clip_coverage(
+    clip: Option<ClipStack>,
+    offset: [i32; 2],
+    quads: &[PixelRect],
+) -> Result<BoxClipCoverage, DrawError> {
+    let Some(bounds) = clip.and_then(|stack| stack.bounds()) else {
+        return Ok(BoxClipCoverage::Full);
+    };
+    let clip_bounds = narrow_to_f32(rect_edges(bounds))?;
+    if clip_bounds[0] < clip_bounds[2]
+        && clip_bounds[1] < clip_bounds[3]
+        && clip_bounds.iter().all(|edge| edge.fract() == 0.0)
+    {
+        return Ok(BoxClipCoverage::Full);
+    }
+    let [dx, dy] = offset.map(f64::from);
+    let cuts = quads.iter().any(|&quad| {
+        let [min_x, min_y, max_x, max_y] = rect_edges(quad);
+        f64::from(clip_bounds[0]) > min_x + dx
+            || f64::from(clip_bounds[1]) > min_y + dy
+            || f64::from(clip_bounds[2]) < max_x + dx
+            || f64::from(clip_bounds[3]) < max_y + dy
+    });
+    Ok(if cuts {
+        BoxClipCoverage::Partial
+    } else {
+        BoxClipCoverage::Full
+    })
 }

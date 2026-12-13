@@ -175,7 +175,7 @@ fn quads_of(op: &PrimitiveOp, shapes: &ShapeArena) -> Vec<PixelRect> {
     };
     let shape_hole = shape_hole_id(op.shape()).and_then(|id| covered_hole(shapes.shape(id)));
     let clip_holes = cutout_holes_of(op, shapes);
-    instance_quads(quad, shape_hole, &clip_holes)
+    instance_quads(quad, shape_hole, &clip_holes).to_vec()
 }
 
 #[test]
@@ -252,7 +252,7 @@ fn outer_clipped_drawn_shadow_emits_edge_quads_excluding_the_largest_cutout()
         assert_eq!(
             expected_quad
                 .zip(expected_hole)
-                .map(|(quad, hole)| edge_quads(quad, hole)),
+                .map(|(quad, hole)| edge_quads(quad, hole).to_vec()),
             Some(quads.clone())
         );
         assert_eq!(quads.len(), 4);

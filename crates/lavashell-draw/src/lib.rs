@@ -80,7 +80,8 @@ pub use glyph::{
     GlyphAtlasHost, GlyphDrawing, GlyphFaceId, GlyphMask, GlyphMaskKey, GlyphMaskKind,
     GlyphMaskPixels, GlyphMasks, GlyphPositioning, GlyphRun, GlyphsShape, MaskPrecision,
     PathMaskKey, PathMaskMode, PathMaskSpec, PositionedGlyph, RAMP_SAMPLES, RampEncoding,
-    RampMaskKey, RampMaskSpec, RunGlyph, ShadowMaskKey, ShadowMaskPlan, SubpixelOrigin,
+    RampMaskKey, RampMaskSpec, ResidentHandle, RunGlyph, ShadowMaskKey, ShadowMaskPlan,
+    SubpixelOrigin,
 };
 pub use gradient::{
     GradientExtend, GradientKind, GradientSpec, GradientStop, GradientStops, SweepDirection,

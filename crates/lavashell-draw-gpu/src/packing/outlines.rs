@@ -35,13 +35,6 @@ enum OutlineFill {
     Rounded,
 }
 
-struct OutlineRecords {
-    header: CountedRecordHeader,
-    pieces: Vec<OutlinePieceRecord>,
-    bands: Vec<[f32; 4]>,
-    inscribed_bands: [Option<PixelRect>; 2],
-}
-
 impl PackedOutline {
     pub(super) fn filled_within(self, quads: &[PixelRect]) -> Result<Words, DrawError> {
         match self.fill {
@@ -112,34 +105,53 @@ fn piece_record(piece: &OutlinePiece) -> Result<OutlinePieceRecord, GpuDrawError
     })
 }
 
-impl OutlineRecords {
-    fn of(shape: &RoundedRectShape) -> Result<Self, GpuDrawError> {
-        let outline = ConvexOutline::of(shape);
+struct OutlineLayout {
+    header: CountedRecordHeader,
+    bands: [[f32; 4]; 2],
+    band_count: usize,
+    inscribed_bands: [Option<PixelRect>; 2],
+}
+
+impl OutlineLayout {
+    fn of(shape: &RoundedRectShape, outline: &ConvexOutline) -> Result<Self, GpuDrawError> {
         let inscribed_bands = shape.inscribed_bands()?;
-        let bands = (inscribed_bands.into_iter().flatten())
-            .map(|band| narrow_to_f32(rect_edges(band)))
-            .collect::<Result<Vec<_>, DrawError>>()?;
-        let pieces = (outline.pieces().iter())
-            .map(piece_record)
-            .collect::<Result<Vec<_>, GpuDrawError>>()?;
+        let mut bands = [[0.0_f32; 4]; 2];
+        let mut band_count = 0;
+        for band in inscribed_bands.into_iter().flatten() {
+            bands[band_count] = narrow_to_f32(rect_edges(band))?;
+            band_count += 1;
+        }
         let header = CountedRecordHeader {
             bounds: narrow_to_f32(rect_edges(outline.bounds()))?,
-            count: [entry_count(pieces.len())?, entry_count(bands.len())?, 0, 0],
+            count: [
+                entry_count(outline.pieces().len())?,
+                entry_count(band_count)?,
+                0,
+                0,
+            ],
         };
         Ok(Self {
             header,
-            pieces,
             bands,
+            band_count,
             inscribed_bands,
         })
     }
 
+    fn bands(&self) -> &[[f32; 4]] {
+        &self.bands[..self.band_count]
+    }
+
     fn fill(&self) -> OutlineFill {
-        let bounds = self.header.bounds.map(f32::to_bits);
-        match self.bands.as_slice() {
-            [band] if band.map(f32::to_bits) == bounds => OutlineFill::Sharp,
-            _ => OutlineFill::Rounded,
-        }
+        outline_fill(self.header.bounds, self.bands())
+    }
+}
+
+fn outline_fill(bounds: [f32; 4], bands: &[[f32; 4]]) -> OutlineFill {
+    let bounds = bounds.map(f32::to_bits);
+    match bands {
+        [band] if band.map(f32::to_bits) == bounds => OutlineFill::Sharp,
+        _ => OutlineFill::Rounded,
     }
 }
 
@@ -187,20 +199,22 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             return Ok(*packed);
         }
         let shape = self.shape(id);
-        let records = OutlineRecords::of(&shape)?;
-        let at = self.range().words.push(&records.header)?;
-        for piece in &records.pieces {
-            self.range().words.append_record(piece)?;
+        let outline = ConvexOutline::of(&shape);
+        let layout = OutlineLayout::of(&shape, &outline)?;
+        let at = self.range().words.push(&layout.header)?;
+        for piece in outline.pieces() {
+            let record = piece_record(piece)?;
+            self.range().words.append_record(&record)?;
         }
-        for band in &records.bands {
+        for band in layout.bands() {
             self.range().words.append_record(band)?;
         }
         let packed = PackedOutline {
             at,
-            bounds: records.header.bounds,
-            fill: records.fill(),
+            bounds: layout.header.bounds,
+            fill: layout.fill(),
             hole: super::geometry::covered_hole(&shape),
-            inscribed_bands: records.inscribed_bands,
+            inscribed_bands: layout.inscribed_bands,
             axis: AxisRrectGeometry::of(&shape),
         };
         self.range().outline_at.extend([(id, packed)]);

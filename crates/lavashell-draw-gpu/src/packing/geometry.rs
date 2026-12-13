@@ -14,7 +14,7 @@ use super::leaves::{LeafPiecesCursor, OpPieces};
 use super::needs::PieceNeeds;
 use super::outlines::{ClipRegion, PackedClip};
 use super::runs::{PieceSource, RunPiece};
-use super::{Packing, RangeId, premultiplied_in};
+use super::{Packing, RangeId, instance_count, premultiplied_in};
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::glyph_pages::AtlasPage;
@@ -31,8 +31,8 @@ use lavashell_draw_shaders::{Coverage, ShaderFeature};
 use overwrite::ramp_piece_blend;
 pub(super) use paint::{InstanceTemplate, PackedPaint};
 pub(super) use quads::{
-    INSET_OF_THE_ARC_MIDPOINT_PER_RADIUS, covered_hole, edge_quads, instance_quads, quads_bounds,
-    quads_bounds_f32, rect_area,
+    EdgeQuads, INSET_OF_THE_ARC_MIDPOINT_PER_RADIUS, covered_hole, edge_quads, instance_quads,
+    quads_bounds, quads_bounds_f32, rect_area,
 };
 use std::ops::Range;
 
@@ -214,19 +214,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             .axis_shape()
             .or(local_shape)
             .and_then(|shape| shape.translated(op.placement().offset().map(f64::from)));
-        let coarse = self.clip_needs_within(
-            Some(placement_clip),
-            ClipRegion::with_axis_shape(quad, axis_shape),
-        )?;
-        if coarse == PieceNeeds::default() || axis_shape.is_some() || drawn.as_slice().len() <= 1 {
-            return Ok(coarse);
-        }
-        let mut refined = PieceNeeds::default();
-        for &rect in drawn.as_slice() {
-            refined =
-                refined.and(self.clip_needs_within(Some(placement_clip), ClipRegion::rect(rect))?);
-        }
-        Ok(refined)
+        self.clip_needs_within_drawn(placement_clip, quad, axis_shape, drawn.as_slice())
     }
 
     fn op_axis_shape(&mut self, op: &PrimitiveOp) -> Option<AxisRrectGeometry> {
@@ -418,16 +406,17 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         template: InstanceRecord,
         quads: &[PixelRect],
     ) -> Result<Range<u32>, GpuDrawError> {
-        let records = (quads.iter())
-            .map(|quad| {
-                Ok(InstanceRecord {
-                    quad: narrow_to_f32(rect_edges(*quad))?,
-                    shape,
-                    ..template
-                })
-            })
-            .collect::<Result<Vec<_>, GpuDrawError>>()?;
-        self.pack_instances(records)
+        let instances = &mut self.range().instances;
+        let first = instance_count(instances.len())?;
+        instances.reserve(quads.len());
+        for &quad in quads {
+            instances.push(InstanceRecord {
+                quad: narrow_to_f32(rect_edges(quad))?,
+                shape,
+                ..template
+            });
+        }
+        Ok(first..instance_count(instances.len())?)
     }
 }
 

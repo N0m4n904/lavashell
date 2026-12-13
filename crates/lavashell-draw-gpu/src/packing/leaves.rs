@@ -196,15 +196,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             let path_mask_support = (ops.iter())
                 .map(|op| self.op_path_mask_support(op))
                 .collect::<Result<Vec<_>, _>>()?;
-            let inputs = std::mem::take(&mut self.inputs)
-                .into_iter()
-                .filter(|input| {
-                    !matches!(
-                        input,
-                        LeafInput::Shape { .. } | LeafInput::OutlineClips { .. }
-                    )
-                })
-                .collect();
+            let inputs = std::mem::take(&mut self.inputs);
             let packed = PackedLeaf::new(PackedLeafParts {
                 working_space: self.working_space,
                 lowering: leaf.lowering().cloned(),

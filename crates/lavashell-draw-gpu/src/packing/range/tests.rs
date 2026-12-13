@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::stage_words;
+use super::{RangePack, stage_words};
 use crate::error::{CountedValue, GpuDrawError};
 use crate::staged_bytes::{StagedBytes, TexelStaging};
-use lavashell_draw_shaders::records::Words;
+use lavashell_draw_shaders::records::{InstanceRecord, Words};
 use std::num::NonZeroUsize;
 
 const ODD_GLYPH_MASK_BYTES_AND_WORD_SOURCE: [(usize, u64); 4] =
@@ -67,5 +67,93 @@ fn staging_no_words_after_an_odd_sized_glyph_mask_adds_no_copy_and_no_padding()
     stage_words(&mut staged, &mut writes, 0, std::iter::empty())?;
     assert!(writes.is_empty(), "{writes:?}");
     assert_eq!(staged.as_bytes(), mask.as_slice());
+    Ok(())
+}
+
+fn sample_instance(tag: u32) -> InstanceRecord {
+    InstanceRecord {
+        quad: [1.0, 2.0, 3.0, 4.0],
+        clip_bounds: [0.0; 4],
+        color: [0.25, 0.5, 0.75, 1.0],
+        shape: [tag, 1, 2, 3],
+        clips: [4, 5, 6, 7],
+        paint: [8, 9, 10, 11],
+        paint_x: [1.0, 0.0, 0.0, 1.0],
+        paint_y: [0.0, 1.0, 0.0, 0.0],
+        placement: [12, 13, 14, 15],
+    }
+}
+
+#[test]
+fn bulk_range_staging_matches_word_by_word_image_staging_after_odd_masks()
+-> Result<(), GpuDrawError> {
+    let mut range = RangePack::default();
+    range.restart(3);
+    range.words.append(WORDS)?;
+    range.instances.push(sample_instance(42));
+    range.instances.push(sample_instance(99));
+
+    for mask_bytes in [0, 1, 13, 16, 247] {
+        let mut staged_bulk = if mask_bytes == 0 {
+            StagedBytes::new()
+        } else {
+            staged_glyph_mask(mask_bytes)?.0
+        };
+        let mut staged_iter = if mask_bytes == 0 {
+            StagedBytes::new()
+        } else {
+            staged_glyph_mask(mask_bytes)?.0
+        };
+        let mut writes_bulk = Vec::new();
+        let mut writes_iter = Vec::new();
+        range.stage(&mut staged_bulk, &mut writes_bulk)?;
+        stage_words(
+            &mut staged_iter,
+            &mut writes_iter,
+            range.words.at(),
+            range.image(),
+        )?;
+        assert_eq!(writes_bulk, writes_iter, "{mask_bytes} mask bytes");
+        assert_eq!(
+            staged_bulk.as_bytes(),
+            staged_iter.as_bytes(),
+            "{mask_bytes} mask bytes"
+        );
+    }
+    Ok(())
+}
+
+#[test]
+fn empty_range_stage_adds_no_write_and_no_padding() -> Result<(), GpuDrawError> {
+    let mut range = RangePack::default();
+    range.restart(2);
+    let (mut staged, mask) = staged_glyph_mask(13)?;
+    let mut writes = Vec::new();
+    range.stage(&mut staged, &mut writes)?;
+    assert!(writes.is_empty(), "{writes:?}");
+    assert_eq!(staged.as_bytes(), mask.as_slice());
+    Ok(())
+}
+
+#[test]
+fn range_body_eq_ignores_header_and_detects_word_and_instance_differences()
+-> Result<(), GpuDrawError> {
+    let mut first = RangePack::default();
+    first.restart_leaf(1)?;
+    first.words.append(WORDS)?;
+    first.instances.push(sample_instance(7));
+
+    let mut second = RangePack::default();
+    second.restart_leaf(1)?;
+    second.words.append(WORDS)?;
+    second.instances.push(sample_instance(7));
+    assert!(first.body_eq(&second));
+
+    second.instances[0].shape[0] = 8;
+    assert!(!first.body_eq(&second));
+
+    second.instances[0].shape[0] = 7;
+    second.words.append([[99, 98, 97, 96]])?;
+    assert!(!first.body_eq(&second));
     Ok(())
 }

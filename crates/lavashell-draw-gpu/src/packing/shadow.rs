@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::axis_rrect::{AxisPlacementDependence, AxisRrectGeometry, Containment};
 use super::geometry::{
-    InstanceTemplate, OpPiece, covered_hole, edge_quads, instance_quads, record_with_clip,
+    EdgeQuads, InstanceTemplate, OpPiece, covered_hole, edge_quads, instance_quads,
+    record_with_clip,
 };
 use super::glyphs::OptionalMaskPlacement;
 use super::needs::PieceNeeds;
@@ -61,7 +62,7 @@ struct CutRim {
     cutout: ShapeId,
     cutout_shape: RoundedRectShape,
     bounds: PixelRect,
-    quads: Vec<PixelRect>,
+    quads: EdgeQuads,
 }
 
 struct CutShadowEncoding {
@@ -216,7 +217,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             return Ok(None);
         };
         let clips = self.clips_of(clip);
-        let [single] = clips.as_slice() else {
+        let [single] = clips else {
             return Ok(None);
         };
         if single.side() != ClipSide::Outside {
@@ -225,7 +226,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         let ClipOutline::RoundedRect(cutout) = *single.outline() else {
             return Ok(None);
         };
-        if self.rounded_clips_enclose_recorded(clip, quad)? != Containment::Enclosed {
+        if self.rounded_clips_enclose_quad(clip, quad)? != Containment::Enclosed {
             return Ok(None);
         }
         Ok(Some((cutout, self.sharp_clip_within(clip, quad)?)))
@@ -258,7 +259,10 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                     });
                 (outer, rim)
             }
-            None => (instance_quads(spec.quad, None, spec.clip_holes), None),
+            None => (
+                instance_quads(spec.quad, None, spec.clip_holes).to_vec(),
+                None,
+            ),
         };
         if outer_quads.is_empty() && rim.is_none() {
             return Ok(Vec::new());

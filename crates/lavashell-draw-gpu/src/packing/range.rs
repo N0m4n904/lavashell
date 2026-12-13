@@ -10,19 +10,41 @@ use lavashell_draw_shaders::records::{
 };
 use std::collections::HashMap;
 use std::num::NonZeroU64;
+use std::ops::Range;
 
-#[derive(Default)]
 pub(crate) struct RangePack {
     pub(super) words: WordSpace,
     pub(super) instances: Vec<InstanceRecord>,
     pub(super) outline_at: HashMap<ShapeId, PackedOutline, FastHashBuilder>,
     pub(super) axis_rrect_at: HashMap<ShapeId, PackedAxisRrect, FastHashBuilder>,
-    pub(super) clips_at: HashMap<ClipStack, ClipLists, FastHashBuilder>,
+    clips: Vec<ClipLists>,
+    clips_at: HashMap<ClipStack, usize, FastHashBuilder>,
+    last_clip: Option<(ClipStack, usize)>,
     pub(super) filtered_clips_at: HashMap<Vec<u32>, u32, FastHashBuilder>,
     pub(super) empty_outlines_at: Option<u32>,
     pub(super) placement_at: HashMap<Placement, u32, FastHashBuilder>,
     pub(super) header: Vec<Placement>,
     header_records: usize,
+}
+
+impl Default for RangePack {
+    fn default() -> Self {
+        let hasher = FastHashBuilder::new();
+        Self {
+            words: WordSpace::default(),
+            instances: Vec::new(),
+            outline_at: HashMap::with_hasher(hasher),
+            axis_rrect_at: HashMap::with_hasher(hasher),
+            clips: Vec::new(),
+            clips_at: HashMap::with_hasher(hasher),
+            last_clip: None,
+            filtered_clips_at: HashMap::with_hasher(hasher),
+            empty_outlines_at: None,
+            placement_at: HashMap::with_hasher(hasher),
+            header: Vec::new(),
+            header_records: 0,
+        }
+    }
 }
 
 pub(crate) const HEADER_RECORDS: usize = BLOCK_WORDS / words_of::<PlacementRecord>();
@@ -33,7 +55,9 @@ impl RangePack {
         self.instances.clear();
         self.outline_at.clear();
         self.axis_rrect_at.clear();
+        self.clips.clear();
         self.clips_at.clear();
+        self.last_clip = None;
         self.filtered_clips_at.clear();
         self.empty_outlines_at = None;
         self.placement_at.clear();
@@ -45,6 +69,33 @@ impl RangePack {
         self.restart(block);
         self.header_records = HEADER_RECORDS;
         self.words.append(std::iter::repeat_n([0; 4], BLOCK_WORDS))
+    }
+
+    fn clip_lists_index(&self, clip: ClipStack) -> Option<usize> {
+        if let Some((last, index)) = self.last_clip
+            && last == clip
+        {
+            return Some(index);
+        }
+        self.clips_at.get(&clip).copied()
+    }
+
+    pub(super) fn clip_lists(&self, clip: ClipStack) -> Option<&ClipLists> {
+        self.clip_lists_index(clip).map(|index| &self.clips[index])
+    }
+
+    pub(super) fn cached_clip_lists(&mut self, clip: ClipStack) -> Option<&ClipLists> {
+        let index = self.clip_lists_index(clip)?;
+        self.last_clip = Some((clip, index));
+        Some(&self.clips[index])
+    }
+
+    pub(super) fn insert_clip_lists(&mut self, clip: ClipStack, lists: ClipLists) -> &ClipLists {
+        let index = self.clips.len();
+        self.clips.push(lists);
+        self.clips_at.extend([(clip, index)]);
+        self.last_clip = Some((clip, index));
+        &self.clips[index]
     }
 
     pub(super) fn header_record(
@@ -74,7 +125,9 @@ impl RangePack {
             instances: self.instances.clone(),
             outline_at: HashMap::with_hasher(hasher),
             axis_rrect_at: HashMap::with_hasher(hasher),
+            clips: Vec::new(),
             clips_at: HashMap::with_hasher(hasher),
+            last_clip: None,
             filtered_clips_at: HashMap::with_hasher(hasher),
             empty_outlines_at: None,
             placement_at: self.placement_at.clone(),
@@ -83,11 +136,27 @@ impl RangePack {
         })
     }
 
+    fn padding(&self) -> usize {
+        self.instances_block() * BLOCK_WORDS - self.words.end()
+    }
+
     pub(super) fn body(&self) -> impl Iterator<Item = Words> {
         self.image().skip(BLOCK_WORDS)
     }
 
     pub(super) fn body_eq(&self, other: &Self) -> bool {
+        let self_words = self.words.as_slice();
+        let other_words = other.words.as_slice();
+        if self_words.len() == other_words.len()
+            && self_words.len() >= BLOCK_WORDS
+            && self.padding() == other.padding()
+            && self.instances.len() == other.instances.len()
+        {
+            let self_instances: &[Words] = bytemuck::cast_slice(&self.instances);
+            let other_instances: &[Words] = bytemuck::cast_slice(&other.instances);
+            return self_words[BLOCK_WORDS..] == other_words[BLOCK_WORDS..]
+                && self_instances == other_instances;
+        }
         self.body().eq(other.body())
     }
 
@@ -105,21 +174,31 @@ impl RangePack {
     }
 
     pub(super) fn image(&self) -> impl Iterator<Item = Words> {
-        let padding = self.instances_block() * BLOCK_WORDS - self.words.end();
         (self.words.as_slice().iter().copied())
-            .chain(std::iter::repeat_n([0; 4], padding))
+            .chain(std::iter::repeat_n([0; 4], self.padding()))
             .chain(bytemuck::cast_slice(&self.instances).iter().copied())
+    }
+
+    pub(super) fn stage(
+        &self,
+        staged: &mut StagedBytes,
+        writes: &mut Vec<SpaceWrite>,
+    ) -> Result<(), GpuDrawError> {
+        let bytes = staged.append_word_slices(
+            self.words.as_slice(),
+            self.padding(),
+            bytemuck::cast_slice(&self.instances),
+        )?;
+        push_space_write(writes, self.words.at(), bytes)
     }
 }
 
-pub(super) fn stage_words(
-    staged: &mut StagedBytes,
+fn push_space_write(
     writes: &mut Vec<SpaceWrite>,
     at: usize,
-    words: impl IntoIterator<Item = Words>,
+    bytes: Range<usize>,
 ) -> Result<(), GpuDrawError> {
     let out_of_range = GpuDrawError::range(CountedValue::BufferBytes);
-    let bytes = staged.append_words(words)?;
     let Some(size) = NonZeroU64::new(u64::try_from(bytes.len()).map_err(&out_of_range)?) else {
         return Ok(());
     };
@@ -129,6 +208,16 @@ pub(super) fn stage_words(
         size,
     });
     Ok(())
+}
+
+pub(super) fn stage_words(
+    staged: &mut StagedBytes,
+    writes: &mut Vec<SpaceWrite>,
+    at: usize,
+    words: impl IntoIterator<Item = Words>,
+) -> Result<(), GpuDrawError> {
+    let bytes = staged.append_words(words)?;
+    push_space_write(writes, at, bytes)
 }
 
 #[cfg(test)]

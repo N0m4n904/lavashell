@@ -10,11 +10,15 @@ use unsubmitted::UnsubmittedChanges;
 
 mod consolidation;
 mod pages;
+mod residents;
 mod sizing;
 mod unsubmitted;
 mod working_set;
 
+pub use residents::ResidentHandle;
+
 use pages::{Cell, FormatPages};
+use residents::{ResidentEntry, ResidentMask, UseOrder, UsedCell};
 use sizing::page_bytes;
 
 const SIDE_HOLDING_MANY_GLYPHS: u32 = 512;
@@ -83,48 +87,11 @@ pub struct GlyphAtlas {
     slots: HashMap<AtlasMaskKey, usize, FastHashBuilder>,
     residents: Vec<Option<ResidentEntry>>,
     free_residents: Vec<usize>,
+    next_resident_version: u64,
     by_last_use: HashMap<AtlasFormat, BTreeMap<UseOrder, UsedCell>>,
     consolidated_side: HashMap<AtlasFormat, u32>,
     kept_pages: HashMap<AtlasFormat, Vec<bool>>,
     unsubmitted: UnsubmittedChanges,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-struct UseOrder {
-    last_used: u64,
-    page: usize,
-    top: u32,
-    left: u32,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct UsedCell {
-    resident: usize,
-    room: [u32; 2],
-}
-
-#[derive(Clone, Debug)]
-struct ResidentEntry {
-    key: AtlasMaskKey,
-    mask: ResidentMask,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct ResidentMask {
-    slot: AtlasSlot,
-    room: [u32; 2],
-    last_used: u64,
-}
-
-impl ResidentMask {
-    const fn use_order(&self) -> UseOrder {
-        UseOrder {
-            last_used: self.last_used,
-            page: self.slot.page,
-            top: self.slot.top,
-            left: self.slot.left,
-        }
-    }
 }
 
 impl AtlasFormat {
@@ -167,6 +134,7 @@ impl GlyphAtlas {
             slots: HashMap::with_hasher(FastHashBuilder::new()),
             residents: Vec::new(),
             free_residents: Vec::new(),
+            next_resident_version: 0,
             by_last_use: HashMap::new(),
             consolidated_side: HashMap::new(),
             kept_pages: HashMap::new(),
@@ -253,18 +221,6 @@ impl GlyphAtlas {
 
     pub fn resident(&mut self, key: &GlyphMaskKey) -> Option<AtlasSlot> {
         self.resident_mask(&AtlasMaskKey::Glyph(*key))
-    }
-
-    pub fn resident_mask(&mut self, key: &AtlasMaskKey) -> Option<AtlasSlot> {
-        let drawing = self.frames.drawing();
-        let resident_index = *self.slots.get(key)?;
-        let entry = self.residents.get_mut(resident_index)?.as_mut()?;
-        if entry.mask.last_used != drawing {
-            self.unsubmitted
-                .record_touch(resident_index, entry.mask.last_used);
-            entry.mask.last_used = drawing;
-        }
-        Some(entry.mask.slot)
     }
 
     pub fn place(
@@ -386,8 +342,11 @@ impl GlyphAtlas {
             last_used: self.frames.drawing(),
         };
         let resident_index = self.allocate_resident_index();
+        let version = self.next_resident_version;
+        self.next_resident_version += 1;
         self.residents[resident_index] = Some(ResidentEntry {
             key: key.clone(),
+            version,
             mask: resident,
         });
         self.by_last_use.entry(format).or_default().extend([(
@@ -446,7 +405,7 @@ impl GlyphAtlas {
         assert_eq!(self.slots.remove(&entry.key), Some(resident_index));
         let resident = entry.mask;
         self.unsubmitted
-            .record_eviction(entry.key, resident_index, resident);
+            .record_eviction(entry.key, resident_index, entry.version, resident);
         Some(Cell {
             page: resident.slot.page,
             page_side: resident.slot.page_side,

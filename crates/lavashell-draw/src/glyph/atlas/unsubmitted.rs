@@ -4,10 +4,17 @@ use crate::fast_hash::FastHashBuilder;
 use crate::glyph::AtlasMaskKey;
 use std::collections::HashMap;
 
+#[derive(Clone, Copy, Debug)]
+struct EvictedResident {
+    index: usize,
+    version: u64,
+    mask: ResidentMask,
+}
+
 #[derive(Debug, Default)]
 pub(super) struct UnsubmittedChanges {
     touches: Vec<(usize, u64)>,
-    slots: HashMap<AtlasMaskKey, Option<(usize, ResidentMask)>, FastHashBuilder>,
+    slots: HashMap<AtlasMaskKey, Option<EvictedResident>, FastHashBuilder>,
     freed_on_commit: Vec<usize>,
     pages: HashMap<AtlasFormat, Option<FormatPages>>,
 }
@@ -40,11 +47,19 @@ impl UnsubmittedChanges {
         &mut self,
         key: AtlasMaskKey,
         resident_index: usize,
+        version: u64,
         previous: ResidentMask,
     ) {
         self.freed_on_commit.push(resident_index);
         if !self.slots.contains_key(&key) {
-            self.slots.extend([(key, Some((resident_index, previous)))]);
+            self.slots.extend([(
+                key,
+                Some(EvictedResident {
+                    index: resident_index,
+                    version,
+                    mask: previous,
+                }),
+            )]);
         }
     }
 
@@ -104,20 +119,21 @@ impl GlyphAtlas {
                 }
                 self.free_residents.push(changed_index);
             }
-            if let Some((before_index, before_mask)) = before {
+            if let Some(evicted) = before {
                 let used = UsedCell {
-                    resident: before_index,
-                    room: before_mask.room,
+                    resident: evicted.index,
+                    room: evicted.mask.room,
                 };
                 self.by_last_use
-                    .entry(before_mask.slot.format)
+                    .entry(evicted.mask.slot.format)
                     .or_default()
-                    .extend([(before_mask.use_order(), used)]);
-                self.residents[before_index] = Some(ResidentEntry {
+                    .extend([(evicted.mask.use_order(), used)]);
+                self.residents[evicted.index] = Some(ResidentEntry {
                     key: key.clone(),
-                    mask: before_mask,
+                    version: evicted.version,
+                    mask: evicted.mask,
                 });
-                self.slots.extend([(key, before_index)]);
+                self.slots.extend([(key, evicted.index)]);
             }
         }
         self.unsubmitted.freed_on_commit.clear();

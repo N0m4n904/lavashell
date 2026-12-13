@@ -4,23 +4,16 @@ use crate::frame_inputs::{ExternalSamplingKey, SampledExternal};
 use crate::uploaded_images::ImageUse;
 use lavashell_draw::{
     AtlasMaskKey, AtlasSlot, ClipStack, ExternalImageId, ExternalToneMap, ImageHandle, ImageSource,
-    OutlineClip, RoundedRectShape, SampledTransfer, ShapeId,
+    OutlineClip, ResidentHandle, RoundedRectShape, SampledTransfer, ShapeId,
 };
 
 #[derive(Clone, Debug, PartialEq)]
 pub(super) enum LeafInput<Sampling> {
-    Shape {
-        id: ShapeId,
-        shape: Box<RoundedRectShape>,
+    ResidentMask {
+        handle: ResidentHandle,
+        slot: AtlasSlot,
     },
-    OutlineClips {
-        clip: ClipStack,
-        clips: Vec<OutlineClip>,
-    },
-    Mask {
-        key: AtlasMaskKey,
-        slot: Option<AtlasSlot>,
-    },
+    MissingMask(AtlasMaskKey),
     Image {
         source: ImageSource,
         used: ImageUse,
@@ -33,45 +26,30 @@ pub(super) enum LeafInput<Sampling> {
     },
 }
 
-impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
+impl<'frame, Sampling: ExternalSamplingKey> Packing<'frame, Sampling> {
     fn read(&mut self, input: LeafInput<Sampling>) {
         if let RangeId::Leaf(_) = self.target {
             self.inputs.push(input);
         }
     }
 
-    pub(super) fn record_shape(&mut self, id: ShapeId) {
-        let shape = *self.shapes.shape(id);
-        self.read(LeafInput::Shape {
-            id,
-            shape: Box::new(shape),
-        });
+    pub(super) fn shape(&self, id: ShapeId) -> RoundedRectShape {
+        *self.shapes.shape(id)
     }
 
-    pub(super) fn shape(&mut self, id: ShapeId) -> RoundedRectShape {
-        let shape = *self.shapes.shape(id);
-        self.read(LeafInput::Shape {
-            id,
-            shape: Box::new(shape),
-        });
-        shape
-    }
-
-    pub(super) fn clips_of(&mut self, clip: ClipStack) -> Vec<OutlineClip> {
-        let clips = self.shapes.outline_clips(clip).to_vec();
-        self.read(LeafInput::OutlineClips {
-            clip,
-            clips: clips.clone(),
-        });
-        clips
+    pub(super) fn clips_of(&self, clip: ClipStack) -> &'frame [OutlineClip] {
+        self.shapes.outline_clips(clip)
     }
 
     pub(super) fn read_mask(&mut self, key: AtlasMaskKey) {
         if !matches!(self.target, RangeId::Leaf(_)) {
             return;
         }
-        let slot = self.atlas.resident_mask(&key);
-        self.read(LeafInput::Mask { key, slot });
+        let input = match self.atlas.resident_mask_handle(&key) {
+            Some((handle, slot)) => LeafInput::ResidentMask { handle, slot },
+            None => LeafInput::MissingMask(key),
+        };
+        self.read(input);
     }
 
     pub(super) fn read_image(&mut self, source: &ImageSource, used: ImageUse) {
@@ -98,11 +76,10 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
 
     fn still_reads(&mut self, input: &LeafInput<Sampling>) -> bool {
         match input {
-            LeafInput::Shape { id, shape } => self.shapes.shape(*id) == &**shape,
-            LeafInput::OutlineClips { clip, clips } => {
-                self.shapes.outline_clips(*clip) == clips.as_slice()
+            LeafInput::ResidentMask { handle, slot } => {
+                self.atlas.touch_resident(*handle) == Some(*slot)
             }
-            LeafInput::Mask { key, slot } => self.atlas.resident_mask(key) == *slot,
+            LeafInput::MissingMask(key) => self.atlas.resident_mask(key).is_none(),
             LeafInput::Image { source, used } => {
                 decoded_handle(source).is_some_and(|handle| *handle == used.handle)
             }
@@ -128,9 +105,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             match input {
                 LeafInput::Image { used, .. } => self.data.image_uses.push(used.clone()),
                 LeafInput::Bound { image, .. } => self.data.external_uses.push(image.clone()),
-                LeafInput::Shape { .. }
-                | LeafInput::OutlineClips { .. }
-                | LeafInput::Mask { .. } => {}
+                LeafInput::ResidentMask { .. } | LeafInput::MissingMask(_) => {}
             }
         }
     }

@@ -18,7 +18,8 @@ use std::sync::Arc;
 fn fill_of(radii: CornerRadii, transform: AffineTransform) -> Result<OutlineFill, GpuDrawError> {
     let rect = PixelRect::from_edges(10.25, 20.5, 130.75, 96.125)?;
     let shape = RoundedRectShape::new(RoundedRect::new(rect, radii), transform)?;
-    Ok(OutlineRecords::of(&shape)?.fill())
+    let outline = ConvexOutline::of(&shape);
+    Ok(OutlineLayout::of(&shape, &outline)?.fill())
 }
 
 fn sharp() -> Result<CornerRadii, DrawError> {
@@ -58,16 +59,10 @@ fn a_rotated_sharp_rect_keeps_its_rounded_outline() -> Result<(), GpuDrawError> 
 
 #[test]
 fn a_single_band_short_of_the_bounds_keeps_the_rounded_outline() {
-    let records = OutlineRecords {
-        header: CountedRecordHeader {
-            bounds: [0.0, 0.0, 8.0, 8.0],
-            count: [0, 1, 0, 0],
-        },
-        pieces: Vec::new(),
-        bands: vec![[0.0, 0.5, 8.0, 8.0]],
-        inscribed_bands: [None, None],
-    };
-    assert_eq!(records.fill(), OutlineFill::Rounded);
+    assert_eq!(
+        outline_fill([0.0, 0.0, 8.0, 8.0], &[[0.0, 0.5, 8.0, 8.0]]),
+        OutlineFill::Rounded
+    );
 }
 
 fn solid() -> Paint {

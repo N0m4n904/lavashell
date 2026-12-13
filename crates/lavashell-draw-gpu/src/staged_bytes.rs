@@ -87,6 +87,8 @@ impl StagedTexels {
     }
 }
 
+const U64S_PER_WORD: usize = size_of::<Words>() / size_of::<u64>();
+
 impl StagedBytes {
     pub(crate) const fn new() -> Self {
         Self {
@@ -114,22 +116,85 @@ impl StagedBytes {
         &mut self,
         words: impl IntoIterator<Item = Words>,
     ) -> Result<Range<usize>, GpuDrawError> {
-        let mut words = words.into_iter().peekable();
-        if words.peek().is_none() {
+        let mut words = words.into_iter();
+        let Some(first) = words.next() else {
+            return Ok(self.len..self.len);
+        };
+        let start = self.align_for_words()?;
+        let (lower, _) = words.size_hint();
+        let additional = lower.saturating_add(1).saturating_mul(U64S_PER_WORD);
+        self.storage.reserve(additional);
+        let storage = &mut self.storage;
+        let first_pair: [u64; U64S_PER_WORD] = bytemuck::cast(first);
+        storage.extend_from_slice(&first_pair);
+        words.for_each(|word| {
+            let pair: [u64; U64S_PER_WORD] = bytemuck::cast(word);
+            storage.extend_from_slice(&pair);
+        });
+        self.len = storage.len() * size_of::<u64>();
+        Ok(start..self.len)
+    }
+
+    pub(crate) fn append_word_slices(
+        &mut self,
+        prefix: &[Words],
+        zero_words: usize,
+        suffix: &[Words],
+    ) -> Result<Range<usize>, GpuDrawError> {
+        let overflow = || GpuDrawError::TooLarge {
+            value: CountedValue::BufferBytes,
+        };
+        let total_words = prefix
+            .len()
+            .checked_add(zero_words)
+            .and_then(|count| count.checked_add(suffix.len()))
+            .ok_or_else(overflow)?;
+        if total_words == 0 {
             return Ok(self.len..self.len);
         }
+        let total_u64s = total_words
+            .checked_mul(U64S_PER_WORD)
+            .ok_or_else(overflow)?;
+        let total_bytes = total_words
+            .checked_mul(size_of::<Words>())
+            .ok_or_else(overflow)?;
+        let start = self.align_for_words()?;
+        let end = start.checked_add(total_bytes).ok_or_else(overflow)?;
+        self.storage.reserve(total_u64s);
+        self.push_word_slice(prefix);
+        if zero_words > 0 {
+            self.storage
+                .resize(self.storage.len() + zero_words * U64S_PER_WORD, 0);
+            self.len = self.storage.len() * size_of::<u64>();
+        }
+        self.push_word_slice(suffix);
+        debug_assert_eq!(self.len, end);
+        Ok(start..end)
+    }
+
+    fn align_for_words(&mut self) -> Result<usize, GpuDrawError> {
         let start = (self.len.checked_next_multiple_of(size_of::<Words>())).ok_or(
             GpuDrawError::TooLarge {
                 value: CountedValue::BufferBytes,
             },
         )?;
         self.extend_to(start);
-        for word in words {
-            let at = self.len;
-            self.occupy(at..at + size_of::<Words>())
-                .copy_from_slice(bytemuck::bytes_of(&word));
+        Ok(start)
+    }
+
+    fn push_word_slice(&mut self, words: &[Words]) {
+        if words.is_empty() {
+            return;
         }
-        Ok(start..self.len)
+        if let Ok(packed) = bytemuck::try_cast_slice::<Words, u64>(words) {
+            self.storage.extend_from_slice(packed);
+            self.len = self.storage.len() * size_of::<u64>();
+        } else {
+            let start = self.len;
+            let end = start + size_of_val(words);
+            self.occupy(start..end)
+                .copy_from_slice(bytemuck::cast_slice(words));
+        }
     }
 
     pub(crate) fn stage_texels(

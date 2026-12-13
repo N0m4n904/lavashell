@@ -139,7 +139,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         }
         let instances = order_pieces(
             &mut self.data.order,
-            vec![(piece.range, piece.instances.clone())],
+            [(piece.range, piece.instances.clone())],
         )?;
         Ok(Some(GeometryRun::Draw(DrawRun {
             shading,
