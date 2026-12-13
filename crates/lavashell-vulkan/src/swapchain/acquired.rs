@@ -32,10 +32,10 @@ pub struct FinishedDrawing {
 }
 
 pub(super) struct FrameInFlight {
-    pub(super) completion: Arc<Submission>,
+    pub(super) completion: Option<Arc<Submission>>,
     pub(super) presented: Fence,
     pub(super) semaphores: FrameSemaphores,
-    pub(super) _drawing: Option<Submitted>,
+    pub(super) drawing: Option<Submitted>,
 }
 
 impl FrameSemaphores {
@@ -146,8 +146,19 @@ impl Recorded {
 }
 
 impl FrameInFlight {
-    pub(super) fn status(&self) -> Result<Status, Error> {
-        if self.completion.status()? == Status::Complete
+    pub(super) fn release_completed_drawing(&mut self) -> Result<Status, Error> {
+        if let Some(completion) = &self.completion {
+            if completion.status()? == Status::Pending {
+                return Ok(Status::Pending);
+            }
+            self.completion = None;
+            self.drawing = None;
+        }
+        Ok(Status::Complete)
+    }
+
+    pub(super) fn status(&mut self) -> Result<Status, Error> {
+        if self.release_completed_drawing()? == Status::Complete
             && self.presented.status()? == Status::Complete
         {
             Ok(Status::Complete)

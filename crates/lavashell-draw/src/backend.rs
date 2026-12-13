@@ -67,6 +67,10 @@ pub trait SurfaceBackend<Target, SurfaceFormat>: CanvasBackend<Target> {
     fn surface_encoding(&self, format: SurfaceFormat) -> Option<OutputColorSpace>;
 
     fn surface_history(&self, surface: &SurfaceKey) -> SurfaceHistory;
+
+    fn max_frames_in_flight(&self) -> Option<usize> {
+        None
+    }
 }
 
 pub type BackendFactory<Backend> =

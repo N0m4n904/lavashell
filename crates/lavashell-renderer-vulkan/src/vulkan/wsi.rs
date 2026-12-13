@@ -7,8 +7,8 @@ use lavashell_draw::{DrawError, SurfaceHistory, narrow_f64_to_f32};
 use lavashell_ids::SurfaceKey;
 use lavashell_platform::{FrameOutcome, PresentationFeedback, SurfaceAlpha, SurfaceContents};
 use lavashell_vulkan::{
-    Chromaticity, Device, ExtensionSet, MasteringDisplay, Submission, Swapchain, SwapchainRequest,
-    Window,
+    Chromaticity, Device, ExtensionSet, MasteringDisplay, Status, Submission, Swapchain,
+    SwapchainRequest, Window,
 };
 use std::collections::VecDeque;
 use std::mem;
@@ -29,6 +29,12 @@ use present::{PendingPresentations, PresentationPolicy};
 pub(crate) enum DrawnFrame<T> {
     Skipped(SkippedFrame),
     Drawn { outcome: FrameOutcome, painted: T },
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FrameSlot {
+    Ready,
+    Busy,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -127,7 +133,7 @@ impl SurfaceTarget {
     }
 
     pub(super) fn finish_frames(&mut self) -> Result<(), Error> {
-        (self.chain.as_mut()).map_or(Ok(()), |chain| chain.wait_until_in_flight(0))
+        (self.chain.as_mut()).map_or(Ok(()), Chain::finish_frames)
     }
 
     pub fn contents(
@@ -248,14 +254,22 @@ impl SurfaceTarget {
 }
 
 impl Chain {
-    fn wait_for_frame_slot(&mut self) -> Result<(), Error> {
-        self.wait_until_in_flight(self.depth.saturating_sub(1))
+    fn frame_slot(&mut self, backend_limit: Option<usize>) -> Result<FrameSlot, Error> {
+        while let Some(oldest) = self.frames.front()
+            && oldest.status().map_err(Error::WaitFrame)? == Status::Complete
+        {
+            let _completed = self.frames.pop_front();
+        }
+        let limit = frame_slot_limit(self.depth, backend_limit);
+        if self.frames.len() < limit {
+            Ok(FrameSlot::Ready)
+        } else {
+            Ok(FrameSlot::Busy)
+        }
     }
 
-    fn wait_until_in_flight(&mut self, limit: usize) -> Result<(), Error> {
-        while self.frames.len() > limit
-            && let Some(oldest) = self.frames.pop_front()
-        {
+    fn finish_frames(&mut self) -> Result<(), Error> {
+        while let Some(oldest) = self.frames.pop_front() {
             oldest.wait().map_err(Error::WaitFrame)?;
         }
         Ok(())
@@ -296,6 +310,10 @@ impl Chain {
             .presentations
             .match_timings(&timings, self.refresh_cycle))
     }
+}
+
+fn frame_slot_limit(depth: usize, backend_limit: Option<usize>) -> usize {
+    backend_limit.map_or(depth, |max| depth.min(max)).max(1)
 }
 
 fn image_count(capabilities: &vk::SurfaceCapabilitiesKHR) -> u32 {
@@ -386,6 +404,16 @@ mod tests {
     #[test]
     fn a_swapchain_keeps_to_the_maximum_of_the_surface() {
         assert_eq!(image_count(&capabilities(3, 3)), 3);
+    }
+
+    #[test]
+    fn the_in_flight_limit_is_bounded_by_both_swapchain_depth_and_backend_slots() {
+        assert_eq!(frame_slot_limit(1, Some(2)), 1);
+        assert_eq!(frame_slot_limit(2, Some(2)), 2);
+        assert_eq!(frame_slot_limit(3, Some(2)), 2);
+        assert_eq!(frame_slot_limit(4, Some(2)), 2);
+        assert_eq!(frame_slot_limit(3, None), 3);
+        assert_eq!(frame_slot_limit(0, Some(2)), 1);
     }
 
     #[test]

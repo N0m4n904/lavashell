@@ -2,7 +2,7 @@
 use crate::Error;
 use crate::test_error::TestError;
 use crate::test_presenting::{drawing_renderer, presenting_backend};
-use crate::vulkan::wsi::{DrawnFrame, SurfaceTarget};
+use crate::vulkan::wsi::{DrawnFrame, FrameSlot, SurfaceTarget};
 use crate::vulkan::{HeadlessPresentation, PresentTarget, PresentingBackend, VulkanRenderer};
 use ash::vk;
 use lavashell_core::prelude::PixelSize;
@@ -76,6 +76,35 @@ fn a_device_finishes_its_first_drawn_frame_before_the_draw_returns_and_pipelines
     assert_eq!(second, FrameOutcome::Shown);
     assert_eq!(frames_in_flight(&target), 1);
     assert!(!gpu.lost_after_a_finished_frame());
+    Ok(())
+}
+
+#[test]
+fn checking_for_a_frame_slot_drains_completed_frames_without_blocking() -> Result<(), TestError> {
+    let mut gpu = drawing_renderer(&HeadlessPresentation::with_surfaces())?;
+    let mut target = gpu.surface_target(Arc::new(HeadlessWindow), SurfaceAlpha::Opaque)?;
+    let mut backend = presenting_backend(&gpu)?;
+    assert_eq!(
+        draw_empty_frame(&mut gpu, &mut target, backend.as_mut())?,
+        FrameOutcome::Shown
+    );
+    assert_eq!(
+        draw_empty_frame(&mut gpu, &mut target, backend.as_mut())?,
+        FrameOutcome::Shown
+    );
+    let chain = target
+        .chain
+        .as_mut()
+        .ok_or(TestError::Missing("active swapchain"))?;
+    assert_eq!(chain.frames.len(), 1);
+    if let Some(oldest) = chain.frames.front() {
+        oldest.wait()?;
+    }
+    assert_eq!(
+        chain.frame_slot(backend.max_frames_in_flight())?,
+        FrameSlot::Ready
+    );
+    assert!(chain.frames.is_empty());
     Ok(())
 }
 

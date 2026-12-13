@@ -95,10 +95,6 @@ impl<C: SurfaceControl, B: Backend> Reports<C, B> {
     pub fn attach(&self, attachment: SurfaceAttachment<C, B::Surface>) {
         let _stopped_renderer_ends_the_run = self.renderer.push(attachment);
     }
-
-    pub fn run_on_streams(&self, task: StreamTask<B::Streams>) {
-        let _stopped_renderer_ends_the_run = self.streams.push(task);
-    }
 }
 
 pub enum SurfaceAttachment<C: SurfaceControl, W> {

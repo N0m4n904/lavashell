@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::extent::ExtentChange;
-use super::{Chain, DrawnFrame, FrameOutcome, PresentationTime, SkippedFrame, SurfaceTarget};
+use super::{
+    Chain, DrawnFrame, FrameOutcome, FrameSlot, PresentationTime, SkippedFrame, SurfaceTarget,
+};
 use crate::Error;
 use ash::vk;
 use lavashell_core::frame::FrameTime;
@@ -77,7 +79,10 @@ impl SurfaceTarget {
             presentation_time,
             tracked_frame,
         } = schedule;
-        chain.wait_for_frame_slot()?;
+        if chain.frame_slot(backend.max_frames_in_flight())? == FrameSlot::Busy {
+            self.collect_feedback(chain);
+            return Ok(DrawnFrame::Skipped(SkippedFrame::ImageNotReady));
+        }
         let acquired = match chain.swapchain.acquire().map_err(Error::Acquire)? {
             Acquisition::Image(acquired) => acquired,
             Acquisition::NotReady => {

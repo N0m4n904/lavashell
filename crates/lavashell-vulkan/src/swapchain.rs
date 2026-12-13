@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod acquired;
+mod display_timing;
 mod request;
 
 use crate::sync::Fence;
@@ -11,12 +12,12 @@ pub(crate) use acquired::PRESENTABLE;
 pub use acquired::{AcquiredImage, FinishedDrawing};
 use acquired::{FrameInFlight, FrameSemaphores};
 use ash::vk;
+pub use display_timing::{PastPresentationTiming, PresentTiming};
 use lavashell_enum_values::FlagSet;
 pub use request::{SwapchainProperty, SwapchainRequest};
 use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::sync::Arc;
-use std::time::Duration;
 
 pub(crate) struct SwapchainHandle {
     raw: vk::SwapchainKHR,
@@ -56,18 +57,6 @@ pub enum Acquisition {
 pub enum Presented {
     Shown(Fit),
     OutOfDate,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PresentTiming {
-    pub present_id: u32,
-    pub desired_present_time: Option<Duration>,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct PastPresentationTiming {
-    pub present_id: u32,
-    pub actual_present_time: Duration,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -177,6 +166,7 @@ impl Swapchain {
 
     pub fn acquire(&mut self) -> Result<Acquisition, Error> {
         self.release_acquired()?;
+        self.release_completed_drawings()?;
         let semaphores = self.unused_semaphores()?;
         let owner = &self.owner;
         let fence = Fence::new(&owner.device)?;
@@ -234,6 +224,7 @@ impl Swapchain {
             return Err(Error::ForeignObject);
         }
         self.release_acquired()?;
+        self.release_completed_drawings()?;
         let device = &self.owner.device;
         let times = match timing {
             Some(PresentTiming {
@@ -281,10 +272,10 @@ impl Swapchain {
         match classify_present(presented) {
             PresentOutcome::Queued(outcome) => {
                 self.frames.push_back(FrameInFlight {
-                    completion: completion.clone(),
+                    completion: Some(completion.clone()),
                     presented: fence,
                     semaphores: image.semaphores.clone(),
-                    _drawing: drawing,
+                    drawing,
                 });
                 outcome.map(|outcome| (outcome, completion))
             }
@@ -306,97 +297,26 @@ impl Swapchain {
         }
     }
 
-    #[must_use]
-    pub fn supports_display_timing(&self) -> bool {
-        self.owner.display_timing.is_some()
-    }
-
-    pub fn refresh_cycle_duration(&mut self) -> Result<Option<Duration>, Error> {
-        let Some(display_timing) = &self.owner.display_timing else {
-            return Ok(None);
-        };
-        // SAFETY: The swapchain is live, borrowed exclusively via `&mut self` (satisfying Vulkan external
-        // synchronization on `swapchain`), and its device has VK_GOOGLE_display_timing enabled, as checked when
-        // creating `display_timing`. ash 0.38 offers vkGetRefreshCycleDurationGOOGLE only as an unsafe function.
-        let properties = unsafe { display_timing.get_refresh_cycle_duration(self.owner.raw) };
-        let properties = self
-            .owner
-            .device
-            .observe_result(properties)
-            .map_err(Error::RefreshCycleDuration)?;
-        Ok((properties.refresh_duration != 0)
-            .then(|| Duration::from_nanos(properties.refresh_duration)))
-    }
-
-    pub fn take_past_presentation_timings(&mut self) -> Result<Vec<PastPresentationTiming>, Error> {
-        let Some(display_timing) = &self.owner.display_timing else {
-            return Ok(Vec::new());
-        };
-        let get_past = display_timing.fp().get_past_presentation_timing_google;
-        let device = display_timing.device();
-        let swapchain = self.owner.raw;
-        let mut collected = Vec::new();
-        let mut buffer = Vec::new();
-        loop {
-            let mut count = 0_u32;
-            // SAFETY: The swapchain is live, borrowed exclusively via `&mut self` (satisfying Vulkan external
-            // synchronization on `swapchain`), and its device has VK_GOOGLE_display_timing enabled, as checked when
-            // creating `display_timing`. Passing a null array queries the count of available records; ash 0.38's
-            // wrapper overwrites partial results on VK_INCOMPLETE, so the raw function pointer is called directly.
-            let status =
-                unsafe { get_past(device, swapchain, &raw mut count, std::ptr::null_mut()) };
-            self.owner.device.note_status(status);
-            match status {
-                vk::Result::SUCCESS => {}
-                vk::Result::ERROR_OUT_OF_DATE_KHR => return Ok(collected),
-                error => return Err(Error::PastPresentationTimings(error)),
-            }
-            let Ok(expected) = usize::try_from(count) else {
-                return Err(Error::PastPresentationTimings(vk::Result::ERROR_UNKNOWN));
-            };
-            if expected == 0 {
-                return Ok(collected);
-            }
-            buffer.resize(expected, vk::PastPresentationTimingGOOGLE::default());
-            let mut written = count;
-            // SAFETY: The swapchain is live, borrowed exclusively via `&mut self`, and its device has
-            // VK_GOOGLE_display_timing enabled. `buffer` holds `written` initialized elements, so the driver writes
-            // at most `written` entries and updates `written` with the count written.
-            let status =
-                unsafe { get_past(device, swapchain, &raw mut written, buffer.as_mut_ptr()) };
-            self.owner.device.note_status(status);
-            match status {
-                vk::Result::SUCCESS | vk::Result::INCOMPLETE => {
-                    let written = usize::try_from(written)
-                        .unwrap_or(buffer.len())
-                        .min(buffer.len());
-                    collected.extend(buffer.drain(..written).map(|timing| {
-                        PastPresentationTiming {
-                            present_id: timing.present_id,
-                            actual_present_time: Duration::from_nanos(timing.actual_present_time),
-                        }
-                    }));
-                    if status == vk::Result::SUCCESS {
-                        return Ok(collected);
-                    }
-                }
-                vk::Result::ERROR_OUT_OF_DATE_KHR => return Ok(collected),
-                error => return Err(Error::PastPresentationTimings(error)),
-            }
-        }
-    }
-
     fn unused_semaphores(&mut self) -> Result<FrameSemaphores, Error> {
         if let Some(semaphores) = self.unused.pop() {
             return Ok(semaphores);
         }
-        let oldest = self.frames.front().map(FrameInFlight::status);
+        let oldest = self.frames.front_mut().map(FrameInFlight::status);
         if oldest.transpose()? == Some(Status::Complete)
             && let Some(oldest) = self.frames.pop_front()
         {
             return Ok(oldest.semaphores);
         }
         FrameSemaphores::new(&self.owner.device)
+    }
+
+    fn release_completed_drawings(&mut self) -> Result<(), Error> {
+        for frame in &mut self.frames {
+            if frame.release_completed_drawing()? == Status::Pending {
+                break;
+            }
+        }
+        Ok(())
     }
 
     fn release_acquired(&mut self) -> Result<(), Error> {
@@ -447,7 +367,8 @@ impl Drop for Swapchain {
     fn drop(&mut self) {
         for frame in &self.frames {
             let presented = frame.presented.wait();
-            if let Err(error) = frame.completion.wait().and(presented)
+            let completed = (frame.completion.as_deref()).map_or(Ok(()), Submission::wait);
+            if let Err(error) = completed.and(presented)
                 && !error.is_device_lost()
             {
                 log::error!("a Vulkan swapchain is destroyed before its frames finished: {error}");

@@ -168,4 +168,8 @@ impl SurfaceBackend<RenderTarget, vk::SurfaceFormatKHR> for CapturingBackend {
     fn surface_history(&self, surface: &SurfaceKey) -> SurfaceHistory {
         self.presenting.surface_history(surface)
     }
+
+    fn max_frames_in_flight(&self) -> Option<usize> {
+        self.presenting.max_frames_in_flight()
+    }
 }

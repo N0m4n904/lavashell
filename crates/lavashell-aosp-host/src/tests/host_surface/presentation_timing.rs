@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{HOST_ANIMATION_SPEED, configuration, display, host_with, reports};
-use crate::host::RunEnded;
+use crate::host::{RunEnded, run_on_streams};
 use crate::presentation_timing::PresentationTiming;
 use crate::tests::TestError;
 use crate::tests::simulated::AospHost;
@@ -97,5 +97,47 @@ fn a_host_presenting_at_display_frames_ignores_the_display_timing_of_the_device(
     let asked = asked_during_and_after_a_run(&display_timed(), true)?;
     assert_eq!(asked.during_the_run, Ok(PresentationTiming::AsSoonAsReady));
     assert_eq!(asked.after_the_run, Err(RunEnded));
+    Ok(())
+}
+
+#[test]
+fn run_on_streams_reports_run_ended_before_the_serve_closure_returns() -> Result<(), TestError> {
+    let host = timeline_timed()?;
+    let (tasks, queued) = mpsc::channel();
+    let streams = thread::spawn(move || run_stream_tasks(true, queued));
+    let (mut reports, _sent, _kept) = reports();
+    reports.streams =
+        Outlet::new(move |task| (tasks.send(task)).map_err(|mpsc::SendError(_unrun_task)| Closed));
+    let (requests, received) = mailbox();
+    let served = host.clone();
+    let (link_ended, await_link_end) = mpsc::sync_channel(1);
+    let (release_serve, await_release) = mpsc::sync_channel(1);
+    let run = thread::spawn(move || {
+        served.serve(|link| {
+            let result = link.serve(
+                PlatformLinks {
+                    reports,
+                    requests: received,
+                },
+                None,
+            );
+            assert_eq!(link_ended.send(()), Ok(()));
+            assert_eq!(await_release.recv(), Ok(()));
+            result
+        })
+    });
+    assert_eq!(
+        host.presentation_timing(),
+        Ok(PresentationTiming::AtFrameTimes)
+    );
+    drop(requests);
+    assert_eq!(await_link_end.recv(), Ok(()));
+    let during_awaiting_run_end = run_on_streams(&host, |streams, _painter| {
+        streams.supports_presentation_time()
+    });
+    assert_eq!(release_serve.send(()), Ok(()));
+    joined(run)??;
+    joined(streams)?;
+    assert_eq!(during_awaiting_run_end, Err(RunEnded));
     Ok(())
 }

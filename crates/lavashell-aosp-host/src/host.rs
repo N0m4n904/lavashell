@@ -17,6 +17,8 @@ pub(crate) mod screens;
 mod served_capabilities;
 pub(crate) mod served_screen;
 mod shown_pointer_icon;
+mod state;
+mod stream_route;
 mod surface_followers;
 mod surface_in_window;
 mod watches;
@@ -28,41 +30,38 @@ pub use pipes::PipeError;
 pub use screen::HostScreen;
 pub(crate) use screen::ScreenMessage;
 pub(crate) use screen_drags::{DragMessage, DragPipesMessage};
+pub(crate) use state::HostState;
 pub use watches::WatchError;
 
 use crate::display_frame_requests::DisplayFrameRequests;
 use crate::drawn_families::DrawnFamilies;
-use crate::input::{MotionEvent, TouchSeats};
+use crate::input::MotionEvent;
 use crate::key_input::KeyInput;
 use crate::native_api::NativeApi;
 use crate::native_window::{NativeWindow, Presentation};
 use crate::output::HostDisplay;
 use crate::presentation_timing::PresentationTiming;
-use crate::scroll_factors::ScrollFactors;
-use crate::settings::{HostConfiguration, apply_configuration, report_animation_speed};
+use crate::settings::{HostConfiguration, report_animation_speed};
 use crate::streams::AospStreams;
 use added_screens::AddedScreens;
-use clipboard::{ClipboardMessage, HostClipboard};
+use clipboard::ClipboardMessage;
 use frame_times::FrameTimes;
 use lavashell_actor::{Clock, Closed, SteppedClock, lock_ignoring_poison, lock_unpoisoned};
 use lavashell_core::platform::AnimationSpeed;
 use lavashell_core::surface::SurfaceId;
 use lavashell_draw_fonts::FontSource;
 use lavashell_platform::{
-    Capability, DisplayFrameTiming, InputRequest, InputSerials, OutputId, PlatformLinks,
-    PlatformRequest, Reports, StreamTask,
+    Capability, DisplayFrameTiming, OutputId, PlatformLinks, Reports, StreamTask,
 };
 use lavashell_renderer::Painter;
 use lavashell_renderer_vulkan::VulkanBackend;
 use lavashell_store::Store;
-use screen_drags::HostDrags;
-use screens::Screens;
 use served_capabilities::served_capabilities;
+use state::execute_messages;
 use std::collections::BTreeSet;
-use std::ops::ControlFlow;
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::Duration;
-use watches::HostWatches;
+use stream_route::StreamRoute;
 use window_timing::WindowTiming;
 
 pub type AospBackend<P> = VulkanBackend<<P as NativeApi>::Presentation, AospStreams<P>>;
@@ -95,7 +94,6 @@ pub(crate) enum HostMessage<P: NativeApi> {
     ConfigurationChanged(HostConfiguration),
     AnimationSpeedChanged(AnimationSpeed),
     Requests,
-    Streams(StreamTask<AospStreams<P>>),
     WatchesEnded,
     Clipboard(ClipboardMessage),
     Drag(OutputId, DragMessage),
@@ -108,9 +106,18 @@ struct HostStart<P: NativeApi> {
     animation_speed: AnimationSpeed,
 }
 
+struct EndStreams<P: NativeApi>(Arc<Channel<P>>);
+
+impl<P: NativeApi> Drop for EndStreams<P> {
+    fn drop(&mut self) {
+        self.0.streams.end();
+    }
+}
+
 pub struct HostLink<P: NativeApi> {
     start: HostStart<P>,
     channel: Arc<Channel<P>>,
+    end_streams: EndStreams<P>,
 }
 
 struct AwaitingRunEnd<P: NativeApi> {
@@ -150,13 +157,18 @@ impl<P: NativeApi> HostLink<P> {
         links: AospLinks<P>,
         display_frames: Option<DisplayFrameRequests>,
     ) -> Result<(), AospError> {
-        let Self { start, channel } = self;
+        let Self {
+            start,
+            channel,
+            end_streams,
+        } = self;
         let HostStart {
             messages,
             configuration,
             animation_speed,
         } = start;
         let PlatformLinks { reports, requests } = links;
+        channel.streams.connect(&reports.streams)?;
         let posted = channel.sender.clone();
         let presentation = channel.frames.presentation();
         let timing = WindowTiming {
@@ -183,6 +195,7 @@ impl<P: NativeApi> HostLink<P> {
             let _ended_platform_reads_nothing = wake.send(HostMessage::Requests);
         });
         let served = execute_messages(&messages, &requests, &reports, &mut state);
+        drop(end_streams);
         let awaiting = AwaitingRunEnd {
             messages,
             destroying: state.screens.into_destroying(),
@@ -193,171 +206,11 @@ impl<P: NativeApi> HostLink<P> {
     }
 }
 
-fn execute_messages<P: NativeApi>(
-    messages: &mpsc::Receiver<HostMessage<P>>,
-    requests: &lavashell_actor::Receiver<PlatformRequest>,
-    reports: &AospReports<P>,
-    state: &mut HostState<P>,
-) -> Result<(), AospError> {
-    for message in messages {
-        if state.handle(message, requests, reports)?.is_break() {
-            break;
-        }
-    }
-    Ok(())
-}
-
-pub(crate) struct HostState<P: NativeApi> {
-    pub(crate) screens: Screens<P>,
-    watches: HostWatches,
-    clipboard: HostClipboard,
-    drags: HostDrags,
-    touch_seats: TouchSeats,
-    input_serials: InputSerials,
-    scroll_factors: Option<ScrollFactors>,
-    drawn_families: Arc<DrawnFamilies>,
-}
-
-impl<P: NativeApi> HostState<P> {
-    pub(crate) fn new(
-        timing: WindowTiming,
-        added: AddedScreens,
-        drawn_families: Arc<DrawnFamilies>,
-        post: impl Fn(HostMessage<P>) + Send + Sync + 'static,
-    ) -> Self {
-        let post = Arc::new(post);
-        let clipboard_post = Arc::clone(&post);
-        let drag_post = Arc::clone(&post);
-        Self {
-            screens: Screens::new(timing, added),
-            watches: HostWatches::new(move || post(HostMessage::WatchesEnded)),
-            clipboard: HostClipboard::new(move |message| {
-                clipboard_post(HostMessage::Clipboard(message));
-            }),
-            drags: HostDrags::new(move |message| drag_post(HostMessage::DragPipes(message))),
-            touch_seats: TouchSeats::default(),
-            input_serials: InputSerials::default(),
-            scroll_factors: None,
-            drawn_families,
-        }
-    }
-
-    pub(crate) fn handle(
-        &mut self,
-        message: HostMessage<P>,
-        requests: &lavashell_actor::Receiver<PlatformRequest>,
-        reports: &AospReports<P>,
-    ) -> Result<ControlFlow<()>, AospError> {
-        match message {
-            HostMessage::Requests => return self.execute_arrived(requests, reports),
-            HostMessage::ScreensAdded => self.screens.admit_added(reports),
-            HostMessage::ScreenRemoved(output) => {
-                self.touch_seats.forget(output);
-                self.drags.forget(output)?;
-                self.screens.remove(output, reports)?;
-            }
-            HostMessage::Screen(output, message) => {
-                self.screens.on_output(output)?.handle(message, reports)?;
-            }
-            HostMessage::Motion(output, event) => {
-                let event = self.touch_seats.assign(output, event)?;
-                let serial = (self.input_serials.issue()).map_err(AospError::NumberInputSerial)?;
-                self.screens.on_output(output)?.report_motion(
-                    event,
-                    serial,
-                    self.scroll_factors,
-                    reports,
-                );
-            }
-            HostMessage::Key(output, input) => {
-                let screen = self.screens.on_output(output)?;
-                screen.report_key(input, &mut self.input_serials, reports)?;
-            }
-            HostMessage::TimelineFrame { clock, at } => {
-                clock.advance_to(at);
-                self.screens.frame_main(reports);
-            }
-            HostMessage::DisplayFrame { requested, timing } => {
-                self.screens.frame_requested(&requested, timing, reports);
-            }
-            HostMessage::Failed(error) => return Err(error),
-            HostMessage::ConfigurationChanged(configuration) => {
-                self.configure(configuration, reports);
-            }
-            HostMessage::AnimationSpeedChanged(animation_speed) => {
-                report_animation_speed(animation_speed, reports);
-            }
-            HostMessage::Streams(task) => reports.run_on_streams(task),
-            HostMessage::WatchesEnded => self.watches.join_ended_poller()?,
-            HostMessage::Clipboard(message) => self.clipboard.handle(message, reports)?,
-            HostMessage::Drag(output, message) => {
-                let shown = self.screens.on_output(output)?.input_target();
-                self.drags.handle(output, message, shown, reports)?;
-            }
-            HostMessage::DragPipes(message) => self.drags.handle_pipes(message, reports)?,
-        }
-        Ok(ControlFlow::Continue(()))
-    }
-
-    fn configure(&mut self, configuration: HostConfiguration, reports: &AospReports<P>) {
-        let reported = apply_configuration(configuration, &self.drawn_families, reports);
-        self.scroll_factors = ScrollFactors::updated(self.scroll_factors, reported);
-    }
-
-    fn execute_arrived(
-        &mut self,
-        requests: &lavashell_actor::Receiver<PlatformRequest>,
-        reports: &AospReports<P>,
-    ) -> Result<ControlFlow<()>, AospError> {
-        loop {
-            match requests.take_arrived() {
-                Ok(arrived) if arrived.is_empty() => return Ok(ControlFlow::Continue(())),
-                Ok(arrived) => {
-                    self.screens.admit_added(reports);
-                    for request in arrived {
-                        self.execute(request, reports)?;
-                    }
-                }
-                Err(Closed) => return Ok(ControlFlow::Break(())),
-            }
-        }
-    }
-
-    fn execute(
-        &mut self,
-        request: PlatformRequest,
-        reports: &AospReports<P>,
-    ) -> Result<(), AospError> {
-        match request {
-            PlatformRequest::Surface(request) => self.screens.execute(request, reports),
-            PlatformRequest::Watch(request) => Ok(self.watches.execute(request, reports)?),
-            PlatformRequest::Input(InputRequest::SetCursor(mouse, cursor)) => {
-                self.screens.show_cursor(mouse, cursor);
-                Ok(())
-            }
-            PlatformRequest::FrameDemand(surface, demand) => {
-                self.screens.report_frame_demand(surface, demand)
-            }
-            PlatformRequest::Clipboard(request) => Ok(self.clipboard.execute(request, reports)?),
-            PlatformRequest::TextInput(request) => {
-                self.screens.change_text_session(request, reports)
-            }
-            PlatformRequest::DragSource(request) => {
-                (self.drags).execute_source(request, &mut self.screens, reports)
-            }
-            PlatformRequest::DragTarget(request) => {
-                Ok(self.drags.execute_target(request, reports)?)
-            }
-            PlatformRequest::Accessibility(request) => self.screens.change_accessibility(request),
-            unsupported => Err(AospError::Unsupported(Box::new(unsupported))),
-        }
-    }
-}
-
 struct Served<P: NativeApi>(Arc<Channel<P>>);
 
 impl<P: NativeApi> Drop for Served<P> {
     fn drop(&mut self) {
+        self.0.streams.end();
         let awaiting = lock_ignoring_poison(&self.0.awaiting_run_end).take();
         if let Some(AwaitingRunEnd {
             messages,
@@ -378,6 +231,7 @@ struct Channel<P: NativeApi> {
     added: AddedScreens,
     unserved: Mutex<Option<HostStart<P>>>,
     awaiting_run_end: Mutex<Option<AwaitingRunEnd<P>>>,
+    streams: StreamRoute<StreamTask<AospStreams<P>>>,
     drawn_families: Arc<DrawnFamilies>,
 }
 
@@ -470,6 +324,7 @@ impl<P: NativeApi> AospHost<P> {
                 animation_speed,
             })),
             awaiting_run_end: Mutex::new(None),
+            streams: StreamRoute::default(),
             drawn_families: Arc::default(),
         }));
         let screen = HostScreen::new(main, host.clone());
@@ -480,9 +335,11 @@ impl<P: NativeApi> AospHost<P> {
         let start =
             (lock_unpoisoned(&self.0.unserved)?.take()).ok_or(AospHostError::HostAlreadyServed)?;
         let _awaiting_messages_end_on_drop = Served(Arc::clone(&self.0));
+        let end_streams = EndStreams(Arc::clone(&self.0));
         Ok(run(HostLink {
             start,
             channel: self.0,
+            end_streams,
         }))
     }
 
@@ -523,6 +380,6 @@ pub fn run_on_streams<P: NativeApi, T: Send + 'static>(
     let task: StreamTask<AospStreams<P>> = Box::new(move |streams, painter| {
         let _caller_left = reply.send(task(streams, painter));
     });
-    host.send(HostMessage::Streams(task));
+    host.0.streams.send(task).map_err(|Closed| RunEnded)?;
     result.recv().map_err(|mpsc::RecvError| RunEnded)
 }

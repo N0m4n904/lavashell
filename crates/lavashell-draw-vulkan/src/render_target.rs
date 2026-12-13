@@ -3,7 +3,7 @@ use crate::VulkanDrawBackend;
 use crate::draw::{DrawnFrame, SurfaceFrame};
 use crate::external_sampling::SampledBindings;
 use crate::frame_root::FrameRoot;
-use crate::frame_slots::FrameCompletion;
+use crate::frame_slots::{FRAMES_IN_FLIGHT, FrameCompletion};
 use crate::output_encode::{OutputImage, SurfaceOutput, surface_encoding};
 use crate::surface_state::{ResidentRootSpace, SurfaceState};
 use ash::vk;
@@ -32,6 +32,10 @@ impl SurfaceBackend<RenderTarget, vk::SurfaceFormatKHR> for VulkanDrawBackend {
             }
             Some(_) | None => SurfaceHistory::Empty,
         }
+    }
+
+    fn max_frames_in_flight(&self) -> Option<usize> {
+        Some(FRAMES_IN_FLIGHT)
     }
 }
 
