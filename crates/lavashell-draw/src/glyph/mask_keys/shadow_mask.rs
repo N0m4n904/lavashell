@@ -1,17 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::super::atlas::AtlasFormat;
-use super::super::coverage_byte;
 use super::{AtlasMaskKey, MaskPrecision, canonical_bits};
-use crate::DrawError;
-use crate::color::nearest_f16_bits;
 use crate::geometry::{PixelExtent, pixel_at_or_above, pixel_at_or_below};
 use crate::scalar::whole_number_at_or_below;
-use crate::shadow::{ShadowParameters, StraightColumn};
-use crate::{GlyphMask, GlyphMaskPixels};
-
-const MIN_CACHED_SHADOW_SIGMA: f64 = 4.0;
-const SIGMAS_PER_GRID_STEP: f64 = 12.0;
-const MAX_SHADOW_GRID_STEP: u32 = 8;
+use crate::shadow::ShadowParameters;
+use std::f64::consts::{E, TAU};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 enum ShadowGridAlignment {
@@ -52,11 +45,10 @@ impl ShadowGrid {
         device_x: [f64; 2],
         device_y: [f64; 2],
         device_reach: [f64; 2],
-        device_sigma: [f64; 2],
+        step: [u32; 2],
         max_side: u32,
     ) -> Option<Self> {
-        let step_x = grid_step(device_sigma[0]);
-        let step_y = grid_step(device_sigma[1]);
+        let [step_x, step_y] = step;
         let half_limit = max_side / 2;
         let half_cols = whole_number_at_or_below(
             ((0.5 * (device_x[1] - device_x[0]) + device_reach[0]) / f64::from(step_x)).ceil()
@@ -81,7 +73,7 @@ impl ShadowGrid {
             return None;
         }
         Some(Self {
-            step: [step_x, step_y],
+            step,
             width,
             height,
             origin,
@@ -139,7 +131,12 @@ impl ShadowMaskPlan {
             params.sigma().get() / scale_x,
             params.sigma().get() / scale_y,
         ];
-        if device_sigma[0] < MIN_CACHED_SHADOW_SIGMA || device_sigma[1] < MIN_CACHED_SHADOW_SIGMA {
+        let device_reach = [params.reach() / scale_x, params.reach() / scale_y];
+        if !device_sigma[0].is_finite()
+            || !device_sigma[1].is_finite()
+            || !device_reach[0].is_finite()
+            || !device_reach[1].is_finite()
+        {
             return None;
         }
         let rect = params.rect();
@@ -151,13 +148,14 @@ impl ShadowMaskPlan {
             (rect.min_y() - translate_y) / scale_y,
             (rect.max_y() - translate_y) / scale_y,
         ];
-        let device_reach = [params.reach() / scale_x, params.reach() / scale_y];
-        let centered =
-            device_sigma[0] >= SIGMAS_PER_GRID_STEP && device_sigma[1] >= SIGMAS_PER_GRID_STEP;
-        let grid = if centered {
-            ShadowGrid::centered(device_x, device_y, device_reach, device_sigma, max_side)?
-        } else {
-            ShadowGrid::pixel_aligned(device_x, device_y, device_reach, max_side)?
+        let grid = match (
+            centered_grid_step(device_sigma[0], precision),
+            centered_grid_step(device_sigma[1], precision),
+        ) {
+            (Some(step_x), Some(step_y)) => {
+                ShadowGrid::centered(device_x, device_y, device_reach, [step_x, step_y], max_side)?
+            }
+            _ => ShadowGrid::pixel_aligned(device_x, device_y, device_reach, max_side)?,
         };
         let extent = PixelExtent::new(grid.width, grid.height).ok()?;
         let [top_left, top_right, bottom_right, bottom_left] =
@@ -215,100 +213,16 @@ impl ShadowMaskPlan {
     pub const fn step(&self) -> [u32; 2] {
         self.key.step
     }
+}
 
-    pub fn rasterize(&self, params: &ShadowParameters) -> Result<GlyphMask, DrawError> {
-        let pixels = match self.key.precision {
-            MaskPrecision::Unorm8 => {
-                GlyphMaskPixels::R8(self.rasterize_texels(params, coverage_byte)?)
-            }
-            MaskPrecision::Float16 => GlyphMaskPixels::R16F(
-                self.rasterize_texels(params, |value| Ok(nearest_f16_bits(value)))?,
-            ),
-        };
-        GlyphMask::new(0, 0, self.extent, pixels)
-    }
-
-    fn rasterize_texels<T: Copy + Default>(
-        &self,
-        params: &ShadowParameters,
-        encode: impl Fn(f64) -> Result<T, DrawError>,
-    ) -> Result<Vec<T>, DrawError> {
-        let [width, height] = [self.extent.width(), self.extent.height()];
-        let width_index = as_index(width)?;
-        let height_index = as_index(height)?;
-        let [
-            scale_x,
-            _shear_y_is_zero,
-            _shear_x_is_zero,
-            scale_y,
-            translate_x,
-            translate_y,
-        ] = params.local_from_device().matrix();
-        let half_width = params.pixel_half_width();
-        let local_origin_x = scale_x * self.origin[0] + translate_x;
-        let local_origin_y = scale_y * self.origin[1] + translate_y;
-        let local_step_x = scale_x * f64::from(self.key.step[0]);
-        let local_step_y = scale_y * f64::from(self.key.step[1]);
-        let centered = self.key.alignment == ShadowGridAlignment::Centered;
-        let [top_left, top_right, bottom_right, bottom_left] =
-            params.radii().clockwise_from_top_left();
-        let symmetric_horizontally =
-            centered && top_left == top_right && bottom_left == bottom_right;
-        let symmetric_vertically = centered && top_left == bottom_left && top_right == bottom_right;
-        let eval_rows = if symmetric_vertically {
-            height / 2 + 1
-        } else {
-            height
-        };
-        let eval_cols = if symmetric_horizontally {
-            width / 2 + 1
-        } else {
-            width
-        };
-        let straight_columns: Vec<StraightColumn> = (0..eval_cols)
-            .map(|column_at| {
-                let local_x = local_origin_x + f64::from(column_at) * local_step_x;
-                params.straight_column(local_x, half_width)
-            })
-            .collect();
-        let mut texels = vec![T::default(); self.extent.pixel_count()];
-        for row_at in 0..eval_rows {
-            let local_y = local_origin_y + f64::from(row_at) * local_step_y;
-            let Some(row) = params.row(local_y, half_width) else {
-                continue;
-            };
-            let row_index = as_index(row_at)?;
-            let row_start = row_index
-                .checked_mul(width_index)
-                .ok_or(DrawError::GeometryOverflow)?;
-            for (column_index, &column) in straight_columns.iter().enumerate() {
-                let encoded = encode(row.density_at_column(column))?;
-                texels[row_start + column_index] = encoded;
-                if symmetric_horizontally {
-                    texels[row_start + (width_index - 1 - column_index)] = encoded;
-                }
-            }
-            if symmetric_vertically {
-                let mirror_row = height_index - 1 - row_index;
-                if mirror_row != row_index {
-                    let mirror_start = mirror_row
-                        .checked_mul(width_index)
-                        .ok_or(DrawError::GeometryOverflow)?;
-                    texels.copy_within(row_start..row_start + width_index, mirror_start);
-                }
-            }
-        }
-        Ok(texels)
+fn format_quantum(precision: MaskPrecision) -> f64 {
+    match precision {
+        MaskPrecision::Unorm8 => 1.0 / f64::from(u8::MAX),
+        MaskPrecision::Float16 => f64::from(half::f16::EPSILON) * 0.5,
     }
 }
 
-fn as_index(value: u32) -> Result<usize, DrawError> {
-    usize::try_from(value)
-        .ok()
-        .ok_or(DrawError::GeometryOverflow)
-}
-
-fn grid_step(device_sigma: f64) -> u32 {
-    let steps = (device_sigma / SIGMAS_PER_GRID_STEP).floor();
-    whole_number_at_or_below(steps, MAX_SHADOW_GRID_STEP).unwrap_or(MAX_SHADOW_GRID_STEP)
+fn centered_grid_step(device_sigma: f64, precision: MaskPrecision) -> Option<u32> {
+    let bound = device_sigma * (format_quantum(precision) * (TAU * E).sqrt()).sqrt();
+    whole_number_at_or_below(bound.min(f64::from(u32::MAX)), u32::MAX).filter(|&step| step >= 1)
 }

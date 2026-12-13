@@ -7,8 +7,10 @@ use crate::pipelines::{PipelineKey, Pipelines, TargetFormat};
 use codes::{
     blend_route_codes, blend_route_of_codes, blur_step_code, blur_step_of_code, brushing_code,
     brushing_of_code, is_valid_blend_route, output_texels_code, output_texels_of_code,
-    shader_group_bits, shader_group_of_bits, target_format_code, target_format_of_code,
+    shader_group_bits, shader_group_of_bits, shadow_mask_precision_code,
+    shadow_mask_precision_of_code, target_format_code, target_format_of_code,
 };
+use lavashell_draw::MaskPrecision;
 use lavashell_draw_shaders::{BlendRoute, BlurStep, Brushing, Partition, ShaderGroup};
 use lavashell_enum_values::FlagSet;
 use lavashell_vulkan::RecordedDrawnPipelines;
@@ -26,6 +28,7 @@ const KIND_ENCODE: u8 = 4;
 const KIND_DECODE: u8 = 5;
 const KIND_HALVE_LEVEL: u8 = 6;
 const KIND_PLACE_LEVEL: u8 = 7;
+const KIND_SHADOW_MASK: u8 = 8;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PersistablePipelineKey {
@@ -36,6 +39,7 @@ pub(crate) enum PersistablePipelineKey {
     Decode,
     HalveLevel,
     PlaceLevel,
+    ShadowMask(MaskPrecision),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -72,6 +76,8 @@ pub(crate) enum DrawnPipelinesDefect {
     UnknownBlurStep { code: u8 },
     #[error("the manifest names output texels {code}, which this build does not have")]
     UnknownOutputTexels { code: u8 },
+    #[error("the manifest names shadow mask format {code}, which this build does not have")]
+    UnknownShadowMaskFormat { code: u8 },
     #[error("the manifest repeats a pipeline entry")]
     DuplicateKey,
     #[error("the manifest holds {count} bytes after its last entry")]
@@ -107,6 +113,7 @@ impl TryFrom<PipelineKey> for PersistablePipelineKey {
             PipelineKey::Decode => Ok(Self::Decode),
             PipelineKey::HalveLevel => Ok(Self::HalveLevel),
             PipelineKey::PlaceLevel => Ok(Self::PlaceLevel),
+            PipelineKey::ShadowMask(format) => Ok(Self::ShadowMask(format)),
             PipelineKey::Draw(..) | PipelineKey::Program(..) | PipelineKey::External(_) => {
                 Err(NonPersistablePipelineKey)
             }
@@ -126,6 +133,7 @@ impl From<PersistablePipelineKey> for PipelineKey {
             PersistablePipelineKey::Decode => Self::Decode,
             PersistablePipelineKey::HalveLevel => Self::HalveLevel,
             PersistablePipelineKey::PlaceLevel => Self::PlaceLevel,
+            PersistablePipelineKey::ShadowMask(format) => Self::ShadowMask(format),
         }
     }
 }
@@ -140,7 +148,8 @@ fn is_valid_for_partition(key: PersistablePipelineKey, partition: &Partition) ->
         | PersistablePipelineKey::Encode(_)
         | PersistablePipelineKey::Decode
         | PersistablePipelineKey::HalveLevel
-        | PersistablePipelineKey::PlaceLevel => true,
+        | PersistablePipelineKey::PlaceLevel
+        | PersistablePipelineKey::ShadowMask(_) => true,
     }
 }
 
@@ -165,6 +174,9 @@ fn write_key(key: PersistablePipelineKey, out: &mut Vec<u8>) {
         PersistablePipelineKey::Decode => out.push(KIND_DECODE),
         PersistablePipelineKey::HalveLevel => out.push(KIND_HALVE_LEVEL),
         PersistablePipelineKey::PlaceLevel => out.push(KIND_PLACE_LEVEL),
+        PersistablePipelineKey::ShadowMask(precision) => {
+            out.extend([KIND_SHADOW_MASK, shadow_mask_precision_code(precision)]);
+        }
     }
 }
 
@@ -191,6 +203,9 @@ fn read_key(reader: &mut RecordReader<'_>) -> Result<PersistablePipelineKey, Dra
         KIND_DECODE => Ok(PersistablePipelineKey::Decode),
         KIND_HALVE_LEVEL => Ok(PersistablePipelineKey::HalveLevel),
         KIND_PLACE_LEVEL => Ok(PersistablePipelineKey::PlaceLevel),
+        KIND_SHADOW_MASK => Ok(PersistablePipelineKey::ShadowMask(
+            shadow_mask_precision_of_code(reader.byte()?)?,
+        )),
         tag => Err(DrawnPipelinesDefect::UnknownKind { tag }),
     }
 }

@@ -1,5 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use lavashell_draw::BlendMode;
+
 use super::*;
+use crate::{BlendRoute, DualSource};
 
 #[test]
 fn a_covered_program_draws_single_source_over_with_and_without_dual_source_blending() {
@@ -24,6 +27,19 @@ fn unorm8_blur_omits_f16_rounding_and_compiles_every_blur_step() -> Result<(), D
         assert!(!unorm8_wgsl.contains("pack2x16float"), "{entry}");
         assert!(!unorm8_wgsl.contains("unpack2x16float"), "{entry}");
     }
+    Ok(())
+}
+
+#[test]
+fn shadow_mask_program_compiles_for_vulkan_and_webgpu() -> Result<(), DrawShaderError> {
+    let vulkan = Program::parse_shadow_mask(ShaderTarget::VULKAN)?;
+    let webgpu = Program::parse_shadow_mask(ShaderTarget::webgpu(DualSource::Unsupported))?;
+    for entry in [COVER_VERTEX_ENTRY, SHADOW_MASK_ENTRY] {
+        drop(vulkan.entry_point(entry)?);
+        assert_ne!(webgpu.entry_point(entry)?.write_wgsl()?, "");
+    }
+    let fragment_wgsl = webgpu.entry_point(SHADOW_MASK_ENTRY)?.write_wgsl()?;
+    assert!(fragment_wgsl.contains("pack2x16float"));
     Ok(())
 }
 

@@ -42,6 +42,7 @@ pub(crate) enum DrawBindings<'frame> {
         group: SourcedGroup,
         source: &'frame TextureView,
     },
+    ConstantsOnly,
 }
 
 pub(crate) struct PlannedDraw<'frame> {
@@ -94,6 +95,7 @@ pub(crate) struct UniformGroups<'frame> {
     constants: &'frame FrameConstants,
     words: &'frame Buffer,
     frame: Option<&'frame BindGroup>,
+    constants_only: Option<BindGroup>,
     sourced: HashMap<(SourcedGroup, ViewIdentity<'frame>), BindGroup>,
 }
 
@@ -201,12 +203,32 @@ impl<'frame> UniformGroups<'frame> {
             constants,
             words,
             frame,
+            constants_only: None,
             sourced: HashMap::new(),
         }
     }
 
     fn frame(&self) -> Result<&'frame BindGroup, WebGpuDrawError> {
         self.frame.ok_or(WebGpuDrawError::UnboundConstants)
+    }
+
+    fn constants_only(&mut self) -> Result<&BindGroup, WebGpuDrawError> {
+        if self.constants_only.is_none() {
+            let constants = (self.constants.binding()).ok_or(WebGpuDrawError::UnboundConstants)?;
+            let group = BindGroup::new(
+                self.device,
+                &self.layouts.constants_only,
+                &[BindGroupEntry {
+                    binding: ShaderResource::UniformConstants.binding().binding,
+                    resource: constants,
+                }],
+            )
+            .map_err(WebGpuDrawError::at(BackendStep::BindFrameData))?;
+            self.constants_only = Some(group);
+        }
+        self.constants_only
+            .as_ref()
+            .ok_or(WebGpuDrawError::UnboundConstants)
     }
 
     fn sourced(
@@ -293,6 +315,10 @@ fn record_draw<'frame>(
         DrawBindings::Sourced { group, source } => {
             let sourced = groups.sourced(*group, source)?;
             (pass.set_bind_group(FRAME_GROUP, sourced, [draw.constants])).map_err(&bind)?;
+        }
+        DrawBindings::ConstantsOnly => {
+            let constants_only = groups.constants_only()?;
+            (pass.set_bind_group(FRAME_GROUP, constants_only, [draw.constants])).map_err(&bind)?;
         }
     }
     pass.set_scissor(draw.scissor);

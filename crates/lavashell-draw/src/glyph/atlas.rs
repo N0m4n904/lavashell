@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{AtlasMaskKey, GlyphMask, GlyphMaskKey, GlyphMaskPixels};
-use crate::FramesInFlight;
 use crate::fast_hash::FastHashBuilder;
+use crate::{FramesInFlight, PixelExtent};
 use lavashell_enum_values::enum_with_values;
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use std::collections::{BTreeMap, HashMap};
@@ -15,11 +15,10 @@ mod sizing;
 mod unsubmitted;
 mod working_set;
 
-pub use optional_masks::{OptionalAtlasPlacement, OptionalMaskCadence};
+pub use optional_masks::{OptionalAtlasPlacement, OptionalAtlasReservation};
 pub use residents::ResidentHandle;
 
 use consolidation::{ConsolidationCheck, FrameTouches};
-use optional_masks::SeenOptionalMasks;
 use pages::{Cell, FormatPages};
 use residents::{ResidentEntry, ResidentMask, UseOrder, UsedCell};
 use sizing::page_bytes;
@@ -98,7 +97,6 @@ pub struct GlyphAtlas {
     current_frame_touches: HashMap<AtlasFormat, FrameTouches>,
     last_frame_touches: HashMap<AtlasFormat, FrameTouches>,
     kept_pages: HashMap<AtlasFormat, Vec<bool>>,
-    seen_optional_masks: SeenOptionalMasks,
     unsubmitted: UnsubmittedChanges,
 }
 
@@ -150,7 +148,6 @@ impl GlyphAtlas {
             current_frame_touches: HashMap::new(),
             last_frame_touches: HashMap::new(),
             kept_pages: HashMap::new(),
-            seen_optional_masks: SeenOptionalMasks::default(),
             unsubmitted: UnsubmittedChanges::default(),
         }
     }
@@ -176,7 +173,6 @@ impl GlyphAtlas {
     pub fn start_frame(&mut self, host: &dyn GlyphAtlasHost) {
         self.undo_unsubmitted_changes();
         self.current_frame_touches.clear();
-        self.seen_optional_masks.discard_current_frame();
         self.trim_trailing_free_residents();
         self.frames = host.frames_in_flight();
         self.spare_memory_bytes = host.spare_memory_bytes();
@@ -190,7 +186,6 @@ impl GlyphAtlas {
 
     pub fn commit_frame(&mut self) {
         self.unsubmitted.commit_into(&mut self.free_residents);
-        self.seen_optional_masks.commit_frame();
         self.last_frame_touches.clear();
         std::mem::swap(
             &mut self.last_frame_touches,
@@ -298,16 +293,27 @@ impl GlyphAtlas {
         cell: Cell,
         mask: &GlyphMask,
     ) -> AtlasSlot {
+        self.record_placement_geometry(key, format, cell, mask.extent(), [mask.left(), mask.top()])
+    }
+
+    fn record_placement_geometry(
+        &mut self,
+        key: AtlasMaskKey,
+        format: AtlasFormat,
+        cell: Cell,
+        extent: PixelExtent,
+        mask_origin: [i32; 2],
+    ) -> AtlasSlot {
         let slot = AtlasSlot {
             format,
             page: cell.page,
             page_side: cell.page_side,
             left: cell.left,
             top: cell.top,
-            width: mask.extent().width(),
-            height: mask.extent().height(),
-            mask_left: mask.left(),
-            mask_top: mask.top(),
+            width: extent.width(),
+            height: extent.height(),
+            mask_left: mask_origin[0],
+            mask_top: mask_origin[1],
         };
         let resident = ResidentMask {
             slot,

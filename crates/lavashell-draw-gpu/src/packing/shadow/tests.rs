@@ -4,9 +4,13 @@ mod cutout_rim;
 mod overhang;
 mod precision;
 
+use crate::WorkingSpace;
 use crate::error::GpuDrawError;
 use crate::packing::geometry::{covered_hole, rect_area};
-use crate::packing::test_support::{assert_pairwise_disjoint, pack_settled_specialized, quad_rect};
+use crate::packing::test_support::{
+    assert_pairwise_disjoint, pack_specialized, pack_specialized_in_space,
+    pack_specialized_with_atlas_side, quad_rect,
+};
 use lavashell_draw::{
     AffineTransform, AtlasFormat, BlendMode, Clip, ClipShape, ClipSide, CornerRadii,
     NonNegativeScalar, PixelRect, PositiveScalar, RoundedRect, RoundedRectShape, RoundedShadow,
@@ -35,7 +39,7 @@ fn sharp_cut_shadow_routes_outer_strips_to_pure_shadows_and_rim_strips_to_shadow
         color: WorkingColor::from_srgb_u8(0, 0, 0, 140),
         interior: ShadowInterior::Cut,
     };
-    let packed = pack_settled_specialized(512, |leaf| {
+    let packed = pack_specialized_with_atlas_side(512, 64, WorkingSpace::LinearRec2020, |leaf| {
         leaf.rounded_shadow(shadow);
         Ok(())
     })?;
@@ -82,7 +86,7 @@ fn clipped_sharp_cut_shadow_strips_enclosing_clips_on_inner_outer_strips_without
         color: WorkingColor::from_srgb_u8(0, 0, 0, 140),
         interior: ShadowInterior::Cut,
     };
-    let packed = pack_settled_specialized(512, |leaf| {
+    let packed = pack_specialized_with_atlas_side(512, 64, WorkingSpace::LinearRec2020, |leaf| {
         leaf.clipped(clip, |inside| inside.rounded_shadow(shadow));
         Ok(())
     })?;
@@ -117,7 +121,7 @@ fn sharp_cut_shadow_whose_caster_lies_outside_the_clip_emits_only_pure_shadows()
         color: WorkingColor::from_srgb_u8(0, 0, 0, 140),
         interior: ShadowInterior::Cut,
     };
-    let packed = pack_settled_specialized(512, |leaf| {
+    let packed = pack_specialized_with_atlas_side(512, 64, WorkingSpace::LinearRec2020, |leaf| {
         leaf.clipped(clip, |inside| inside.rounded_shadow(shadow));
         Ok(())
     })?;
@@ -143,7 +147,7 @@ fn clipped_cached_cut_shadow_strips_enclosing_clips_without_losing_coverage()
         color: WorkingColor::from_srgb_u8(0, 0, 0, 140),
         interior: ShadowInterior::Cut,
     };
-    let packed = pack_settled_specialized(512, |leaf| {
+    let packed = pack_specialized(512, |leaf| {
         leaf.clipped(clip, |inside| inside.rounded_shadow(shadow));
         Ok(())
     })?;
@@ -151,7 +155,8 @@ fn clipped_cached_cut_shadow_strips_enclosing_clips_without_losing_coverage()
     assert!(groups.contains(&MenuGroup::Rects.group()));
     assert!(groups.contains(&MenuGroup::Clipped.group()));
     assert!(groups.contains(&MenuGroup::AxisRounded.group()));
-    assert_eq!(packed.mask_upload_formats, [AtlasFormat::R16F]);
+    assert_eq!(packed.mask_upload_formats, []);
+    assert_eq!(packed.shadow_mask_render_formats, [AtlasFormat::R16F]);
     let caster_box = caster_rect.covered_pixels();
     let hole = covered_hole(&RoundedRectShape::new(caster, AffineTransform::IDENTITY)?);
     let mut all_rects = Vec::new();
@@ -182,7 +187,7 @@ fn clipped_cached_cut_shadow_strips_enclosing_clips_without_losing_coverage()
 }
 
 #[test]
-fn identical_soft_shadows_at_different_positions_share_one_r16f_atlas_upload()
+fn identical_soft_shadows_at_different_positions_share_one_gpu_shadow_mask_render()
 -> Result<(), GpuDrawError> {
     let first = RoundedShadow {
         caster: RoundedRect::new(
@@ -193,20 +198,48 @@ fn identical_soft_shadows_at_different_positions_share_one_r16f_atlas_upload()
         color: WorkingColor::from_srgb_u8(0, 0, 0, 140),
         interior: ShadowInterior::Drawn,
     };
-    let second = RoundedShadow {
+    let shifted_integer = RoundedShadow {
+        caster: RoundedRect::new(
+            PixelRect::from_edges(240.25, 210.5, 340.25, 290.5)?,
+            CornerRadii::uniform(12.0)?,
+        ),
+        ..first
+    };
+    let r16f = pack_specialized(512, |leaf| {
+        leaf.rounded_shadow(first);
+        leaf.rounded_shadow(shifted_integer);
+        Ok(())
+    })?;
+    assert_eq!(r16f.groups(), [MenuGroup::Rects.group()]);
+    assert_eq!(r16f.mask_upload_formats, []);
+    assert_eq!(r16f.shadow_mask_render_formats, [AtlasFormat::R16F]);
+
+    let shifted_subpixel = RoundedShadow {
         caster: RoundedRect::new(
             PixelRect::from_edges(240.75, 210.125, 340.75, 290.125)?,
             CornerRadii::uniform(12.0)?,
         ),
         ..first
     };
-    let packed = pack_settled_specialized(512, |leaf| {
+    let r8 = pack_specialized_in_space(512, WorkingSpace::LinearSrgb, |leaf| {
         leaf.rounded_shadow(first);
-        leaf.rounded_shadow(second);
+        leaf.rounded_shadow(shifted_subpixel);
         Ok(())
     })?;
-    assert_eq!(packed.groups(), [MenuGroup::Rects.group()]);
-    assert_eq!(packed.mask_upload_formats, [AtlasFormat::R16F]);
+    assert_eq!(r8.groups(), [MenuGroup::Rects.group()]);
+    assert_eq!(r8.mask_upload_formats, []);
+    assert_eq!(r8.shadow_mask_render_formats, [AtlasFormat::R8]);
+
+    let sharp_cached = RoundedShadow {
+        sigma: PositiveScalar::new(2.0)?,
+        ..first
+    };
+    let small_sigma = pack_specialized(512, |leaf| {
+        leaf.rounded_shadow(sharp_cached);
+        Ok(())
+    })?;
+    assert_eq!(small_sigma.groups(), [MenuGroup::Rects.group()]);
+    assert_eq!(small_sigma.shadow_mask_render_formats, [AtlasFormat::R16F]);
     Ok(())
 }
 
@@ -226,12 +259,13 @@ fn curved_clipped_cached_cut_shadow_falls_back_to_cutout_on_the_rim() -> Result<
         color: WorkingColor::from_srgb_u8(0, 0, 0, 140),
         interior: ShadowInterior::Cut,
     };
-    let packed = pack_settled_specialized(512, |leaf| {
+    let packed = pack_specialized(512, |leaf| {
         leaf.clipped(clip, |clipped| clipped.rounded_shadow(shadow));
         Ok(())
     })?;
     assert_eq!(packed.groups(), [MenuGroup::Clipped.group()]);
-    assert_eq!(packed.mask_upload_formats, [AtlasFormat::R16F]);
+    assert_eq!(packed.mask_upload_formats, []);
+    assert_eq!(packed.shadow_mask_render_formats, [AtlasFormat::R16F]);
     assert!(packed.runs[0].1.iter().all(|instance| {
         instance.shape[0] == ShapeKind::Cutout.code()
             && instance.shape[3] == MaskSampling::Bilinear.code()
@@ -255,7 +289,7 @@ fn outside_clipped_uncached_drop_shadow_routes_outer_to_pure_shadows_and_rim_to_
         shape: ClipShape::RoundedRect(card),
         side: ClipSide::Outside,
     };
-    let packed = pack_settled_specialized(512, |leaf| {
+    let packed = pack_specialized_with_atlas_side(512, 64, WorkingSpace::LinearRec2020, |leaf| {
         leaf.clipped(outside, |clipped| clipped.rounded_shadow(shadow));
         Ok(())
     })?;
@@ -297,7 +331,7 @@ fn outside_clipped_drop_shadow_preserves_sharp_clip_bounds_with_empty_outline_he
         shape: ClipShape::RoundedRect(card),
         side: ClipSide::Outside,
     };
-    let packed = pack_settled_specialized(512, |leaf| {
+    let packed = pack_specialized(512, |leaf| {
         leaf.clipped(sharp, |inside| {
             inside.clipped(outside, |clipped| clipped.rounded_shadow(shadow));
         });
@@ -345,7 +379,7 @@ fn outside_clipped_drop_shadow_handles_enclosing_unenclosed_and_rotated_clips()
         PixelRect::from_edges(10.0, 10.0, 500.0, 500.0)?,
         CornerRadii::uniform(20.0)?,
     );
-    let enclosed = pack_settled_specialized(512, |leaf| {
+    let enclosed = pack_specialized(512, |leaf| {
         leaf.clipped(enclosing_clip, |inside| {
             inside.clipped(outside.clone(), |clipped| clipped.rounded_shadow(shadow));
         });
@@ -360,7 +394,7 @@ fn outside_clipped_drop_shadow_handles_enclosing_unenclosed_and_rotated_clips()
         PixelRect::from_edges(110.0, 110.0, 310.0, 280.0)?,
         CornerRadii::uniform(40.0)?,
     );
-    let fallback = pack_settled_specialized(512, |leaf| {
+    let fallback = pack_specialized(512, |leaf| {
         leaf.clipped(unenclosed_clip, |inside| {
             inside.clipped(outside.clone(), |clipped| clipped.rounded_shadow(shadow));
         });
@@ -371,7 +405,7 @@ fn outside_clipped_drop_shadow_handles_enclosing_unenclosed_and_rotated_clips()
         instance.shape[0] == ShapeKind::Glyph.code() && instance.clips[2] == 1
     }));
 
-    let rotated_cutout = pack_settled_specialized(512, |leaf| {
+    let rotated_cutout = pack_specialized(512, |leaf| {
         let turn = AffineTransform::translation(210.0, 190.0)?
             .concat(AffineTransform::rotation(0.25)?)?
             .concat(AffineTransform::translation(-210.0, -190.0)?)?;

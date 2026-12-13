@@ -87,6 +87,10 @@ const SLICES: &[Slice] = &[
     },
     Slice {
         included: |features| features.contains(Shadow),
+        source: include_str!("shaders/shadow_density.wgsl"),
+    },
+    Slice {
+        included: |features| features.contains(Shadow),
         source: include_str!("shaders/shadow.wgsl"),
     },
     Slice {

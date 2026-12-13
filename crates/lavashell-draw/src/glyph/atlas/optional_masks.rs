@@ -2,48 +2,21 @@
 use super::pages::{Cell, PlannedCell};
 use super::residents::UseOrder;
 use super::{AtlasFormat, AtlasMaskKey, AtlasPlacement, AtlasSlot, GlyphAtlas, GlyphMask};
-use crate::fast_hash::FastHashBuilder;
 use crate::{DrawError, PixelExtent};
-use std::collections::HashSet;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum OptionalMaskCadence {
-    Immediate,
-    AfterRepeat,
-}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum OptionalAtlasPlacement {
     Uploaded(AtlasSlot, GlyphMask),
     Resident(AtlasSlot),
-    Deferred,
     Empty,
     NoRoom,
 }
 
-#[derive(Debug, Default)]
-pub(super) struct SeenOptionalMasks {
-    previous: HashSet<AtlasMaskKey, FastHashBuilder>,
-    current: HashSet<AtlasMaskKey, FastHashBuilder>,
-}
-
-impl SeenOptionalMasks {
-    fn was_seen_previous_frame(&self, key: &AtlasMaskKey) -> bool {
-        self.previous.contains(key)
-    }
-
-    fn mark_seen_current_frame(&mut self, key: AtlasMaskKey) {
-        self.current.extend([key]);
-    }
-
-    pub(super) fn commit_frame(&mut self) {
-        self.previous.clear();
-        std::mem::swap(&mut self.previous, &mut self.current);
-    }
-
-    pub(super) fn discard_current_frame(&mut self) {
-        self.current.clear();
-    }
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionalAtlasReservation {
+    Reserved(AtlasSlot),
+    Resident(AtlasSlot),
+    NoRoom,
 }
 
 #[derive(Clone, Copy)]
@@ -100,27 +73,41 @@ impl GlyphAtlas {
         ))
     }
 
+    pub fn try_reserve_optional(
+        &mut self,
+        key: AtlasMaskKey,
+        format: AtlasFormat,
+        extent: PixelExtent,
+    ) -> OptionalAtlasReservation {
+        if let Some(slot) = self.resident_mask(&key) {
+            return OptionalAtlasReservation::Resident(slot);
+        }
+        let Some(plan) = self.plan_optional_cell(format, extent.width(), extent.height()) else {
+            return OptionalAtlasReservation::NoRoom;
+        };
+        let Some(cell) = self.claim_optional_cell(format, extent, plan) else {
+            return OptionalAtlasReservation::NoRoom;
+        };
+        OptionalAtlasReservation::Reserved(self.record_placement_geometry(
+            key,
+            format,
+            cell,
+            extent,
+            [0, 0],
+        ))
+    }
+
     pub fn try_place_optional_with(
         &mut self,
         key: AtlasMaskKey,
         format: AtlasFormat,
         extent: PixelExtent,
-        cadence: OptionalMaskCadence,
         rasterize: impl FnOnce() -> Result<Option<GlyphMask>, DrawError>,
     ) -> Result<OptionalAtlasPlacement, DrawError> {
         if let Some(slot) = self.resident_mask(&key) {
             return Ok(OptionalAtlasPlacement::Resident(slot));
         }
-        if cadence == OptionalMaskCadence::AfterRepeat
-            && !self.seen_optional_masks.was_seen_previous_frame(&key)
-        {
-            self.seen_optional_masks.mark_seen_current_frame(key);
-            return Ok(OptionalAtlasPlacement::Deferred);
-        }
         let Some(plan) = self.plan_optional_cell(format, extent.width(), extent.height()) else {
-            if cadence == OptionalMaskCadence::AfterRepeat {
-                self.seen_optional_masks.mark_seen_current_frame(key);
-            }
             return Ok(OptionalAtlasPlacement::NoRoom);
         };
         let Some(mask) = rasterize()? else {

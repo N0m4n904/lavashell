@@ -6,9 +6,7 @@ mod smooth_gradients;
 use super::*;
 use crate::frame_inputs::{BoundExternalImages, ProgramSupport, RootInputs, SampledExternal};
 use crate::instance_space::InstanceSpace;
-use crate::packing::test_support::{
-    assert_pairwise_disjoint, pack_settled_specialized, pack_specialized, quad_rect,
-};
+use crate::packing::test_support::{assert_pairwise_disjoint, pack_specialized, quad_rect};
 use crate::packing::{FrameData, FrameShading, PathTileCache, PieceRouting, SurfacePacking};
 use crate::staged_bytes::{MaskStaging, TexelStaging};
 use crate::steps::RootStart;
@@ -198,7 +196,7 @@ fn cut_shadow_emits_edge_quads_excluding_its_caster_interior() -> Result<(), Gpu
     let caster_box = caster_rect.covered_pixels();
     let caster_shape = RoundedRectShape::new(caster, AffineTransform::IDENTITY)?;
     let expected_hole = covered_hole(&caster_shape).and_then(|hole| hole.intersect(expected_quad));
-    let packed = pack_settled_specialized(512, |leaf| {
+    let packed = pack_specialized(512, |leaf| {
         leaf.rounded_shadow(shadow);
         Ok(())
     })?;

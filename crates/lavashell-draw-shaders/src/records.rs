@@ -65,6 +65,18 @@ pub struct LevelConstants {
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
+pub struct ShadowMaskConstants {
+    pub caster: [f32; 4],
+    pub upper_corners: [f32; 4],
+    pub lower_corners: [f32; 4],
+    pub x_map: [f32; 4],
+    pub y_map: [f32; 4],
+    pub cell_offset: [u32; 2],
+    pub step: [u32; 2],
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Pod, Zeroable)]
 pub struct EncodeConstants {
     pub working_to_output: [[f32; 4]; 3],
     pub code_steps: [f32; 2],

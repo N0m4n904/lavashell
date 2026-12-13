@@ -189,25 +189,18 @@ fn a_frame_of_one_solid_rect_parses_only_the_program_it_draws_with() -> Result<(
     let _completed = backend.execute_plan(&mut target, &plan)?;
     let pipelines = &backend.resources.pipelines;
     let source_over = BlendRoute::SingleSource(BlendMode::SrcOver);
+    let rects = MenuGroup::Rects.group();
     assert_eq!(
         built(pipelines),
         HashSet::from([
-            PipelineKey::Draw(
-                Brushing::Shape,
-                source_over,
-                ShaderGroup::full(),
-                TargetFormat::Rgba16F,
-            ),
+            PipelineKey::Draw(Brushing::Shape, source_over, rects, TargetFormat::Rgba16F),
             PipelineKey::Encode(OutputTexels::Rgba16F),
         ])
     );
     let parsed: HashSet<_> = pipelines.modules.keys().copied().collect();
     assert_eq!(
         parsed,
-        HashSet::from([
-            ShaderProgram::Draw(ShaderGroup::full()),
-            ShaderProgram::Encode
-        ])
+        HashSet::from([ShaderProgram::Draw(rects), ShaderProgram::Encode])
     );
     Ok(())
 }

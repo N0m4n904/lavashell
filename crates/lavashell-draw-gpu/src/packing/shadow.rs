@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod mask;
+
 use super::axis_rrect::{AxisPlacementDependence, AxisRrectGeometry, Containment};
 use super::geometry::{
     EdgeQuads, InstanceTemplate, OpPiece, covered_hole, edge_quads, instance_quads,
     record_with_clip,
 };
-use super::glyphs::OptionalMaskPlacement;
 use super::needs::PieceNeeds;
 use super::outlines::{ClipRegion, PackedClip, PlacementClipShape};
 use super::{Packing, RangeId};
@@ -13,14 +14,12 @@ use crate::frame_inputs::ExternalSamplingKey;
 use crate::glyph_pages::AtlasPage;
 use crate::word_space::{narrow_to_f32, rect_edges};
 use lavashell_draw::{
-    ClipOutline, ClipSide, ClipStack, OptionalMaskCadence, PixelRect, PrimitiveOp, PrimitivePaint,
-    RoundedRectShape, ShadowInterior, ShadowMaskPlan, ShadowParameters, ShapeId,
+    ClipOutline, ClipSide, ClipStack, PixelRect, PrimitiveOp, RoundedRectShape, ShadowInterior,
+    ShadowParameters, ShapeId,
 };
 use lavashell_draw_shaders::ShaderFeature;
-use lavashell_draw_shaders::records::{BilinearMaskRecord, ShadowRecord};
+use lavashell_draw_shaders::records::ShadowRecord;
 use lavashell_draw_shaders::shader_codes::{MaskSampling, ShaderCode, ShapeKind};
-
-const SHADOW_MASK_MAX_SIDE: u32 = 512;
 
 #[derive(Clone, Copy)]
 enum CutShadowClip {
@@ -402,44 +401,6 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             cut_record: Some(shadow),
             cut_needs: pure_needs.and(PieceNeeds::regions(ShaderFeature::Edges, 1)),
         })
-    }
-
-    fn try_cached_shadow_mask(
-        &mut self,
-        op: &PrimitiveOp,
-        params: &ShadowParameters,
-    ) -> Result<Option<(AtlasPage, u32)>, GpuDrawError> {
-        if matches!(op.paint(), PrimitivePaint::Program(_)) {
-            return Ok(None);
-        }
-        let max_side = self.atlas.largest_page_side().min(SHADOW_MASK_MAX_SIDE);
-        let precision = self.working_space.shadow_mask_precision(op.paint());
-        let Some(plan) = ShadowMaskPlan::of(params, max_side, precision) else {
-            return Ok(None);
-        };
-        let OptionalMaskPlacement::Placed(slot) = self.place_optional_mask(
-            plan.key(),
-            plan.format(),
-            plan.extent(),
-            OptionalMaskCadence::AfterRepeat,
-            || plan.rasterize(params).map(Some),
-        )?
-        else {
-            return Ok(None);
-        };
-        let [origin_x, origin_y] = plan.origin();
-        let [step_x, step_y] = plan.step();
-        let record = BilinearMaskRecord {
-            tile: [slot.left, slot.top, slot.width, slot.height],
-            mapping: narrow_to_f32([
-                origin_x,
-                origin_y,
-                1.0 / f64::from(step_x),
-                1.0 / f64::from(step_y),
-            ])?,
-        };
-        let at = self.range().words.push(&record)?;
-        Ok(Some((AtlasPage::of(&slot), at)))
     }
 
     pub(super) fn shadow(

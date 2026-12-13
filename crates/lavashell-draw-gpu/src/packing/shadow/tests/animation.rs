@@ -9,11 +9,11 @@ use crate::packing::test_support::{
 use crate::packing::{FrameData, FrameShading, PathTileCache, PieceRouting, SurfacePacking};
 use crate::steps::{GeometryRun, RootStart, Shading, Step};
 use lavashell_draw::{
-    AtlasFormat, CornerRadii, DrawError, ExecutionPlan, FramePlanner, FrameSession, FramesInFlight,
-    GlyphAtlas, GlyphFaceId, GlyphMask, GlyphMaskKey, GlyphMaskKind, GlyphMaskPixels, GlyphMasks,
-    GlyphPositioning, GlyphRun, OutputColorSpace, Paint, PathData, PixelExtent, PixelRect,
-    PositionedGlyph, PositiveScalar, RetainedLeaf, RoundedRect, RoundedShadow, RunGlyph,
-    ShadowInterior, VectorPoint, WorkingColor,
+    AffineTransform, AtlasFormat, CornerRadii, DrawError, ExecutionPlan, FramePlanner,
+    FrameSession, FramesInFlight, GlyphAtlas, GlyphFaceId, GlyphMask, GlyphMaskKey, GlyphMaskKind,
+    GlyphMaskPixels, GlyphMasks, GlyphPositioning, GlyphRun, OutputColorSpace, Paint, PathData,
+    PixelExtent, PixelRect, PositionedGlyph, PositiveScalar, RetainedLeaf, RoundedRect,
+    RoundedShadow, RunGlyph, ShadowInterior, VectorPoint, WorkingColor,
 };
 use lavashell_draw_shaders::{DualSource, MenuGroup, Partition, ShaderGroup};
 use lavashell_error_chain::erased_failure::ErasedFailure;
@@ -215,8 +215,8 @@ impl SurfaceState {
 }
 
 #[test]
-fn animated_hover_shadow_triggers_zero_uploads_and_caches_once_settled() -> Result<(), GpuDrawError>
-{
+fn animated_hover_shadow_schedules_gpu_mask_without_cpu_uploads_and_reuses_once_settled()
+-> Result<(), GpuDrawError> {
     let glyph_rasterizations = Arc::new(Mutex::new(Vec::new()));
     let glyphs = text_run(Arc::clone(&glyph_rasterizations))?;
     let text_paint = Paint::solid(WorkingColor::from_srgb_u8(230, 230, 230, 255));
@@ -244,9 +244,20 @@ fn animated_hover_shadow_triggers_zero_uploads_and_caches_once_settled() -> Resu
         let plan = planner.plan(frame.finish_borrowed())?;
         pack_srgb_frame(&mut packer, &plan)?;
         assert_eq!(packer.frame.mask_uploads.len(), 0);
-        assert_eq!(packer.atlas.page_count(AtlasFormat::R8), 1);
+        assert_eq!(packer.frame.shadow_mask_renders.len(), 1);
+        assert_eq!(
+            packer.frame.shadow_mask_renders[0].slot.format,
+            AtlasFormat::R8
+        );
+        assert!(packer.atlas.page_count(AtlasFormat::R8) <= 2);
         assert_eq!(rasterized_count(&glyph_rasterizations)?, 8);
-        assert!(groups_in(&packer.frame).contains(&MenuGroup::PureShadows.group()));
+        let groups = groups_in(&packer.frame);
+        assert!(groups.contains(&MenuGroup::Rects.group()));
+        assert!(groups.contains(&MenuGroup::AxisRounded.group()));
+        assert!(
+            groups.iter().all(|group| *group == MenuGroup::Rects.group()
+                || *group == MenuGroup::AxisRounded.group())
+        );
     }
 
     let settled = hover_shadow_at(30, [120.0, 120.0])?;
@@ -259,74 +270,77 @@ fn animated_hover_shadow_triggers_zero_uploads_and_caches_once_settled() -> Resu
 
     pack_srgb_frame(&mut packer, &settled_plan)?;
     assert_eq!(packer.frame.mask_uploads.len(), 0);
-    assert!(groups_in(&packer.frame).contains(&MenuGroup::PureShadows.group()));
-
-    pack_srgb_frame(&mut packer, &settled_plan)?;
-    assert_eq!(packer.frame.mask_uploads.len(), 1);
-    assert_eq!(packer.frame.mask_uploads[0].slot.format, AtlasFormat::R8);
+    assert_eq!(packer.frame.shadow_mask_renders.len(), 1);
     assert_eq!(
-        groups_in(&packer.frame),
-        [MenuGroup::Rects.group(), MenuGroup::AxisRounded.group()]
+        packer.frame.shadow_mask_renders[0].slot.format,
+        AtlasFormat::R8
     );
+    let settled_groups = groups_in(&packer.frame);
+    assert!(settled_groups.contains(&MenuGroup::Rects.group()));
+    assert!(settled_groups.contains(&MenuGroup::AxisRounded.group()));
+    assert!(settled_groups.iter().all(
+        |group| *group == MenuGroup::Rects.group() || *group == MenuGroup::AxisRounded.group()
+    ));
 
     pack_srgb_frame(&mut packer, &settled_plan)?;
     assert_eq!(packer.frame.mask_uploads.len(), 0);
+    assert_eq!(packer.frame.shadow_mask_renders.len(), 0);
     assert_eq!(rasterized_count(&glyph_rasterizations)?, 8);
-    assert_eq!(
-        groups_in(&packer.frame),
-        [MenuGroup::Rects.group(), MenuGroup::AxisRounded.group()]
-    );
+    assert_eq!(groups_in(&packer.frame), settled_groups);
     Ok(())
 }
 
 #[test]
-fn two_identical_animated_cards_trigger_zero_uploads_and_share_one_upload_once_settled()
+fn two_identical_animated_cards_share_one_gpu_shadow_mask_render_and_reuse_when_settled()
 -> Result<(), GpuDrawError> {
     let extent = PixelExtent::new(512, 512)?;
     let mut packer = SurfacePacker::with_partition(512, Partition::specialized())?;
     let mut session = FrameSession::default();
     let mut planner = FramePlanner::default();
 
+    let first_offset = AffineTransform::translation(40.0, 60.0)?;
+    let second_offset = AffineTransform::translation(260.0, 260.0)?;
     for step in 0..10_u32 {
-        let first = hover_shadow_at(step, [40.0, 60.0])?;
-        let second = hover_shadow_at(step, [260.0, 260.0])?;
+        let shadow = hover_shadow_at(step, [0.0, 0.0])?;
         let mut frame = session.begin(extent);
         frame.draw(|leaf| {
-            leaf.rounded_shadow(first);
-            leaf.rounded_shadow(second);
+            leaf.transformed(first_offset, |card| card.rounded_shadow(shadow));
+            leaf.transformed(second_offset, |card| card.rounded_shadow(shadow));
         });
         let plan = planner.plan(frame.finish_borrowed())?;
         pack_srgb_frame(&mut packer, &plan)?;
         assert_eq!(packer.frame.mask_uploads.len(), 0);
-        assert!(groups_in(&packer.frame).contains(&MenuGroup::PureShadows.group()));
+        assert_eq!(packer.frame.shadow_mask_renders.len(), 1);
+        assert_eq!(
+            packer.frame.shadow_mask_renders[0].slot.format,
+            AtlasFormat::R8
+        );
+        assert!(packer.atlas.page_count(AtlasFormat::R8) <= 2);
+        assert!(groups_in(&packer.frame).contains(&MenuGroup::Rects.group()));
     }
 
-    let first_settled = hover_shadow_at(10, [40.0, 60.0])?;
-    let second_settled = hover_shadow_at(10, [260.0, 260.0])?;
+    let settled = hover_shadow_at(10, [0.0, 0.0])?;
     let mut settled_draft = session.begin(extent);
     settled_draft.draw(|leaf| {
-        leaf.rounded_shadow(first_settled);
-        leaf.rounded_shadow(second_settled);
+        leaf.transformed(first_offset, |card| card.rounded_shadow(settled));
+        leaf.transformed(second_offset, |card| card.rounded_shadow(settled));
     });
     let settled_plan = planner.plan(settled_draft.finish_borrowed())?;
 
     pack_srgb_frame(&mut packer, &settled_plan)?;
     assert_eq!(packer.frame.mask_uploads.len(), 0);
-    assert!(groups_in(&packer.frame).contains(&MenuGroup::PureShadows.group()));
-
-    pack_srgb_frame(&mut packer, &settled_plan)?;
-    assert_eq!(packer.frame.mask_uploads.len(), 1);
-    assert_eq!(packer.frame.mask_uploads[0].slot.format, AtlasFormat::R8);
+    assert_eq!(packer.frame.shadow_mask_renders.len(), 1);
     assert!(groups_in(&packer.frame).contains(&MenuGroup::Rects.group()));
 
     pack_srgb_frame(&mut packer, &settled_plan)?;
     assert_eq!(packer.frame.mask_uploads.len(), 0);
+    assert_eq!(packer.frame.shadow_mask_renders.len(), 0);
     assert!(groups_in(&packer.frame).contains(&MenuGroup::Rects.group()));
     Ok(())
 }
 
 #[test]
-fn alternating_surfaces_sharing_frame_data_both_cache_shadows_on_second_frame()
+fn alternating_surfaces_sharing_frame_data_both_cache_shadows_immediately()
 -> Result<(), GpuDrawError> {
     let extent = PixelExtent::new(512, 512)?;
     let partition = Partition::specialized();
@@ -347,34 +361,36 @@ fn alternating_surfaces_sharing_frame_data_both_cache_shadows_on_second_frame()
 
     surface_a.pack_srgb(&mut shared_frame, &partition, &plan_a)?;
     assert_eq!(shared_frame.mask_uploads.len(), 0);
-    assert!(groups_in(&shared_frame).contains(&MenuGroup::PureShadows.group()));
+    assert_eq!(shared_frame.shadow_mask_renders.len(), 1);
+    assert_eq!(
+        shared_frame.shadow_mask_renders[0].slot.format,
+        AtlasFormat::R8
+    );
+    assert!(groups_in(&shared_frame).contains(&MenuGroup::Rects.group()));
 
     surface_b.pack_srgb(&mut shared_frame, &partition, &plan_b)?;
     assert_eq!(shared_frame.mask_uploads.len(), 0);
-    assert!(groups_in(&shared_frame).contains(&MenuGroup::PureShadows.group()));
+    assert_eq!(shared_frame.shadow_mask_renders.len(), 1);
+    assert_eq!(
+        shared_frame.shadow_mask_renders[0].slot.format,
+        AtlasFormat::R8
+    );
+    assert!(groups_in(&shared_frame).contains(&MenuGroup::Rects.group()));
 
     surface_a.pack_srgb(&mut shared_frame, &partition, &plan_a)?;
-    assert_eq!(shared_frame.mask_uploads.len(), 1);
-    assert_eq!(shared_frame.mask_uploads[0].slot.format, AtlasFormat::R8);
-    assert!(groups_in(&shared_frame).contains(&MenuGroup::Rects.group()));
-
-    surface_b.pack_srgb(&mut shared_frame, &partition, &plan_b)?;
-    assert_eq!(shared_frame.mask_uploads.len(), 1);
-    assert_eq!(shared_frame.mask_uploads[0].slot.format, AtlasFormat::R8);
-    assert!(groups_in(&shared_frame).contains(&MenuGroup::Rects.group()));
-
-    surface_a.pack_srgb(&mut shared_frame, &partition, &plan_a)?;
     assert_eq!(shared_frame.mask_uploads.len(), 0);
+    assert_eq!(shared_frame.shadow_mask_renders.len(), 0);
     assert!(groups_in(&shared_frame).contains(&MenuGroup::Rects.group()));
 
     surface_b.pack_srgb(&mut shared_frame, &partition, &plan_b)?;
     assert_eq!(shared_frame.mask_uploads.len(), 0);
+    assert_eq!(shared_frame.shadow_mask_renders.len(), 0);
     assert!(groups_in(&shared_frame).contains(&MenuGroup::Rects.group()));
     Ok(())
 }
 
 #[test]
-fn retained_leaf_shadow_defers_across_space_relocation_and_promotes_when_settled()
+fn retained_leaf_shadow_caches_immediately_across_space_relocation_and_reuses_resident_mask()
 -> Result<(), GpuDrawError> {
     let extent = PixelExtent::new(512, 512)?;
     let mut packer = SurfacePacker::with_partition(512, Partition::specialized())?;
@@ -382,7 +398,7 @@ fn retained_leaf_shadow_defers_across_space_relocation_and_promotes_when_settled
     let mut planner = FramePlanner::default();
 
     let filler_paint = Paint::solid(WorkingColor::from_srgb_u8(60, 80, 120, 255));
-    let temporary_rects: Vec<PixelRect> = (0..8_u16)
+    let temporary_rects: Vec<PixelRect> = (0..10_u16)
         .map(|index| {
             let offset = f64::from(index) * 12.0;
             PixelRect::from_origin_size(offset, offset, 40.0, 20.0)
@@ -462,15 +478,16 @@ fn retained_leaf_shadow_defers_across_space_relocation_and_promotes_when_settled
     assert!(relocated_blocks.end <= temporary_blocks.end);
     assert!(relocated_blocks.start < space_end_before);
     assert_eq!(packer.frame.mask_uploads.len(), 0);
-    assert!(groups_in(&packer.frame).contains(&MenuGroup::PureShadows.group()));
-
-    pack_srgb_frame(&mut packer, &hovered_plan)?;
-    assert_eq!(packer.frame.mask_uploads.len(), 1);
-    assert_eq!(packer.frame.mask_uploads[0].slot.format, AtlasFormat::R8);
+    assert_eq!(packer.frame.shadow_mask_renders.len(), 1);
+    assert_eq!(
+        packer.frame.shadow_mask_renders[0].slot.format,
+        AtlasFormat::R8
+    );
     assert!(groups_in(&packer.frame).contains(&MenuGroup::AxisRounded.group()));
 
     pack_srgb_frame(&mut packer, &hovered_plan)?;
     assert_eq!(packer.frame.mask_uploads.len(), 0);
+    assert_eq!(packer.frame.shadow_mask_renders.len(), 0);
     assert!(groups_in(&packer.frame).contains(&MenuGroup::AxisRounded.group()));
     Ok(())
 }

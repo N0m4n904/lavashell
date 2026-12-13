@@ -3,6 +3,7 @@ use super::{BlurOutput, DrawShaderError, Program, ShaderGroup, ShaderTarget};
 use crate::blend_route::DualSource;
 use crate::records::{
     BlurConstants, DecodeConstants, DrawConstants, EncodeConstants, LevelConstants,
+    ShadowMaskConstants,
 };
 use naga::{AddressSpace, ArraySize, Handle, Module, ResourceBinding, Type, TypeInner, VectorSize};
 
@@ -102,6 +103,10 @@ fn every_constants_block_keeps_the_std140_layout_and_size_of_its_record()
             size_of::<BlurConstants>(),
         ),
         (Program::parse_levels(target)?, size_of::<LevelConstants>()),
+        (
+            Program::parse_shadow_mask(target)?,
+            size_of::<ShadowMaskConstants>(),
+        ),
         (Program::parse_encode(target)?, size_of::<EncodeConstants>()),
         (Program::parse_decode(target)?, size_of::<DecodeConstants>()),
     ];

@@ -149,6 +149,31 @@ impl Surface {
             .collect()
     }
 
+    fn held_pages_have_framebuffers(&mut self) -> bool {
+        let glyphs = (self.backend.renders.get_mut(self.target.key()))
+            .map(|surface| surface.state.images.glyphs_mut());
+        (glyphs.into_iter()).any(|glyphs| {
+            let atlas: &GlyphAtlas = glyphs.pages.start_frame(&glyphs.host);
+            let pages: Vec<_> = (AtlasFormat::ALL.into_iter())
+                .flat_map(|format| {
+                    (0..)
+                        .filter_map(move |index| {
+                            atlas
+                                .page_side(format, index)
+                                .map(|_| AtlasPage { format, index })
+                        })
+                        .take(atlas.page_count(format))
+                })
+                .collect();
+            pages.into_iter().any(|page| {
+                glyphs
+                    .pages
+                    .page(page)
+                    .is_ok_and(|held| held.framebuffer.is_some())
+            })
+        })
+    }
+
     fn held_pages(&mut self) -> usize {
         self.held_page_sides().len()
     }
@@ -187,6 +212,7 @@ fn a_mask_uploads_once_and_its_page_goes_once_every_frame_that_read_it_finished(
         staged_bytes_before_frame_words(&shown, alignment)?
     );
     assert!(surface.held_pages() > 0);
+    assert!(!surface.held_pages_have_framebuffers());
     device.wait_idle()?;
     assert_eq!(surface.draw(&[])?, 0);
     assert_eq!(surface.held_pages(), 0);

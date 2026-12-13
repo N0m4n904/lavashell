@@ -4,10 +4,11 @@ use crate::error::{BackendStep, VulkanDrawError};
 use crate::pipelines::Shading;
 use crate::texture_slots::texture_layout_bindings;
 use ash::vk;
-use lavashell_draw::ProgramId;
+use lavashell_draw::{MaskPrecision, ProgramId};
 use lavashell_draw_gpu::CountedValue;
 use lavashell_draw_shaders::records::{
     BlurConstants, DecodeConstants, DrawConstants, EncodeConstants, LevelConstants,
+    ShadowMaskConstants,
 };
 use lavashell_draw_shaders::{
     BlendRoute, BlurOutput, DualSource, FRAME_GROUP, ProgramBrushing, ShaderResource, TEXTURE_GROUP,
@@ -109,6 +110,7 @@ pub(super) struct PipelineLayouts {
     pub(super) decode: Arc<PipelineLayout>,
     pub(super) copy: Arc<PipelineLayout>,
     pub(super) levels: Arc<PipelineLayout>,
+    pub(super) shadow_mask: Arc<PipelineLayout>,
 }
 
 pub(crate) struct PipelineShapes {
@@ -120,6 +122,8 @@ pub(crate) struct PipelineShapes {
     pub(crate) blur_pass_srgb: Arc<RenderPass>,
     pub(crate) linear_sampler: Arc<Sampler>,
     pub(crate) level_pass: Arc<RenderPass>,
+    pub(crate) shadow_mask_r8_pass: Arc<RenderPass>,
+    pub(crate) shadow_mask_r16f_pass: Arc<RenderPass>,
     pub(crate) dual_source: DualSource,
     pub(super) draw_constants: Vec<PushConstantRange>,
     pub(super) layouts: PipelineLayouts,
@@ -270,6 +274,16 @@ impl PipelineLayouts {
             copy: PipelineLayout::new(device, vec![Arc::clone(single_image)], Vec::new())
                 .map_err(VulkanDrawError::at(BackendStep::CreatePipelines))?,
             levels: fragment_layout::<LevelConstants>(device, single_image)?,
+            shadow_mask: PipelineLayout::new(
+                device,
+                Vec::new(),
+                vec![PushConstantRange {
+                    stages: ShaderStages::new([ShaderStage::Fragment]),
+                    offset: 0,
+                    size: constant_bytes::<ShadowMaskConstants>()?,
+                }],
+            )
+            .map_err(VulkanDrawError::at(BackendStep::CreatePipelines))?,
         })
     }
 }
@@ -307,6 +321,12 @@ impl PipelineShapes {
             blur_pass_srgb: render_pass(device, SRGB_WORKING_FORMAT, AttachmentLoad::DontCare)?,
             linear_sampler,
             level_pass: render_pass(device, LEVEL_FORMAT, AttachmentLoad::DontCare)?,
+            shadow_mask_r8_pass: render_pass(device, ColorFormat::R8Unorm, AttachmentLoad::Load)?,
+            shadow_mask_r16f_pass: render_pass(
+                device,
+                ColorFormat::R16Sfloat,
+                AttachmentLoad::Load,
+            )?,
             dual_source: dual_source_of(device),
             layouts: PipelineLayouts::new(device, &sets, &draw_constants)?,
             sets,
@@ -326,6 +346,13 @@ impl PipelineShapes {
         match format.blur_format() {
             TargetFormat::Rgba16F => &self.blur_pass,
             TargetFormat::Rgba8Srgb | TargetFormat::Bgra8Srgb => &self.blur_pass_srgb,
+        }
+    }
+
+    pub(crate) const fn shadow_mask_pass(&self, precision: MaskPrecision) -> &Arc<RenderPass> {
+        match precision {
+            MaskPrecision::Unorm8 => &self.shadow_mask_r8_pass,
+            MaskPrecision::Float16 => &self.shadow_mask_r16f_pass,
         }
     }
 }

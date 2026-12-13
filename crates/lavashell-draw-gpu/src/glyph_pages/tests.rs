@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{AtlasPage, GlyphPages, MaskUpload};
+use super::{AtlasPage, GlyphPages};
 use crate::error::GpuDrawError;
-use crate::staged_bytes::StagedTexels;
 use lavashell_draw::{
     AtlasFormat, AtlasPlacement, AtlasSlot, DrawError, FramesInFlight, GlyphAtlas, GlyphAtlasFull,
     GlyphAtlasHost, GlyphFaceId, GlyphMask, GlyphMaskKey, GlyphMaskKind, GlyphMaskPixels,
@@ -67,22 +66,11 @@ fn place_gray_mask(atlas: &mut GlyphAtlas) -> Result<AtlasSlot, PageTestFailure>
     }
 }
 
-fn upload_of(slot: AtlasSlot) -> MaskUpload {
-    MaskUpload {
-        slot,
-        texels: StagedTexels {
-            size: [slot.width, slot.height],
-            texel_bytes: 1,
-            offset: 0,
-        },
-    }
-}
-
 fn hold_page(
     pages: &mut GlyphPages<(AtlasFormat, u32)>,
     slot: AtlasSlot,
 ) -> Result<(AtlasFormat, u32), PageTestFailure> {
-    pages.hold_pages(&[upload_of(slot)], |format, side| {
+    pages.hold_pages([slot], |format, side| {
         Ok::<_, PageTestFailure>((format, side))
     })?;
     Ok(*pages.page(AtlasPage::of(&slot))?)
@@ -102,7 +90,7 @@ fn a_page_is_created_once_for_every_mask_placed_on_it() -> Result<(), PageTestFa
         hold_page(&mut pages, first)?,
         (AtlasFormat::R8, first.page_side)
     );
-    pages.hold_pages(&[upload_of(second)], |_, _| {
+    pages.hold_pages([second], |_, _| {
         Err(PageTestFailure::CreatedAgain(AtlasPage::of(&second)))
     })?;
     assert_eq!(

@@ -8,7 +8,6 @@ use crate::scalar::PositiveScalar;
 use crate::shadow::{RoundedShadow, ShadowInterior, ShadowParameters};
 use crate::shape::{CanonicalGeometry, CanonicalPath, PathShape};
 use crate::{DrawError, GlyphMaskPixels};
-use half::f16;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, OnceLock};
 
@@ -157,8 +156,84 @@ fn out_of_range_path_and_shadow_bounds_return_none_without_error() -> Result<(),
     Ok(())
 }
 
+fn pixel_averaged_density(params: &ShadowParameters, x: f64, y: f64) -> f64 {
+    let (local_x, local_y) = params.local_from_device().apply(x, y);
+    params
+        .row(local_y, params.pixel_half_width())
+        .map_or(0.0, |row| row.density(local_x))
+}
+
+fn assert_shadow_grid_bilinear_accuracy(
+    params: &ShadowParameters,
+    plan: &ShadowMaskPlan,
+    precision: MaskPrecision,
+    sigma: f64,
+    quantum: f64,
+) -> Result<(), MaskKeyTestFailure> {
+    let [origin_x, origin_y] = plan.origin();
+    let [step_x, step_y] = plan.step().map(f64::from);
+    let width = usize::try_from(plan.extent().width())
+        .ok()
+        .ok_or(MaskKeyTestFailure::Missing("grid width"))?;
+    let height = usize::try_from(plan.extent().height())
+        .ok()
+        .ok_or(MaskKeyTestFailure::Missing("grid height"))?;
+    let mut grid = vec![0.0_f64; width * height];
+    for row in 0..height {
+        let row_index = u32::try_from(row)
+            .ok()
+            .ok_or(MaskKeyTestFailure::Missing("row"))?;
+        let y = origin_y + f64::from(row_index) * step_y;
+        for col in 0..width {
+            let col_index = u32::try_from(col)
+                .ok()
+                .ok_or(MaskKeyTestFailure::Missing("col"))?;
+            let x = origin_x + f64::from(col_index) * step_x;
+            grid[row * width + col] = pixel_averaged_density(params, x, y);
+        }
+    }
+    let max_x = plan.extent().width() - 1;
+    let max_y = plan.extent().height() - 1;
+    let sample = |x: f64, y: f64| -> Result<f64, MaskKeyTestFailure> {
+        let gx = ((x - origin_x) / step_x).clamp(0.0, f64::from(max_x));
+        let gy = ((y - origin_y) / step_y).clamp(0.0, f64::from(max_y));
+        let x0 = crate::scalar::whole_number_at_or_below(gx, max_x)
+            .ok_or(MaskKeyTestFailure::Missing("grid x index"))?;
+        let y0 = crate::scalar::whole_number_at_or_below(gy, max_y)
+            .ok_or(MaskKeyTestFailure::Missing("grid y index"))?;
+        let x1 = (x0 + 1).min(max_x);
+        let y1 = (y0 + 1).min(max_y);
+        let fx = gx - f64::from(x0);
+        let fy = gy - f64::from(y0);
+        let at = |c: u32, r: u32| {
+            grid[crate::scalar::widen_u32_to_usize(r) * width
+                + crate::scalar::widen_u32_to_usize(c)]
+        };
+        let top = at(x0, y0) * (1.0 - fx) + at(x1, y0) * fx;
+        let bottom = at(x0, y1) * (1.0 - fx) + at(x1, y1) * fx;
+        Ok(top * (1.0 - fy) + bottom * fy)
+    };
+    let bounds = params.bounds().covered_pixels();
+    let mut y = bounds.min_y() + 0.5;
+    while y < bounds.max_y() {
+        let mut x = bounds.min_x() + 0.5;
+        while x < bounds.max_x() {
+            let interpolated = sample(x, y)?;
+            let exact = pixel_averaged_density(params, x, y);
+            assert!(
+                (interpolated - exact).abs() <= 0.5 * quantum + 1e-6,
+                "bilinear error at ({x}, {y}) precision={precision:?} sigma={sigma} step={:?}: interpolated={interpolated} exact={exact}",
+                plan.step()
+            );
+            x += 1.0;
+        }
+        y += 1.0;
+    }
+    Ok(())
+}
+
 #[test]
-fn shadow_mask_rasterization_matches_direct_evaluation_for_symmetric_and_asymmetric_corners()
+fn shadow_mask_grid_step_bounds_bilinear_interpolation_error_against_direct_density()
 -> Result<(), MaskKeyTestFailure> {
     assert_eq!(
         MaskPrecision::for_srgb_shadow(WorkingColor::from_srgb_u8(0, 0, 0, 200)),
@@ -168,76 +243,110 @@ fn shadow_mask_rasterization_matches_direct_evaluation_for_symmetric_and_asymmet
         MaskPrecision::for_srgb_shadow(WorkingColor::from_srgb_u8(255, 255, 255, 200)),
         MaskPrecision::Float16
     );
+    let unorm_quantum = 1.0 / f64::from(u8::MAX);
+    let f16_quantum = f64::from(half::f16::EPSILON) * 0.5;
     let cases = [
-        CornerRadii::uniform(12.0)?,
-        CornerRadii::new(
-            CornerRadius::elliptical(10.0, 6.0)?,
-            CornerRadius::elliptical(10.0, 6.0)?,
-            CornerRadius::elliptical(4.0, 14.0)?,
-            CornerRadius::elliptical(4.0, 14.0)?,
+        (
+            PixelRect::from_edges(10.25, 14.5, 58.25, 50.5)?,
+            CornerRadii::uniform(12.0)?,
+            24.0,
+            AffineTransform::IDENTITY,
+            [3, 3],
+            [1, 1],
         ),
-        CornerRadii::new(
-            CornerRadius::elliptical(10.0, 6.0)?,
-            CornerRadius::elliptical(4.0, 14.0)?,
-            CornerRadius::elliptical(4.0, 14.0)?,
-            CornerRadius::elliptical(10.0, 6.0)?,
+        (
+            PixelRect::from_edges(40.0, 40.0, 88.0, 64.0)?,
+            CornerRadii::new(
+                CornerRadius::elliptical(12.0, 8.0)?,
+                CornerRadius::elliptical(6.0, 14.0)?,
+                CornerRadius::elliptical(16.0, 4.0)?,
+                CornerRadius::elliptical(2.0, 10.0)?,
+            ),
+            48.0,
+            AffineTransform::IDENTITY,
+            [6, 6],
+            [2, 2],
         ),
-        CornerRadii::new(
-            CornerRadius::elliptical(12.0, 8.0)?,
-            CornerRadius::elliptical(6.0, 14.0)?,
-            CornerRadius::elliptical(16.0, 4.0)?,
-            CornerRadius::elliptical(2.0, 10.0)?,
+        (
+            PixelRect::from_edges(20.0, 20.0, 44.0, 44.0)?,
+            CornerRadii::uniform(6.0)?,
+            12.0,
+            AffineTransform::scale(2.0, 2.0)?,
+            [3, 3],
+            [1, 1],
+        ),
+        (
+            PixelRect::from_edges(10.0, 10.0, 50.0, 40.0)?,
+            CornerRadii::uniform(8.0)?,
+            2.0,
+            AffineTransform::IDENTITY,
+            [1, 1],
+            [1, 1],
         ),
     ];
-    for radii in cases {
+    for (rect, radii, sigma, transform, expected_unorm_step, expected_f16_step) in cases {
         let shadow = RoundedShadow {
-            caster: RoundedRect::new(PixelRect::from_edges(10.25, 14.5, 58.25, 50.5)?, radii),
-            sigma: PositiveScalar::new(24.0)?,
+            caster: RoundedRect::new(rect, radii),
+            sigma: PositiveScalar::new(sigma)?,
             color: WorkingColor::from_srgb_u8(0, 0, 0, 200),
             interior: ShadowInterior::Drawn,
         };
-        let (params, _caster) =
-            ShadowParameters::lowered(&shadow, AffineTransform::IDENTITY, BlendMode::SrcOver)?;
-        let unorm_plan = ShadowMaskPlan::of(&params, 512, MaskPrecision::Unorm8)
+        let params = ShadowParameters::lowered(&shadow, transform, BlendMode::SrcOver)?.0;
+        let unorm_plan = ShadowMaskPlan::of(&params, 1024, MaskPrecision::Unorm8)
             .ok_or(MaskKeyTestFailure::Missing("unorm shadow plan"))?;
-        let float_plan = ShadowMaskPlan::of(&params, 512, MaskPrecision::Float16)
+        let float_plan = ShadowMaskPlan::of(&params, 1024, MaskPrecision::Float16)
             .ok_or(MaskKeyTestFailure::Missing("float shadow plan"))?;
         assert_ne!(unorm_plan.key(), float_plan.key());
-        for (plan, precision, tolerance) in [
-            (unorm_plan, MaskPrecision::Unorm8, 0.5 / 255.0 + 1e-12),
-            (float_plan, MaskPrecision::Float16, 1.0 / 2048.0),
-        ] {
-            let mask = plan.rasterize(&params)?;
-            let width = mask.extent().width();
-            let height = mask.extent().height();
-            let half_width = params.pixel_half_width();
-            let [origin_x, origin_y] = plan.origin();
-            let [step_x, step_y] = plan.step().map(f64::from);
-            for row_at in 0..height {
-                let local_y = origin_y + f64::from(row_at) * step_y;
-                let row = params.row(local_y, half_width);
-                for column_at in 0..width {
-                    let local_x = origin_x + f64::from(column_at) * step_x;
-                    let expected = row.as_ref().map_or(0.0, |row| row.density(local_x));
-                    let index = usize::try_from(row_at * width + column_at)
-                        .ok()
-                        .ok_or(MaskKeyTestFailure::Missing("texel index"))?;
-                    let actual = match (precision, mask.pixels()) {
-                        (MaskPrecision::Unorm8, GlyphMaskPixels::R8(texels)) => {
-                            f64::from(texels[index]) / 255.0
-                        }
-                        (MaskPrecision::Float16, GlyphMaskPixels::R16F(texels)) => {
-                            f16::from_bits(texels[index]).to_f64()
-                        }
-                        _ => return Err(MaskKeyTestFailure::UnexpectedPixels(precision)),
-                    };
-                    assert!(
-                        (actual - expected).abs() <= tolerance,
-                        "mismatch at ({column_at}, {row_at}): actual={actual} expected={expected}"
-                    );
-                }
-            }
-        }
+        assert_eq!(unorm_plan.step(), expected_unorm_step);
+        assert_eq!(float_plan.step(), expected_f16_step);
+        assert_shadow_grid_bilinear_accuracy(
+            &params,
+            &unorm_plan,
+            MaskPrecision::Unorm8,
+            sigma,
+            unorm_quantum,
+        )?;
+        assert_shadow_grid_bilinear_accuracy(
+            &params,
+            &float_plan,
+            MaskPrecision::Float16,
+            sigma,
+            f16_quantum,
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn centered_shadow_grid_shares_key_across_subpixel_shifts_for_both_formats()
+-> Result<(), MaskKeyTestFailure> {
+    let shifted_a = RoundedShadow {
+        caster: RoundedRect::new(
+            PixelRect::from_edges(20.0, 20.0, 68.0, 56.0)?,
+            CornerRadii::uniform(8.0)?,
+        ),
+        sigma: PositiveScalar::new(48.0)?,
+        color: WorkingColor::from_srgb_u8(255, 255, 255, 200),
+        interior: ShadowInterior::Drawn,
+    };
+    let shifted_b = RoundedShadow {
+        caster: RoundedRect::new(
+            PixelRect::from_edges(20.37, 20.61, 68.37, 56.61)?,
+            CornerRadii::uniform(8.0)?,
+        ),
+        ..shifted_a
+    };
+    let params_a =
+        ShadowParameters::lowered(&shifted_a, AffineTransform::IDENTITY, BlendMode::SrcOver)?.0;
+    let params_b =
+        ShadowParameters::lowered(&shifted_b, AffineTransform::IDENTITY, BlendMode::SrcOver)?.0;
+    for precision in MaskPrecision::ALL {
+        let plan_a = ShadowMaskPlan::of(&params_a, 1024, precision)
+            .ok_or(MaskKeyTestFailure::Missing("centered plan a"))?;
+        let plan_b = ShadowMaskPlan::of(&params_b, 1024, precision)
+            .ok_or(MaskKeyTestFailure::Missing("centered plan b"))?;
+        assert!(plan_a.step()[0] > 1 && plan_a.step()[1] > 1);
+        assert_eq!(plan_a.key(), plan_b.key());
     }
     Ok(())
 }

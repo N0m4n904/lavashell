@@ -32,7 +32,9 @@ pub use frame_inputs::{
     BoundExternalImages, ExternalSamplingKey, ProgramSupport, RootInputs, SampledExternal,
     TexelExtent,
 };
-pub use glyph_pages::{AtlasPage, GlyphPages, MaskUpload};
+pub use glyph_pages::{
+    AtlasPage, GlyphPages, MaskUpload, ShadowMaskPage, ShadowMaskRender, group_shadow_masks_by_page,
+};
 pub use held_images::HeldImages;
 pub use instance_space::InstanceSpace;
 pub use output_constants::{decode_constants, encode_constants};

@@ -21,6 +21,7 @@ mod pipelines;
 mod recorder;
 mod render_target;
 mod shader_modules;
+mod shadow_masks;
 mod steps;
 mod surface_state;
 mod texture_groups;

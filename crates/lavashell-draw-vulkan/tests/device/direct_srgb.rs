@@ -5,9 +5,7 @@ mod r8_masks;
 use super::device_target::{HeldTarget, TARGET_USAGE, TargetOutput, pixels_of, target_request};
 use super::glyphs::Line;
 use super::parity::solid;
-use super::{
-    TestDevice, VulkanTestFailure, record, rect, reference_frame, rounded, with_test_device,
-};
+use super::{VulkanTestFailure, record, rect, reference_frame, rounded, with_test_device};
 use ash::vk;
 use lavashell_draw::{
     BackdropBlur, BlendMode, BlurEdgeMode, CanvasBackend, CompletedFrame, DrawError, ExecutionPlan,
@@ -20,6 +18,8 @@ use lavashell_test_draw_reference::{PixelBuffer, ReferencePrecision};
 use lavashell_test_vulkan_readback::{ImageContents, ReadableImageRequest, TargetRest};
 use lavashell_vulkan::{ColorFormat, RenderTarget};
 use std::sync::Arc;
+
+pub(super) use r8_masks::{draw_on_sampled_target, draw_sampled_pass_counts};
 
 pub(super) const DIRECT_SRGB_OUTPUT: TargetOutput = TargetOutput {
     format: ColorFormat::R8G8B8A8Srgb,
@@ -69,59 +69,23 @@ pub(super) fn assert_parity(
     Ok(())
 }
 
-pub(super) fn draw_on_sampled_target(
-    output: TargetOutput,
-    plan: &ExecutionPlan,
-) -> Result<(CompletedFrame, PixelBuffer), VulkanTestFailure> {
-    with_test_device(
-        |TestDevice {
-             device,
-             backend,
-             reader,
-             ..
-         }| {
-            let request = ReadableImageRequest {
-                usage: TARGET_USAGE | vk::ImageUsageFlags::SAMPLED,
-                ..target_request(
-                    plan.extent(),
-                    output.format,
-                    ImageContents::Cleared([0.0; 4]),
-                )
-            };
-            let mut target = reader.with_reader(|reader| {
-                reader.target(
-                    device,
-                    &request,
-                    output.color_space,
-                    TargetRest::Kept(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
-                )
-            })?;
-            let completed = target.draw(|frame| backend.execute_plan(frame, plan))??;
-            let bytes = reader.with_reader(|reader| reader.read(&target))?;
-            CanvasBackend::<RenderTarget>::retire(backend, target.key());
-            Ok((completed, pixels_of(output.format, plan.extent(), &bytes)?))
-        },
-    )
-}
-
 fn draw_on_held_target(
     output: TargetOutput,
     plan: &ExecutionPlan,
 ) -> Result<(CompletedFrame, PixelBuffer), VulkanTestFailure> {
-    with_test_device(
-        |TestDevice {
-             device,
-             backend,
-             reader,
-             ..
-         }| {
-            let mut target = HeldTarget::new(device, reader, plan.extent(), output, [0.0; 4])?;
-            let completed = target.draw(|frame| backend.execute_plan(frame, plan))??;
-            let pixels = target.pixels()?;
-            target.retire(backend);
-            Ok((completed, pixels))
-        },
-    )
+    with_test_device(|test_device| {
+        let mut target = HeldTarget::new(
+            &test_device.device,
+            &test_device.reader,
+            plan.extent(),
+            output,
+            [0.0; 4],
+        )?;
+        let completed = target.draw(|frame| test_device.backend.execute_plan(frame, plan))??;
+        let pixels = target.pixels()?;
+        target.retire(&mut test_device.backend);
+        Ok((completed, pixels))
+    })
 }
 
 fn rich_sdr_scene(
@@ -209,8 +173,8 @@ fn direct_srgb_skips_encode_while_unorm_uses_rec2020_and_matches_reference()
     let plain = rich_sdr_scene(&mut session, false)?;
     let plain_plan = FramePlanner::default().plan(plain)?;
 
-    let (srgb_completed, srgb_pixels) = draw_on_sampled_target(DIRECT_SRGB_OUTPUT, &plain_plan)?;
-    assert_eq!(srgb_completed.metrics.pass_count, 1);
+    let (srgb_passes, srgb_pixels) = draw_sampled_pass_counts(DIRECT_SRGB_OUTPUT, &plain_plan, 2)?;
+    assert_eq!(srgb_passes, [2, 1]);
     assert_parity(
         &srgb_pixels,
         plain,
@@ -220,7 +184,7 @@ fn direct_srgb_skips_encode_while_unorm_uses_rec2020_and_matches_reference()
     )?;
 
     let (unorm_completed, unorm_pixels) = draw_on_held_target(UNORM_OUTPUT, &plain_plan)?;
-    assert_eq!(unorm_completed.metrics.pass_count, 2);
+    assert_eq!(unorm_completed.metrics.pass_count, 3);
     assert_parity(
         &unorm_pixels,
         plain,
@@ -403,60 +367,60 @@ fn verify_direct_srgb_promotion(
             ImageContents::Cleared([0.0; 4]),
         )
     };
-    let (metrics, second_pixels, third_pixels) = with_test_device(
-        |TestDevice {
-             device,
-             backend,
-             reader,
-             ..
-         }| {
-            let mut target = reader.with_reader(|reader| {
-                reader.target(
-                    device,
-                    &request,
-                    DIRECT_SRGB_OUTPUT.color_space,
-                    TargetRest::Kept(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
-                )
-            })?;
-            let mut planner = FramePlanner::default();
-            let mut session = FrameSession::default();
-            let first = record(&mut session, extent, |draft| {
-                draft.draw(|leaf| {
-                    leaf.fill_rounded_rect(background, solid(36, 72, 132, 255));
-                    leaf.fill_rounded_rect(accent, solid(210, 150, 90, 255));
-                    leaf.fill_rounded_rect(stripe, solid(0, 240, 240, 255));
-                });
+    let (metrics, second_pixels, third_pixels) = with_test_device(|test_device| {
+        let mut target = test_device.reader.with_reader(|reader| {
+            reader.target(
+                &test_device.device,
+                &request,
+                DIRECT_SRGB_OUTPUT.color_space,
+                TargetRest::Kept(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            )
+        })?;
+        let mut planner = FramePlanner::default();
+        let mut session = FrameSession::default();
+        let first = record(&mut session, extent, |draft| {
+            draft.draw(|leaf| {
+                leaf.fill_rounded_rect(background, solid(36, 72, 132, 255));
+                leaf.fill_rounded_rect(accent, solid(210, 150, 90, 255));
+                leaf.fill_rounded_rect(stripe, solid(0, 240, 240, 255));
             });
-            let first_plan = planner.plan(first)?;
-            let first_done = target.draw(|frame| backend.execute_plan(frame, &first_plan))??;
+        });
+        let first_plan = planner.plan(first)?;
+        let first_done =
+            target.draw(|frame| test_device.backend.execute_plan(frame, &first_plan))??;
 
-            let second = promotion_second_scene(&mut session, extent, Some(damage))?;
-            let second_plan = planner.plan(second)?;
-            let second_done = target.draw(|frame| backend.execute_plan(frame, &second_plan))??;
-            let second_bytes = reader.with_reader(|reader| reader.read(&target))?;
-            let second_pixels = pixels_of(DIRECT_SRGB_OUTPUT.format, extent, &second_bytes)?;
+        let second = promotion_second_scene(&mut session, extent, Some(damage))?;
+        let second_plan = planner.plan(second)?;
+        let second_done =
+            target.draw(|frame| test_device.backend.execute_plan(frame, &second_plan))??;
+        let second_bytes = test_device
+            .reader
+            .with_reader(|reader| reader.read(&target))?;
+        let second_pixels = pixels_of(DIRECT_SRGB_OUTPUT.format, extent, &second_bytes)?;
 
-            let third = record(&mut session, extent, |draft| {
-                draft.draw(|leaf| {
-                    leaf.fill_rounded_rect(round_trip_box, solid(48, 176, 120, 255));
-                });
+        let third = record(&mut session, extent, |draft| {
+            draft.draw(|leaf| {
+                leaf.fill_rounded_rect(round_trip_box, solid(48, 176, 120, 255));
             });
-            let third_plan = planner.plan(third)?;
-            let third_done = target.draw(|frame| backend.execute_plan(frame, &third_plan))??;
-            let third_bytes = reader.with_reader(|reader| reader.read(&target))?;
-            let third_pixels = pixels_of(DIRECT_SRGB_OUTPUT.format, extent, &third_bytes)?;
-            CanvasBackend::<RenderTarget>::retire(backend, target.key());
-            Ok((
-                PromotionPassCounts {
-                    first: first_done.metrics.pass_count,
-                    second: second_done.metrics.pass_count,
-                    third: third_done.metrics.pass_count,
-                },
-                second_pixels,
-                third_pixels,
-            ))
-        },
-    )?;
+        });
+        let third_plan = planner.plan(third)?;
+        let third_done =
+            target.draw(|frame| test_device.backend.execute_plan(frame, &third_plan))??;
+        let third_bytes = test_device
+            .reader
+            .with_reader(|reader| reader.read(&target))?;
+        let third_pixels = pixels_of(DIRECT_SRGB_OUTPUT.format, extent, &third_bytes)?;
+        CanvasBackend::<RenderTarget>::retire(&mut test_device.backend, target.key());
+        Ok((
+            PromotionPassCounts {
+                first: first_done.metrics.pass_count,
+                second: second_done.metrics.pass_count,
+                third: third_done.metrics.pass_count,
+            },
+            second_pixels,
+            third_pixels,
+        ))
+    })?;
 
     let mut reference_session = FrameSession::default();
     let expected_second = promotion_second_scene(&mut reference_session, extent, None)?;

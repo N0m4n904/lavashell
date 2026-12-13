@@ -151,6 +151,7 @@ fn coalesced_solid_shape_card_keeps_ramp_and_glyph_separate_with_zero_pixel_diff
     assert_eq!(
         coalesced_shadings,
         [
+            Shading::Built(Brushing::Shape, MenuGroup::Rects.group()),
             Shading::Built(Brushing::Shape, MenuGroup::AxisRounded.group()),
             Shading::Built(Brushing::Ramp, MenuGroup::Rects.group()),
             Shading::Built(Brushing::Ramp, MenuGroup::AxisRounded.group()),
@@ -160,6 +161,7 @@ fn coalesced_solid_shape_card_keeps_ramp_and_glyph_separate_with_zero_pixel_diff
     );
     assert_eq!(coalesced_runs[0].mask, None);
     assert_eq!(coalesced_runs[0].image, None);
+    assert!(coalesced_runs[0].instances.len() > 1);
 
     let mut separate_session = FrameSession::default();
     let mut separate_err = Ok(());
@@ -177,6 +179,7 @@ fn coalesced_solid_shape_card_keeps_ramp_and_glyph_separate_with_zero_pixel_diff
     assert_eq!(
         non_barrier_shadings,
         [
+            Shading::Built(Brushing::Shape, MenuGroup::Rects.group()),
             Shading::Built(Brushing::Shape, MenuGroup::Rects.group()),
             Shading::Built(Brushing::Shape, MenuGroup::AxisRounded.group()),
             Shading::Built(Brushing::Ramp, MenuGroup::Rects.group()),
@@ -240,6 +243,7 @@ fn cached_cut_shadow_stays_separate_from_coalesced_solid_card_and_matches_refere
         [
             Shading::Built(Brushing::Glyph, MenuGroup::Rects.group()),
             Shading::Built(Brushing::Glyph, MenuGroup::AxisRounded.group()),
+            Shading::Built(Brushing::Shape, MenuGroup::Rects.group()),
             Shading::Built(Brushing::Shape, MenuGroup::AxisRounded.group()),
         ]
     );

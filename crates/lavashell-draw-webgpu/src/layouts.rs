@@ -14,6 +14,7 @@ pub(crate) struct BindGroupLayouts {
     pub(crate) textures: BindGroupLayout,
     pub(crate) blur: BindGroupLayout,
     pub(crate) single_source: BindGroupLayout,
+    pub(crate) constants_only: BindGroupLayout,
 }
 
 struct PipelineLayouts {
@@ -21,6 +22,7 @@ struct PipelineLayouts {
     textured: PipelineLayout,
     blur: PipelineLayout,
     single_source: PipelineLayout,
+    constants_only: PipelineLayout,
 }
 
 pub(crate) struct Layouts {
@@ -110,6 +112,7 @@ impl BindGroupLayouts {
                 entry(ShaderResource::SourceSampler, fragment, FILTERING_SAMPLER),
             ])?,
             single_source: layout(&[source, constants(fragment)])?,
+            constants_only: layout(&[constants(fragment)])?,
         })
     }
 }
@@ -153,6 +156,7 @@ impl Layouts {
                     &groups.single_source,
                 )],
             )?,
+            constants_only: pipeline_layout(device, &[(FRAME_GROUP, &groups.constants_only)])?,
         };
         let linear_sampler = Sampler::new(
             device,
@@ -182,5 +186,9 @@ impl Layouts {
 
     pub(crate) const fn single_source(&self) -> &PipelineLayout {
         &self.pipelines.single_source
+    }
+
+    pub(crate) const fn constants_only(&self) -> &PipelineLayout {
+        &self.pipelines.constants_only
     }
 }

@@ -5,7 +5,7 @@ use crate::output_encode::OutputTexels;
 use crate::pipelines::TargetFormat;
 use crate::test_device::{DeviceTestFailure, open_test_device};
 use ash::vk;
-use lavashell_draw::{BlendMode, Program, ProgramId, ProgramLayer, ReadsCoverage};
+use lavashell_draw::{BlendMode, MaskPrecision, Program, ProgramId, ProgramLayer, ReadsCoverage};
 use lavashell_draw_shaders::{
     BlendRoute, BlurStep, Brushing, ExternalBrushing, MenuGroup, MenuGroups, ProgramBrushing,
     ShaderFeature, ShaderGroup,
@@ -114,6 +114,9 @@ fn manifest_round_trips_every_persistable_pipeline_key_variant() -> Result<(), M
     keys.push(PersistablePipelineKey::Decode);
     keys.push(PersistablePipelineKey::HalveLevel);
     keys.push(PersistablePipelineKey::PlaceLevel);
+    for precision in MaskPrecision::ALL {
+        keys.push(PersistablePipelineKey::ShadowMask(precision));
+    }
 
     let mut unique = Vec::new();
     let mut seen = HashSet::new();
@@ -339,6 +342,10 @@ fn manifest_rejects_unknown_or_invalid_entry_codes() -> Result<(), ManifestTestF
     assert_eq!(
         decode_manifest(&with_single_entry(&[KIND_ENCODE, 99]), &identity),
         Err(DrawnPipelinesDefect::UnknownOutputTexels { code: 99 })
+    );
+    assert_eq!(
+        decode_manifest(&with_single_entry(&[KIND_SHADOW_MASK, 99]), &identity),
+        Err(DrawnPipelinesDefect::UnknownShadowMaskFormat { code: 99 })
     );
     Ok(())
 }

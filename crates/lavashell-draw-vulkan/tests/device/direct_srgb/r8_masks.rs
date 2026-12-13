@@ -1,11 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::super::device_target::{TARGET_USAGE, TargetOutput, pixels_of, target_request};
 use super::super::pack_support::{NoExternals, NoPrograms, TestAtlasHost, mask_staging};
-use super::super::{PARITY_SPACE, VulkanTestFailure, parity_with_reference, record, rect, rounded};
-use super::{DIRECT_SRGB_OUTPUT, assert_parity, draw_on_sampled_target, point};
+use super::super::{
+    PARITY_SPACE, VulkanTestFailure, parity_with_reference, record, rect, rounded, with_test_device,
+};
+use super::{DIRECT_SRGB_OUTPUT, assert_parity, point};
+use ash::vk;
 use lavashell_draw::{
-    AffineTransform, AtlasFormat, DrawError, FillRule, FramePlanner, FrameSceneRef, FrameSession,
-    FramesInFlight, GlyphAtlas, OutputColorSpace, Paint, PathCommand, PathContour, PathData,
-    PixelExtent, PositiveScalar, RoundedRect, RoundedShadow, ShadowInterior, WorkingColor,
+    AffineTransform, AtlasFormat, CanvasBackend, CompletedFrame, DrawError, ExecutionPlan,
+    FillRule, FramePlanner, FrameSceneRef, FrameSession, FramesInFlight, GlyphAtlas,
+    OutputColorSpace, Paint, PathCommand, PathContour, PathData, PixelExtent, PositiveScalar,
+    RoundedRect, RoundedShadow, ShadowInterior, WorkingColor,
 };
 use lavashell_draw_gpu::{
     FrameData, FrameShading, InstanceSpace, PathTileCache, PieceRouting, RootInputs, RootStart,
@@ -14,7 +19,71 @@ use lavashell_draw_gpu::{
 use lavashell_draw_shaders::{DualSource, Partition};
 use lavashell_draw_vulkan::VulkanDrawError;
 use lavashell_test_draw_gpu::StandInSampling;
+use lavashell_test_draw_reference::PixelBuffer;
+use lavashell_test_vulkan_readback::{ImageContents, ReadableImageRequest, TargetRest};
+use lavashell_vulkan::RenderTarget;
 use std::sync::Arc;
+
+fn draw_sampled_frames(
+    output: TargetOutput,
+    plan: &ExecutionPlan,
+    frames: usize,
+) -> Result<(Vec<CompletedFrame>, PixelBuffer), VulkanTestFailure> {
+    with_test_device(|test_device| {
+        let request = ReadableImageRequest {
+            usage: TARGET_USAGE | vk::ImageUsageFlags::SAMPLED,
+            ..target_request(
+                plan.extent(),
+                output.format,
+                ImageContents::Cleared([0.0; 4]),
+            )
+        };
+        let mut target = test_device.reader.with_reader(|reader| {
+            reader.target(
+                &test_device.device,
+                &request,
+                output.color_space,
+                TargetRest::Kept(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
+            )
+        })?;
+        let mut completed = Vec::with_capacity(frames);
+        for _ in 0..frames {
+            completed.push(target.draw(|frame| test_device.backend.execute_plan(frame, plan))??);
+        }
+        let bytes = test_device
+            .reader
+            .with_reader(|reader| reader.read(&target))?;
+        CanvasBackend::<RenderTarget>::retire(&mut test_device.backend, target.key());
+        Ok((completed, pixels_of(output.format, plan.extent(), &bytes)?))
+    })
+}
+
+pub(in super::super) fn draw_on_sampled_target(
+    output: TargetOutput,
+    plan: &ExecutionPlan,
+) -> Result<(CompletedFrame, PixelBuffer), VulkanTestFailure> {
+    let (frames, pixels) = draw_sampled_frames(output, plan, 1)?;
+    Ok((
+        frames
+            .into_iter()
+            .next()
+            .ok_or(VulkanTestFailure::NoFrames)?,
+        pixels,
+    ))
+}
+
+pub(in super::super) fn draw_sampled_pass_counts(
+    output: TargetOutput,
+    plan: &ExecutionPlan,
+    frames: usize,
+) -> Result<(Vec<usize>, PixelBuffer), VulkanTestFailure> {
+    let (completed, pixels) = draw_sampled_frames(output, plan, frames)?;
+    let passes = completed
+        .into_iter()
+        .map(|frame| frame.metrics.pass_count)
+        .collect();
+    Ok((passes, pixels))
+}
 
 fn icon_diamond() -> Result<Arc<PathData>, DrawError> {
     Ok(Arc::new(PathData::from_contours(vec![PathContour::new(
@@ -64,10 +133,10 @@ fn path_and_shadow_scene(session: &mut FrameSession) -> Result<FrameSceneRef<'_>
     }))
 }
 
-fn uploaded_mask_formats(
+fn scheduled_mask_formats(
     plan: &lavashell_draw::ExecutionPlan,
     working_space: WorkingSpace,
-) -> Result<Vec<AtlasFormat>, VulkanTestFailure> {
+) -> Result<(Vec<AtlasFormat>, Vec<AtlasFormat>), VulkanTestFailure> {
     let partition = Partition::specialized();
     let mut atlas = GlyphAtlas::new(&TestAtlasHost);
     let mut space = InstanceSpace::new(());
@@ -98,11 +167,13 @@ fn uploaded_mask_formats(
             working_space,
         )
         .map_err(VulkanDrawError::from)?;
-    Ok(frame
-        .mask_uploads
-        .iter()
+    let uploads = (frame.mask_uploads.iter())
         .map(|upload| upload.slot.format)
-        .collect())
+        .collect();
+    let shadow_renders = (frame.shadow_mask_renders.iter())
+        .map(|render| render.slot.format)
+        .collect();
+    Ok((uploads, shadow_renders))
 }
 
 fn glow_over_black_scene(session: &mut FrameSession) -> Result<FrameSceneRef<'_>, DrawError> {
@@ -138,16 +209,16 @@ fn cached_path_and_shadow_masks_use_r8_on_srgb_and_r16f_on_f16_with_gpu_parity()
     let plan = FramePlanner::default().plan(scene)?;
 
     assert_eq!(
-        uploaded_mask_formats(&plan, WorkingSpace::LinearSrgb)?,
-        [AtlasFormat::R8, AtlasFormat::R8]
+        scheduled_mask_formats(&plan, WorkingSpace::LinearSrgb)?,
+        (vec![AtlasFormat::R8], vec![AtlasFormat::R8])
     );
     assert_eq!(
-        uploaded_mask_formats(&plan, WorkingSpace::LinearRec2020)?,
-        [AtlasFormat::R16F, AtlasFormat::R16F]
+        scheduled_mask_formats(&plan, WorkingSpace::LinearRec2020)?,
+        (vec![AtlasFormat::R16F], vec![AtlasFormat::R16F])
     );
 
-    let (srgb_completed, srgb_pixels) = draw_on_sampled_target(DIRECT_SRGB_OUTPUT, &plan)?;
-    assert_eq!(srgb_completed.metrics.pass_count, 1);
+    let (srgb_passes, srgb_pixels) = draw_sampled_pass_counts(DIRECT_SRGB_OUTPUT, &plan, 2)?;
+    assert_eq!(srgb_passes, [2, 1]);
     assert_parity(
         &srgb_pixels,
         scene,
@@ -163,11 +234,11 @@ fn cached_path_and_shadow_masks_use_r8_on_srgb_and_r16f_on_f16_with_gpu_parity()
     let glow_scene = glow_over_black_scene(&mut session)?;
     let glow_plan = FramePlanner::default().plan(glow_scene)?;
     assert_eq!(
-        uploaded_mask_formats(&glow_plan, WorkingSpace::LinearSrgb)?,
-        [AtlasFormat::R16F]
+        scheduled_mask_formats(&glow_plan, WorkingSpace::LinearSrgb)?,
+        (Vec::new(), vec![AtlasFormat::R16F])
     );
-    let (glow_completed, glow_pixels) = draw_on_sampled_target(DIRECT_SRGB_OUTPUT, &glow_plan)?;
-    assert_eq!(glow_completed.metrics.pass_count, 1);
+    let (glow_passes, glow_pixels) = draw_sampled_pass_counts(DIRECT_SRGB_OUTPUT, &glow_plan, 2)?;
+    assert_eq!(glow_passes, [2, 1]);
     assert_parity(
         &glow_pixels,
         glow_scene,

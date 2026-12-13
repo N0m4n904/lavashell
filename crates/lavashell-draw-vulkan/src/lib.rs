@@ -30,6 +30,7 @@ mod resources;
 mod sampled_state;
 mod shader_calibration;
 mod shader_routing;
+mod shadow_masks;
 mod spirv_programs;
 mod staged_uploads;
 mod steps;

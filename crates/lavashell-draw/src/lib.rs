@@ -79,7 +79,7 @@ pub use glyph::{
     AtlasFormat, AtlasMaskKey, AtlasPlacement, AtlasSlot, GlyphAtlas, GlyphAtlasFull,
     GlyphAtlasHost, GlyphDrawing, GlyphFaceId, GlyphMask, GlyphMaskKey, GlyphMaskKind,
     GlyphMaskPixels, GlyphMasks, GlyphPositioning, GlyphRun, GlyphsShape, MaskPrecision,
-    OptionalAtlasPlacement, OptionalMaskCadence, PathMaskKey, PathMaskMode, PathMaskSpec,
+    OptionalAtlasPlacement, OptionalAtlasReservation, PathMaskKey, PathMaskMode, PathMaskSpec,
     PositionedGlyph, RAMP_SAMPLES, RampEncoding, RampMaskKey, RampMaskSpec, ResidentHandle,
     RunGlyph, ShadowMaskKey, ShadowMaskPlan, SubpixelOrigin,
 };

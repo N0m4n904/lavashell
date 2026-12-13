@@ -5,6 +5,7 @@ use bytemuck::Pod;
 use lavashell_draw_gpu::CountedValue;
 use lavashell_draw_shaders::records::{
     BlurConstants, DecodeConstants, DrawConstants, EncodeConstants, LevelConstants,
+    ShadowMaskConstants,
 };
 use lavashell_webgpu::{
     BindingResource, Buffer, BufferWrite, DynamicOffset, UniformBlockLayout, UniformBlocks,
@@ -45,6 +46,7 @@ impl FrameConstants {
             size_of::<EncodeConstants>(),
             size_of::<DecodeConstants>(),
             size_of::<LevelConstants>(),
+            size_of::<ShadowMaskConstants>(),
         ]
         .into_iter()
         .fold(0, usize::max);

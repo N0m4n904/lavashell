@@ -46,6 +46,7 @@ fn parse(
         ShaderProgram::Decode => Program::parse_decode(target),
         ShaderProgram::Copy => Program::parse_copy(target),
         ShaderProgram::Levels => Program::parse_levels(target),
+        ShaderProgram::ShadowMask => Program::parse_shadow_mask(target),
         ShaderProgram::Registered(id) => {
             let body = (registered.programs())
                 .find_map(|(registered_id, body)| (registered_id == id).then_some(body))

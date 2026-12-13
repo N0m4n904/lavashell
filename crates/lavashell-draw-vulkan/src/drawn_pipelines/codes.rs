@@ -2,7 +2,7 @@
 use super::DrawnPipelinesDefect;
 use crate::output_encode::OutputTexels;
 use crate::pipelines::TargetFormat;
-use lavashell_draw::BlendMode;
+use lavashell_draw::{BlendMode, MaskPrecision};
 use lavashell_draw_shaders::{
     BlendRoute, BlurStep, Brushing, ShaderFeature, ShaderFeatures, ShaderGroup,
 };
@@ -206,4 +206,22 @@ pub(super) fn output_texels_of_code(code: u8) -> Result<OutputTexels, DrawnPipel
     decode_from(&OutputTexels::ALL, code, output_texels_code, |code| {
         DrawnPipelinesDefect::UnknownOutputTexels { code }
     })
+}
+
+pub(super) const fn shadow_mask_precision_code(precision: MaskPrecision) -> u8 {
+    match precision {
+        MaskPrecision::Unorm8 => 1,
+        MaskPrecision::Float16 => 2,
+    }
+}
+
+pub(super) fn shadow_mask_precision_of_code(
+    code: u8,
+) -> Result<MaskPrecision, DrawnPipelinesDefect> {
+    decode_from(
+        &MaskPrecision::ALL,
+        code,
+        shadow_mask_precision_code,
+        |code| DrawnPipelinesDefect::UnknownShadowMaskFormat { code },
+    )
 }

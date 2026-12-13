@@ -2,9 +2,11 @@
 use crate::error::WebGpuDrawError;
 use crate::textures::{TargetTexture, texel_staging, texture_size};
 use crate::uploads::TexelUpload;
-use lavashell_draw::{AtlasFormat, AtlasSlot, FramesInFlight, GlyphAtlas, GlyphAtlasHost};
+use lavashell_draw::{
+    AtlasFormat, AtlasSlot, FramesInFlight, GlyphAtlas, GlyphAtlasHost, MaskPrecision,
+};
 use lavashell_draw_gpu::{
-    AtlasPage, CountedValue, GlyphPages, MaskStaging, MaskUpload, StagedBytes,
+    AtlasPage, CountedValue, GlyphPages, MaskStaging, MaskUpload, ShadowMaskRender, StagedBytes,
 };
 use lavashell_enum_values::FlagSet;
 use lavashell_webgpu::{
@@ -63,17 +65,29 @@ fn page_texture(
 ) -> Result<TargetTexture, WebGpuDrawError> {
     let size = texture_size(page_side, page_side)
         .ok_or(WebGpuDrawError::too_large(CountedValue::PixelCoordinate))?;
+    let uses = if MaskPrecision::ALL
+        .into_iter()
+        .any(|precision| precision.atlas_format() == format)
+    {
+        TextureUses::new([
+            TextureUse::Sampled,
+            TextureUse::CopyDestination,
+            TextureUse::RenderAttachment,
+        ])
+    } else {
+        TextureUses::new([TextureUse::Sampled, TextureUse::CopyDestination])
+    };
     TargetTexture::new(
         device,
         TextureDescription {
             format: page_format(format),
             size,
-            uses: TextureUses::new([TextureUse::Sampled, TextureUse::CopyDestination]),
+            uses,
         },
     )
 }
 
-fn slot_region(slot: &AtlasSlot) -> Option<TexelRegion> {
+pub(crate) fn slot_region(slot: &AtlasSlot) -> Option<TexelRegion> {
     Some(TexelRegion {
         origin: TexelOrigin {
             x: slot.left,
@@ -108,8 +122,11 @@ impl SurfaceGlyphs {
         &mut self,
         device: &Arc<WebGpuDevice>,
         uploads: &[MaskUpload],
+        shadow_masks: &[ShadowMaskRender],
     ) -> Result<Vec<MaskWrite>, WebGpuDrawError> {
-        (self.pages).hold_pages(uploads, |format, side| page_texture(device, format, side))?;
+        let slots = (uploads.iter().map(|upload| upload.slot))
+            .chain(shadow_masks.iter().map(|render| render.slot));
+        (self.pages).hold_pages(slots, |format, side| page_texture(device, format, side))?;
         (uploads.iter())
             .filter_map(|upload| {
                 let region = slot_region(&upload.slot)?;

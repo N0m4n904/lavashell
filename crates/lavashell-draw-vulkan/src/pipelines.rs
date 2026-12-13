@@ -9,12 +9,12 @@ use crate::output_encode::OutputTexels;
 use crate::program_modules::{PipelineShape, ProgramModules, ProgramWords, ValidatedProgram};
 use crate::spirv_programs::words;
 use crate::steps::Shading;
-use lavashell_draw::{DrawError, ProgramId, ProgramLayer, RegisteredProgram};
+use lavashell_draw::{DrawError, MaskPrecision, ProgramId, ProgramLayer, RegisteredProgram};
 use lavashell_draw_gpu::ProgramSupport;
 use lavashell_draw_shaders::{
     BlendRoute, BlurStep, Brushing, COPY_ENTRY, COVER_VERTEX_ENTRY, DECODE_ENTRY, DualSource,
-    ENCODE_ENTRY, HALVE_LEVEL_ENTRY, PLACE_LEVEL_ENTRY, Program, ProgramBrushing, ShaderGroup,
-    ShaderProgram, ShaderTarget, VS_INDEXED_ENTRY,
+    ENCODE_ENTRY, HALVE_LEVEL_ENTRY, PLACE_LEVEL_ENTRY, Program, ProgramBrushing,
+    SHADOW_MASK_ENTRY, ShaderGroup, ShaderProgram, ShaderTarget, VS_INDEXED_ENTRY,
 };
 use lavashell_vulkan::{
     AttachmentLoad, Blend, Device, GraphicsPipeline, PipelineCache, PipelineLayout, RenderPass,
@@ -40,6 +40,7 @@ pub(crate) enum PipelineKey {
     Copy(TargetFormat),
     HalveLevel,
     PlaceLevel,
+    ShadowMask(MaskPrecision),
 }
 
 pub(crate) struct Pipelines {
@@ -70,6 +71,7 @@ impl PipelineKey {
             Self::Decode => ShaderProgram::Decode,
             Self::Copy(_) => ShaderProgram::Copy,
             Self::HalveLevel | Self::PlaceLevel => ShaderProgram::Levels,
+            Self::ShadowMask(_) => ShaderProgram::ShadowMask,
         }
     }
 
@@ -82,7 +84,8 @@ impl PipelineKey {
             | Self::Decode
             | Self::Copy(_)
             | Self::HalveLevel
-            | Self::PlaceLevel => COVER_VERTEX_ENTRY,
+            | Self::PlaceLevel
+            | Self::ShadowMask(_) => COVER_VERTEX_ENTRY,
         }
     }
 
@@ -97,6 +100,7 @@ impl PipelineKey {
             Self::Copy(_) => COPY_ENTRY,
             Self::HalveLevel => HALVE_LEVEL_ENTRY,
             Self::PlaceLevel => PLACE_LEVEL_ENTRY,
+            Self::ShadowMask(_) => SHADOW_MASK_ENTRY,
         }
     }
 
@@ -109,7 +113,8 @@ impl PipelineKey {
             | Self::Decode
             | Self::Copy(_)
             | Self::HalveLevel
-            | Self::PlaceLevel => ShaderPrecision::Full,
+            | Self::PlaceLevel
+            | Self::ShadowMask(_) => ShaderPrecision::Full,
         }
     }
 }
@@ -132,6 +137,9 @@ fn words_of(
         ShaderProgram::Decode => ProgramWords::Separate(parsed(Program::parse_decode(target))?),
         ShaderProgram::Copy => ProgramWords::Separate(parsed(Program::parse_copy(target))?),
         ShaderProgram::Levels => ProgramWords::Separate(parsed(Program::parse_levels(target))?),
+        ShaderProgram::ShadowMask => {
+            ProgramWords::Separate(parsed(Program::parse_shadow_mask(target))?)
+        }
         ShaderProgram::External => {
             ProgramWords::Combining(parsed(Program::parse_external(target))?, EXTERNAL_PAIR)
         }
@@ -285,7 +293,8 @@ impl Pipelines {
             PersistablePipelineKey::Blur(..)
             | PersistablePipelineKey::Decode
             | PersistablePipelineKey::HalveLevel
-            | PersistablePipelineKey::PlaceLevel => true,
+            | PersistablePipelineKey::PlaceLevel
+            | PersistablePipelineKey::ShadowMask(_) => true,
         }
     }
 
@@ -378,6 +387,10 @@ impl Pipelines {
             PipelineKey::PlaceLevel => {
                 let layout = Arc::clone(&layouts.levels);
                 self.build_shape(key, &shapes.working.loading, &layout, None)
+            }
+            PipelineKey::ShadowMask(precision) => {
+                let layout = Arc::clone(&layouts.shadow_mask);
+                self.build_shape(key, shapes.shadow_mask_pass(precision), &layout, None)
             }
         }
     }

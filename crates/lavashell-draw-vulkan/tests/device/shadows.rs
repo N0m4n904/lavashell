@@ -1,8 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{VulkanTestFailure, parity_with_reference, rect, rounded};
+use super::direct_srgb::{DIRECT_SRGB_OUTPUT, assert_parity, draw_sampled_pass_counts};
+use super::{
+    PARITY_SPACE, VulkanTestFailure, draw_planned, parity_of_drawn, parity_with_reference, rect,
+    rounded, with_test_device,
+};
 use lavashell_draw::{
-    AffineTransform, CornerRadii, CornerRadius, DrawError, FrameSceneRef, FrameSession, LeafDraft,
-    PixelExtent, PositiveScalar, RoundedRect, RoundedShadow, ShadowInterior, WorkingColor,
+    AffineTransform, CornerRadii, CornerRadius, DrawError, ExecutionPlan, FramePlanner,
+    FrameSceneRef, FrameSession, LeafDraft, MaskPrecision, OutputColorSpace, PassKind, PixelExtent,
+    PositiveScalar, PrimitiveShape, RoundedRect, RoundedShadow, ShadowInterior, ShadowMaskPlan,
+    ShadowParameters, WorkingColor,
 };
 
 const SIGMAS: [f64; 10] = [0.2, 0.5, 1.0, 1.09, 1.1, 2.0, 4.0, 8.0, 24.0, 48.0];
@@ -115,6 +121,20 @@ fn assert_shadows_match_reference(
     Ok(())
 }
 
+fn first_shadow_parameters(plan: &ExecutionPlan) -> Option<&ShadowParameters> {
+    plan.passes().iter().find_map(|pass| {
+        let PassKind::Geometry(geometry) = pass else {
+            return None;
+        };
+        plan.batches_of(geometry).iter().find_map(|batch| {
+            plan.ops_of(batch).iter().find_map(|op| match op.shape() {
+                PrimitiveShape::Shadow { params, .. } => Some(params),
+                _ => None,
+            })
+        })
+    })
+}
+
 #[test]
 fn vulkan_matches_reference_on_shadows_of_every_corner_shape_at_every_sigma()
 -> Result<(), VulkanTestFailure> {
@@ -172,5 +192,96 @@ fn vulkan_matches_reference_on_shadows_under_scale_rotation_and_skew()
             }
         }
     }
+    Ok(())
+}
+
+#[test]
+fn gpu_rendered_shadow_masks_match_reference_across_formats_steps_shapes_and_interiors()
+-> Result<(), VulkanTestFailure> {
+    let sharp = rounded([16.0, 14.0, 72.0, 56.0], 0.0)?;
+    let elliptical = RoundedRect::new(
+        rect(96.25, 18.5, 158.25, 62.5)?,
+        elliptical_corners([(14.0, 8.0), (8.0, 14.0), (16.0, 10.0), (6.0, 12.0)])?,
+    );
+    let rounded_card = rounded([32.0, 74.0, 144.0, 114.0], 14.0)?;
+    let cases = [
+        (sharp, 2.0, ShadowInterior::Drawn, false, false),
+        (elliptical, 6.0, ShadowInterior::Cut, false, false),
+        (sharp, 24.0, ShadowInterior::Cut, true, false),
+        (rounded_card, 48.0, ShadowInterior::Drawn, true, true),
+    ];
+    for (caster, sigma, interior, expect_r8_coarsened, expect_r16f_coarsened) in cases {
+        let dark = RoundedShadow {
+            caster,
+            sigma: PositiveScalar::new(sigma)?,
+            color: WorkingColor::from_srgb_u8(0, 0, 0, 170),
+            interior,
+        };
+        let mut session = FrameSession::default();
+        let dark_scene = shadow_scene(&mut session, BACKDROPS[1], |leaf, _color| {
+            leaf.rounded_shadow(dark);
+        })?;
+        let dark_plan = FramePlanner::default().plan(dark_scene)?;
+        let params = first_shadow_parameters(&dark_plan).ok_or(DrawError::GeometryOverflow)?;
+        let r8_plan = ShadowMaskPlan::of(params, 4096, MaskPrecision::Unorm8)
+            .ok_or(DrawError::GeometryOverflow)?;
+        let r16f_plan = ShadowMaskPlan::of(params, 4096, MaskPrecision::Float16)
+            .ok_or(DrawError::GeometryOverflow)?;
+        if expect_r8_coarsened {
+            assert!(r8_plan.step()[0] > 1 && r8_plan.step()[1] > 1);
+        } else {
+            assert_eq!(r8_plan.step(), [1, 1]);
+        }
+        if expect_r16f_coarsened {
+            assert!(r16f_plan.step()[0] > 1 && r16f_plan.step()[1] > 1);
+        } else {
+            assert_eq!(r16f_plan.step(), [1, 1]);
+        }
+
+        let (srgb_passes, srgb_pixels) =
+            draw_sampled_pass_counts(DIRECT_SRGB_OUTPUT, &dark_plan, 2)?;
+        assert_eq!(srgb_passes, [2, 1]);
+        assert_parity(
+            &srgb_pixels,
+            dark_scene,
+            OutputColorSpace::SrgbRgba8EncodedOnWrite,
+            1,
+            &format!("R8 GPU shadow mask sigma={sigma} interior={interior:?}"),
+        )?;
+
+        let (r16f_plan_drawn, r16f_drawn) =
+            with_test_device(|test_device| draw_planned(test_device, dark_scene, PARITY_SPACE))?;
+        assert_eq!(r16f_drawn.completed.metrics.pass_count, 3);
+        parity_of_drawn(dark_scene, &r16f_plan_drawn, &r16f_drawn)?.assert_within_bounds(&format!(
+            "R16F GPU shadow mask sigma={sigma} interior={interior:?}"
+        ));
+    }
+    Ok(())
+}
+
+#[test]
+fn gpu_rendered_shadow_mask_stays_resident_on_second_frame_with_parity()
+-> Result<(), VulkanTestFailure> {
+    let rounded_card = rounded([32.0, 74.0, 144.0, 114.0], 14.0)?;
+    let sigma_24 = PositiveScalar::new(24.0)?;
+    let mut session = FrameSession::default();
+    let multi_frame_scene = shadow_scene(&mut session, BACKDROPS[1], |leaf, _color| {
+        leaf.rounded_shadow(RoundedShadow {
+            caster: rounded_card,
+            sigma: sigma_24,
+            color: WorkingColor::from_srgb_u8(0, 0, 0, 170),
+            interior: ShadowInterior::Cut,
+        });
+    })?;
+    let plan = FramePlanner::default().plan(multi_frame_scene)?;
+    let (passes, warm_pixels) = draw_sampled_pass_counts(DIRECT_SRGB_OUTPUT, &plan, 2)?;
+    assert_eq!(passes, [2, 1]);
+    assert_parity(
+        &warm_pixels,
+        multi_frame_scene,
+        OutputColorSpace::SrgbRgba8EncodedOnWrite,
+        1,
+        "warm resident R8 GPU shadow mask",
+    )?;
     Ok(())
 }

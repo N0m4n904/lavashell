@@ -23,7 +23,7 @@ mod working_space;
 
 use crate::error::{CountedValue, GpuDrawError};
 use crate::frame_inputs::{ExternalSamplingKey, ProgramSupport, RootInputs};
-use crate::glyph_pages::MaskUpload;
+use crate::glyph_pages::{MaskUpload, ShadowMaskRender};
 use crate::instance_space::InstanceSpace;
 use crate::staged_bytes::{MaskStaging, SpaceWrite, StagedBytes};
 use crate::steps::{PassClear, PassStart, RootStart, Step};
@@ -83,6 +83,7 @@ pub struct FrameData<Sampling> {
     pub space_writes: Vec<SpaceWrite>,
     space_blocks: usize,
     pub mask_uploads: Vec<MaskUpload>,
+    pub shadow_mask_renders: Vec<ShadowMaskRender>,
     pub image_uses: Vec<ImageUse>,
     pub external_uses: Vec<ExternalImageId>,
     pub timed_spans: Vec<TimedSpan>,
@@ -136,6 +137,7 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
             space_writes: Vec::new(),
             space_blocks: 0,
             mask_uploads: Vec::new(),
+            shadow_mask_renders: Vec::new(),
             image_uses: Vec::new(),
             external_uses: Vec::new(),
             timed_spans: Vec::new(),
@@ -232,6 +234,7 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
         self.staged_bytes.clear();
         self.space_writes.clear();
         self.mask_uploads.clear();
+        self.shadow_mask_renders.clear();
         self.image_uses.clear();
         self.external_uses.clear();
         self.timed_spans.clear();

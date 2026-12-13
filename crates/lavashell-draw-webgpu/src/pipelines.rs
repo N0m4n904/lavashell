@@ -5,12 +5,13 @@ use crate::layouts::Layouts;
 use crate::output_encode::OutputTexels;
 use crate::shader_modules::ShaderModules;
 use crate::steps::Shading;
-use lavashell_draw::{BlendMode, DrawError, ProgramId, ProgramLayer};
+use lavashell_draw::{BlendMode, DrawError, MaskPrecision, ProgramId, ProgramLayer};
 use lavashell_draw_gpu::ProgramSupport;
 use lavashell_draw_shaders::{
     BlendRoute, BlurOutput, BlurStep, Brushing, COVER_VERTEX_ENTRY, Coverage, DECODE_ENTRY,
     DualSource, ENCODE_ENTRY, FILL_ENTRY, HALVE_LEVEL_ENTRY, MenuGroup, PLACE_LEVEL_ENTRY,
-    Partition, ProgramBrushing, ShaderGroup, ShaderProgram, ShaderTarget, VS_INDEXED_ENTRY,
+    Partition, ProgramBrushing, SHADOW_MASK_ENTRY, ShaderGroup, ShaderProgram, ShaderTarget,
+    VS_INDEXED_ENTRY,
 };
 use lavashell_enum_values::FlagSet;
 use lavashell_webgpu::{
@@ -36,6 +37,13 @@ const fn blur_output(format: TextureFormat) -> BlurOutput {
     }
 }
 
+const fn shadow_mask_texture_format(precision: MaskPrecision) -> TextureFormat {
+    match precision {
+        MaskPrecision::Unorm8 => TextureFormat::R8Unorm,
+        MaskPrecision::Float16 => TextureFormat::R16Float,
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum PipelineKey {
     Draw(Brushing, BlendRoute, ShaderGroup),
@@ -46,6 +54,7 @@ pub(crate) enum PipelineKey {
     Fill,
     HalveLevel,
     PlaceLevel,
+    ShadowMask(MaskPrecision),
 }
 
 pub struct WebGpuPipelines {
@@ -74,6 +83,7 @@ impl PipelineKey {
             Self::Encode(_) => ShaderProgram::Encode,
             Self::Decode | Self::Fill => ShaderProgram::Decode,
             Self::HalveLevel | Self::PlaceLevel => ShaderProgram::Levels,
+            Self::ShadowMask(_) => ShaderProgram::ShadowMask,
         }
     }
 
@@ -86,7 +96,8 @@ impl PipelineKey {
             | Self::Decode
             | Self::Fill
             | Self::HalveLevel
-            | Self::PlaceLevel => None,
+            | Self::PlaceLevel
+            | Self::ShadowMask(_) => None,
         }
     }
 
@@ -99,7 +110,8 @@ impl PipelineKey {
             | Self::Decode
             | Self::Fill
             | Self::HalveLevel
-            | Self::PlaceLevel => COVER_VERTEX_ENTRY,
+            | Self::PlaceLevel
+            | Self::ShadowMask(_) => COVER_VERTEX_ENTRY,
         }
     }
 
@@ -113,6 +125,7 @@ impl PipelineKey {
             Self::Fill => FILL_ENTRY,
             Self::HalveLevel => HALVE_LEVEL_ENTRY,
             Self::PlaceLevel => PLACE_LEVEL_ENTRY,
+            Self::ShadowMask(_) => SHADOW_MASK_ENTRY,
         }
     }
 
@@ -124,6 +137,7 @@ impl PipelineKey {
             Self::Blur(_) => BLUR_FORMAT,
             Self::HalveLevel => LEVEL_FORMAT,
             Self::Encode(texels) => texels.format(),
+            Self::ShadowMask(precision) => shadow_mask_texture_format(precision),
         }
     }
 
@@ -140,6 +154,7 @@ impl PipelineKey {
             Self::Encode(_) | Self::Decode | Self::Fill | Self::HalveLevel | Self::PlaceLevel => {
                 layouts.single_source()
             }
+            Self::ShadowMask(_) => layouts.constants_only(),
         }
     }
 }
@@ -186,6 +201,7 @@ fn every_key(
         .chain(registered)
         .chain(BlurStep::ALL.map(PipelineKey::Blur))
         .chain(OutputTexels::ALL.map(PipelineKey::Encode))
+        .chain(MaskPrecision::ALL.map(PipelineKey::ShadowMask))
         .chain([
             PipelineKey::Decode,
             PipelineKey::Fill,

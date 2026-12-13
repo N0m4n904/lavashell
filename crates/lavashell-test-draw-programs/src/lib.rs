@@ -80,6 +80,7 @@ pub fn every_program(target: ShaderTarget) -> Result<Vec<Program>, ProgramsFailu
         Program::parse_decode(target),
         Program::parse_copy(target),
         Program::parse_levels(target),
+        Program::parse_shadow_mask(target),
     ]
     .into_iter()
     .collect::<Result<Vec<_>, _>>()?;

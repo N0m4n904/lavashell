@@ -6,7 +6,7 @@ use crate::blend_route::DualSource;
 use naga::ResourceBinding;
 use std::collections::HashSet;
 
-const PROGRAMS_WITHOUT_ARGUMENTS: [ShaderProgram; 7] = [
+const PROGRAMS_WITHOUT_ARGUMENTS: [ShaderProgram; 8] = [
     ShaderProgram::External,
     ShaderProgram::Blur(BlurOutput::Float16),
     ShaderProgram::Blur(BlurOutput::Unorm8),
@@ -14,6 +14,7 @@ const PROGRAMS_WITHOUT_ARGUMENTS: [ShaderProgram; 7] = [
     ShaderProgram::Decode,
     ShaderProgram::Copy,
     ShaderProgram::Levels,
+    ShaderProgram::ShadowMask,
 ];
 
 fn bound_globals(program: &Program) -> Vec<(String, ResourceBinding)> {

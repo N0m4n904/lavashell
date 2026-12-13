@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{OutlinePackTestFailure, glyph_run_of_size, gradient, pack_scene, rounded_rect, solid};
 use crate::error::GpuDrawError;
-use crate::packing::test_support::{pack_settled_specialized, pack_specialized};
+use crate::packing::test_support::pack_specialized;
 use lavashell_draw::{
     BackdropBlur, BlurEdgeMode, Clip, ClipShape, ClipSide, DrawError, FillRule, GlyphRun, Group,
     PathCommand, PathContour, PathData, PixelRect, PositiveScalar, RetainedLeaf, RoundedRect,
@@ -201,7 +201,7 @@ fn retained_leaf_children_enclosed_in_rounded_placement_clip_strip_clips_while_c
         recorded.fill_path(enclosed_icon, FillRule::NonZero, solid());
         recorded.rounded_shadow(enclosed_shadow);
     })?;
-    let enclosed_packed = pack_settled_specialized(512, |draft| {
+    let enclosed_packed = pack_specialized(512, |draft| {
         draft.clipped(card, |inside| {
             inside.place_retained(&enclosed_leaf);
         });

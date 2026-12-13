@@ -29,11 +29,11 @@ const CARD_OUTLINES: usize = 1;
 const BAND_OUTLINES: usize = 2;
 const BAND_STRIPS: usize = 4;
 const SHADOW_OUTER_QUADS: usize = 4;
-const SHADOW_RIM_QUADS: usize = 4;
+const SHADOW_RIM_QUADS: usize = 8;
 const AXIS_CARD_QUADS: usize = 3 + 4;
 const AXIS_BAND_QUADS: usize = 4 + 8;
 const OVERLAPPING_SHADOW_WAVEFRONTS: u16 = (CARD_COLUMNS / 2 - 1) + CARD_ROWS;
-const GEOMETRY_DRAW_CALLS: u16 = OVERLAPPING_SHADOW_WAVEFRONTS * 3 + 1;
+const GEOMETRY_DRAW_CALLS: u16 = OVERLAPPING_SHADOW_WAVEFRONTS * 4 + 1;
 
 fn steady_frame_bytes() -> usize {
     let instances_per_card =
@@ -162,12 +162,14 @@ fn a_50_card_frame_takes_one_geometry_and_one_encode_pass_and_uploads_its_instan
         })
     };
     let (passes, draw_calls) = (2, usize::from(GEOMETRY_DRAW_CALLS) + 1);
-    for _ in 0..WARM_UP_FRAMES {
+    for warm_index in 0..WARM_UP_FRAMES {
         let warm_up = frame()?.metrics;
-        assert_eq!(
-            (warm_up.pass_count, warm_up.draw_calls),
+        let expected = if warm_index == 0 {
+            (passes + 1, draw_calls + 1)
+        } else {
             (passes, draw_calls)
-        );
+        };
+        assert_eq!((warm_up.pass_count, warm_up.draw_calls), expected);
     }
     let samples = (0..MEASURED_FRAMES)
         .map(|_| frame())

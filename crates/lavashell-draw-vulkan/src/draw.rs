@@ -17,8 +17,9 @@ use crate::recorder::Recorder;
 use crate::resources::GrowingBuffer;
 use crate::sampled_state::SAMPLED;
 use crate::shader_routing::{ShaderRouting, SubmittedFrame};
+use crate::shadow_masks::{frame_atlas_pages, record_shadow_masks, shadow_mask_pipelines};
 use crate::staged_uploads::{SpaceWrites, StagedUploads};
-use crate::steps::{FrameData, ImageTexture, Step};
+use crate::steps::FrameData;
 use crate::surface_state::{ResidentRootSpace, ResidentTarget, SurfaceImages};
 use crate::uploaded_images::{FrameImages, UploadedImages};
 use lavashell_draw::{
@@ -26,7 +27,7 @@ use lavashell_draw::{
     FramesInFlight, PassTimings, ThreadCpuStamp, UntimedPasses,
 };
 use lavashell_draw_gpu::{
-    AtlasPage, FrameShading, PathTileCache, StepWalker, SurfacePacking, TimedSpan, frame_cpu_time,
+    FrameShading, PathTileCache, StepWalker, SurfacePacking, TimedSpan, frame_cpu_time,
 };
 use lavashell_error_chain::erased_failure::ErasedFailure;
 use lavashell_ids::IdCounter;
@@ -287,6 +288,7 @@ impl DrawResources {
         }
         let decodes = self.frame.clear_over_host_pixels().is_some() || promotion.decodes();
         let used: Vec<_> = (frame_pipelines(&self.frame.steps, target_format))
+            .chain(shadow_mask_pipelines(&self.frame.shadow_mask_renders))
             .chain(root.pipelines(plan, decodes, path.encodes_output()))
             .chain(images.pipelines())
             .collect();
@@ -311,8 +313,11 @@ impl DrawResources {
             &space.buffer,
             self.blank.view(),
         )?;
-        let mut copies =
-            (surface.images.glyphs_mut()).prepare(&self.device, &self.frame.mask_uploads)?;
+        let mut copies = (surface.images.glyphs_mut()).prepare(
+            &self.device,
+            &self.frame.mask_uploads,
+            &self.frame.shadow_mask_renders,
+        )?;
         copies.extend(image_copies);
         let space = SpaceWrites::new(space, &self.frame.space_writes);
         let staged = StagedUploads::new(
@@ -334,7 +339,7 @@ impl DrawResources {
     fn record(
         &self,
         plan: &ExecutionPlan,
-        surface: &SurfaceFrame<'_>,
+        surface: &mut SurfaceFrame<'_>,
         root: &mut FrameRoot<'_>,
         inputs: RecordingInputs<'_>,
     ) -> Result<RecordedFrame, DrawError> {
@@ -361,6 +366,12 @@ impl DrawResources {
             }
         }
         let extent = plan.extent();
+        let (mask_passes, mask_draws) = record_shadow_masks(
+            &mut recording,
+            &self.pipelines,
+            surface.images.glyphs_mut(),
+            &self.frame.shadow_mask_renders,
+        )?;
         let (extra_passes, extra_draws) = record_root_start(
             &self.frame,
             &mut recording,
@@ -417,8 +428,8 @@ impl DrawResources {
             recorded: recording
                 .finish()
                 .map_err(VulkanDrawError::at(BackendStep::SubmitFrame))?,
-            passes: step_passes + extra_passes + end_passes,
-            draws: step_draws + extra_draws + end_draws,
+            passes: mask_passes + step_passes + extra_passes + end_passes,
+            draws: mask_draws + step_draws + extra_draws + end_draws,
         })
     }
 
@@ -434,18 +445,7 @@ impl DrawResources {
         (recording.track_resident(surface.root.resident())).map_err(&record)?;
         root.track(recording).map_err(&record)?;
         surface.images.track(recording)?;
-        let uploaded_pages =
-            (self.frame.mask_uploads.iter()).map(|upload| AtlasPage::of(&upload.slot));
-        let read_pages = (self.frame.steps.iter())
-            .flat_map(Step::runs)
-            .flat_map(|run| {
-                let ramp = match &run.image {
-                    Some(ImageTexture::Atlas(page)) => Some(*page),
-                    Some(ImageTexture::Uploaded(_) | ImageTexture::External { .. }) | None => None,
-                };
-                run.mask.into_iter().chain(ramp)
-            });
-        (surface.images.glyphs()).track_pages(recording, uploaded_pages.chain(read_pages))?;
+        (surface.images.glyphs()).track_pages(recording, frame_atlas_pages(&self.frame))?;
         images.track(recording)?;
         for bound in externals.values() {
             (recording.track_resident(bound.image()))

@@ -156,12 +156,8 @@ fn try_place_optional_with_skips_rasterization_when_atlas_cannot_fit_or_mask_is_
     let extent = PixelExtent::new(16, 16)?;
     let mask_key = AtlasMaskKey::Glyph(key(face, 10, GlyphMaskKind::Grayscale)?);
     let mut rasterized = 0_usize;
-    let no_room = constrained.try_place_optional_with(
-        mask_key.clone(),
-        AtlasFormat::R16F,
-        extent,
-        OptionalMaskCadence::Immediate,
-        || {
+    let no_room =
+        constrained.try_place_optional_with(mask_key.clone(), AtlasFormat::R16F, extent, || {
             rasterized += 1;
             Ok(Some(GlyphMask::new(
                 0,
@@ -169,8 +165,7 @@ fn try_place_optional_with_skips_rasterization_when_atlas_cannot_fit_or_mask_is_
                 extent,
                 GlyphMaskPixels::R16F(vec![0; extent.pixel_count()]),
             )?))
-        },
-    )?;
+        })?;
     assert_eq!(no_room, OptionalAtlasPlacement::NoRoom);
     assert_eq!(rasterized, 0);
     assert_eq!(constrained.page_count(AtlasFormat::R16F), 0);
@@ -181,158 +176,107 @@ fn try_place_optional_with_skips_rasterization_when_atlas_cannot_fit_or_mask_is_
         frames: FramesInFlight::default(),
         spare_memory_bytes: None,
     });
-    let too_large = unlimited.try_place_optional_with(
-        mask_key.clone(),
-        AtlasFormat::R8,
-        oversized,
-        OptionalMaskCadence::Immediate,
-        || {
+    let too_large =
+        unlimited.try_place_optional_with(mask_key.clone(), AtlasFormat::R8, oversized, || {
             rasterized += 1;
             Ok(None)
-        },
-    )?;
+        })?;
     assert_eq!(too_large, OptionalAtlasPlacement::NoRoom);
     assert_eq!(rasterized, 0);
 
-    let empty = unlimited.try_place_optional_with(
-        mask_key.clone(),
-        AtlasFormat::R8,
-        extent,
-        OptionalMaskCadence::Immediate,
-        || {
+    let empty =
+        unlimited.try_place_optional_with(mask_key.clone(), AtlasFormat::R8, extent, || {
             rasterized += 1;
             Ok(None)
-        },
-    )?;
+        })?;
     assert_eq!(empty, OptionalAtlasPlacement::Empty);
     assert_eq!(rasterized, 1);
     assert_eq!(unlimited.page_count(AtlasFormat::R8), 0);
 
-    let placed = unlimited.try_place_optional_with(
-        mask_key.clone(),
-        AtlasFormat::R8,
-        extent,
-        OptionalMaskCadence::Immediate,
-        || {
+    let placed =
+        unlimited.try_place_optional_with(mask_key.clone(), AtlasFormat::R8, extent, || {
             rasterized += 1;
             Ok(Some(gray(16, 16)?))
-        },
-    )?;
+        })?;
     let OptionalAtlasPlacement::Uploaded(slot, uploaded_mask) = placed else {
         return Err(AtlasTestFailure::Missing("uploaded optional mask"));
     };
     assert_eq!(uploaded_mask.extent(), extent);
     assert_eq!(rasterized, 2);
 
-    let resident = unlimited.try_place_optional_with(
-        mask_key,
-        AtlasFormat::R8,
-        extent,
-        OptionalMaskCadence::Immediate,
-        || {
-            rasterized += 1;
-            Ok(Some(gray(16, 16)?))
-        },
-    )?;
+    let resident = unlimited.try_place_optional_with(mask_key, AtlasFormat::R8, extent, || {
+        rasterized += 1;
+        Ok(Some(gray(16, 16)?))
+    })?;
     assert_eq!(resident, OptionalAtlasPlacement::Resident(slot));
     assert_eq!(rasterized, 2);
     Ok(())
 }
 
 #[test]
-fn after_repeat_cadence_promotes_only_after_committed_previous_frame()
+fn try_reserve_optional_reserves_reuses_and_rolls_back_uncommitted_slots()
 -> Result<(), AtlasTestFailure> {
     let face = face()?;
     let side: u32 = 32;
+    let glyph_budget = reserved_glyph_budget(side)?;
+    let mut constrained = GlyphAtlas::new(&Device {
+        largest_image_side: side,
+        frames: FramesInFlight::default(),
+        spare_memory_bytes: Some(glyph_budget),
+    });
+    let extent = PixelExtent::new(16, 16)?;
+    let mask_key = AtlasMaskKey::Glyph(key(face, 11, GlyphMaskKind::Grayscale)?);
+    assert_eq!(
+        constrained.try_reserve_optional(mask_key.clone(), AtlasFormat::R16F, extent),
+        OptionalAtlasReservation::NoRoom
+    );
+    assert_eq!(constrained.page_count(AtlasFormat::R16F), 0);
+
     let host = Device {
         largest_image_side: side,
         frames: FramesInFlight::default(),
         spare_memory_bytes: None,
     };
     let mut atlas = GlyphAtlas::new(&host);
-    let extent = PixelExtent::new(16, 16)?;
-    let mask_key = AtlasMaskKey::Glyph(key(face, 11, GlyphMaskKind::Grayscale)?);
-    let mut rasterized = 0_usize;
+    let oversized = PixelExtent::new(side + 1, 8)?;
+    assert_eq!(
+        atlas.try_reserve_optional(mask_key.clone(), AtlasFormat::R8, oversized),
+        OptionalAtlasReservation::NoRoom
+    );
 
-    for pass in 0..2_u8 {
-        let placement = atlas.try_place_optional_with(
-            mask_key.clone(),
-            AtlasFormat::R8,
-            extent,
-            OptionalMaskCadence::AfterRepeat,
-            || {
-                rasterized += 1;
-                Ok(Some(gray(16, 16)?))
-            },
-        )?;
-        assert_eq!(placement, OptionalAtlasPlacement::Deferred, "pass {pass}");
-    }
-    assert_eq!(rasterized, 0);
+    let OptionalAtlasReservation::Reserved(uncommitted_slot) =
+        atlas.try_reserve_optional(mask_key.clone(), AtlasFormat::R8, extent)
+    else {
+        return Err(AtlasTestFailure::Missing("reserved optional slot"));
+    };
+    assert_eq!(uncommitted_slot.format, AtlasFormat::R8);
+    assert_eq!(uncommitted_slot.width, extent.width());
+    assert_eq!(uncommitted_slot.height, extent.height());
+    assert_eq!(
+        atlas.try_reserve_optional(mask_key.clone(), AtlasFormat::R8, extent),
+        OptionalAtlasReservation::Resident(uncommitted_slot)
+    );
 
     atlas.start_frame(&host);
-    let retried_first = atlas.try_place_optional_with(
-        mask_key.clone(),
-        AtlasFormat::R8,
-        extent,
-        OptionalMaskCadence::AfterRepeat,
-        || {
-            rasterized += 1;
-            Ok(Some(gray(16, 16)?))
-        },
-    )?;
-    assert_eq!(retried_first, OptionalAtlasPlacement::Deferred);
-    assert_eq!(rasterized, 0);
+    assert!(!atlas.contains_mask(&mask_key));
+    assert_eq!(atlas.page_count(AtlasFormat::R8), 0);
+
+    let OptionalAtlasReservation::Reserved(committed_slot) =
+        atlas.try_reserve_optional(mask_key.clone(), AtlasFormat::R8, extent)
+    else {
+        return Err(AtlasTestFailure::Missing("committed optional slot"));
+    };
     atlas.commit_frame();
 
-    let next_host = Device {
+    atlas.start_frame(&Device {
         largest_image_side: side,
         frames: FramesInFlight::new(1, 1)?,
         spare_memory_bytes: None,
-    };
-    atlas.start_frame(&next_host);
-    let uncommitted_upload = atlas.try_place_optional_with(
-        mask_key.clone(),
-        AtlasFormat::R8,
-        extent,
-        OptionalMaskCadence::AfterRepeat,
-        || {
-            rasterized += 1;
-            Ok(Some(gray(16, 16)?))
-        },
-    )?;
-    assert!(matches!(
-        uncommitted_upload,
-        OptionalAtlasPlacement::Uploaded(..)
-    ));
-    assert_eq!(rasterized, 1);
-
-    atlas.start_frame(&next_host);
-    let committed_upload = atlas.try_place_optional_with(
-        mask_key.clone(),
-        AtlasFormat::R8,
-        extent,
-        OptionalMaskCadence::AfterRepeat,
-        || {
-            rasterized += 1;
-            Ok(Some(gray(16, 16)?))
-        },
-    )?;
-    let OptionalAtlasPlacement::Uploaded(slot, ..) = committed_upload else {
-        return Err(AtlasTestFailure::Missing("promoted optional mask"));
-    };
-    assert_eq!(rasterized, 2);
-    let second_in_same_frame = atlas.try_place_optional_with(
-        mask_key,
-        AtlasFormat::R8,
-        extent,
-        OptionalMaskCadence::AfterRepeat,
-        || {
-            rasterized += 1;
-            Ok(Some(gray(16, 16)?))
-        },
-    )?;
-    assert_eq!(second_in_same_frame, OptionalAtlasPlacement::Resident(slot));
-    assert_eq!(rasterized, 2);
+    });
+    assert_eq!(
+        atlas.try_reserve_optional(mask_key, AtlasFormat::R8, extent),
+        OptionalAtlasReservation::Resident(committed_slot)
+    );
     Ok(())
 }
 
@@ -381,16 +325,11 @@ fn try_place_optional_with_reclaims_touched_idle_cell_without_extra_page_budget(
     });
     let second_key = AtlasMaskKey::Glyph(key(face, 2, GlyphMaskKind::Grayscale)?);
     let mut rasterized = 0_usize;
-    let blocked = atlas.try_place_optional_with(
-        second_key.clone(),
-        AtlasFormat::R16F,
-        full_page,
-        OptionalMaskCadence::Immediate,
-        || {
+    let blocked =
+        atlas.try_place_optional_with(second_key.clone(), AtlasFormat::R16F, full_page, || {
             rasterized += 1;
             Ok(Some(first_mask.clone()))
-        },
-    )?;
+        })?;
     assert_eq!(blocked, OptionalAtlasPlacement::NoRoom);
     assert_eq!(rasterized, 0);
 
@@ -399,16 +338,10 @@ fn try_place_optional_with_reclaims_touched_idle_cell_without_extra_page_budget(
         frames: FramesInFlight::new(2, 2)?,
         spare_memory_bytes: Some(glyph_budget),
     });
-    let placed = atlas.try_place_optional_with(
-        second_key,
-        AtlasFormat::R16F,
-        full_page,
-        OptionalMaskCadence::Immediate,
-        || {
-            rasterized += 1;
-            Ok(Some(first_mask.clone()))
-        },
-    )?;
+    let placed = atlas.try_place_optional_with(second_key, AtlasFormat::R16F, full_page, || {
+        rasterized += 1;
+        Ok(Some(first_mask.clone()))
+    })?;
     assert!(matches!(placed, OptionalAtlasPlacement::Uploaded(..)));
     assert_eq!(rasterized, 1);
     assert_eq!(atlas.page_count(AtlasFormat::R16F), 1);
@@ -427,13 +360,10 @@ fn try_place_optional_with_rejects_mismatched_rasterized_extent_or_format()
     let declared_extent = PixelExtent::new(16, 16)?;
     let wrong_extent = PixelExtent::new(8, 16)?;
     let first_key = AtlasMaskKey::Glyph(key(face, 20, GlyphMaskKind::Grayscale)?);
-    let extent_err = atlas.try_place_optional_with(
-        first_key.clone(),
-        AtlasFormat::R8,
-        declared_extent,
-        OptionalMaskCadence::Immediate,
-        || Ok(Some(gray(8, 16)?)),
-    );
+    let extent_err =
+        atlas.try_place_optional_with(first_key.clone(), AtlasFormat::R8, declared_extent, || {
+            Ok(Some(gray(8, 16)?))
+        });
     assert!(matches!(
         extent_err,
         Err(DrawError::OptionalMaskMismatch {
@@ -451,7 +381,6 @@ fn try_place_optional_with_rejects_mismatched_rasterized_extent_or_format()
         second_key.clone(),
         AtlasFormat::R16F,
         declared_extent,
-        OptionalMaskCadence::Immediate,
         || Ok(Some(gray(16, 16)?)),
     );
     assert!(matches!(

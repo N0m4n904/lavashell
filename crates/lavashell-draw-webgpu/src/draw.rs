@@ -9,6 +9,7 @@ use crate::output_encode::OutputImage;
 use crate::pipelines::WebGpuPipelines;
 use crate::recorder::{FrameTextures, Recorder};
 use crate::render_target::{WebGpuRenderTarget, root_start};
+use crate::shadow_masks::plan_shadow_masks;
 use crate::steps::{FrameData, NoExternalImages};
 use crate::surface_state::{FrameBuffers, SurfaceState};
 use crate::textures::TargetTexture;
@@ -126,7 +127,11 @@ impl DrawResources {
             &self.frame.image_uses,
             &mut self.frame.staged_bytes,
         )?;
-        let masks = surface.glyphs.prepare(device, &self.frame.mask_uploads)?;
+        let masks = surface.glyphs.prepare(
+            device,
+            &self.frame.mask_uploads,
+            &self.frame.shadow_mask_renders,
+        )?;
         let offscreen = plan.offscreen_target_count();
         (surface.textures).prepare(device, offscreen, &self.frame.steps)?;
         let space = reserve_space(&mut surface.space, device, self.frame.space_bytes())?;
@@ -140,6 +145,11 @@ impl DrawResources {
         for levels in &generated {
             levels.plan(&mut passes)?;
         }
+        plan_shadow_masks(
+            &mut passes,
+            &surface.glyphs,
+            &self.frame.shadow_mask_renders,
+        )?;
         let targets: Vec<_> = std::iter::once(&surface.root)
             .chain(surface.textures.offscreen())
             .collect();

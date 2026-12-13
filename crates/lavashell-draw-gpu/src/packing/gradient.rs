@@ -10,8 +10,8 @@ use crate::glyph_pages::AtlasPage;
 use crate::steps::ImageTexture;
 use crate::word_space::{narrow_to_f32, word_index};
 use lavashell_draw::{
-    AffineTransform, GradientKind, GradientSpec, HuePath, InterpolationSpace, OptionalMaskCadence,
-    PrimitiveOp, RAMP_SAMPLES, RampEncoding, RampMaskSpec, narrow_f64_to_f32,
+    AffineTransform, GradientKind, GradientSpec, HuePath, InterpolationSpace, PrimitiveOp,
+    RAMP_SAMPLES, RampEncoding, RampMaskSpec, narrow_f64_to_f32,
 };
 use lavashell_draw_shaders::records::{GradientHeader, GradientStopRecord, words_of};
 use lavashell_draw_shaders::shader_codes::{
@@ -124,13 +124,9 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
                 slot
             }
             WorkingSpace::LinearRec2020 => {
-                match self.place_optional_mask(
-                    ramp.key(),
-                    ramp.format(),
-                    ramp.extent()?,
-                    OptionalMaskCadence::Immediate,
-                    || ramp.rasterize(),
-                )? {
+                match self.place_optional_mask(ramp.key(), ramp.format(), ramp.extent()?, || {
+                    ramp.rasterize()
+                })? {
                     OptionalMaskPlacement::Placed(slot) => slot,
                     OptionalMaskPlacement::Empty => {
                         self.data.rejected_ramps.insert(ramp.ramp_key().clone(), ());
