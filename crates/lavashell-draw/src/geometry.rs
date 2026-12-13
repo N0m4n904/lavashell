@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::DrawError;
-use crate::scalar::{NonNegativeScalar, ScalarError, require_finite, whole_number_at_or_below};
+use crate::scalar::{
+    NonNegativeScalar, ScalarError, require_finite, whole_number_at_or_below, widen_u32_to_usize,
+};
 use std::fmt;
 use std::ops::Range;
 
@@ -12,17 +14,6 @@ pub fn pixel_at_or_below(value: f64) -> Result<i32, DrawError> {
         .ok_or(DrawError::GeometryOverflow)?;
     i32::try_from(i64::from(shifted) - i64::from(reach))
         .map_err(|_beyond_the_framebuffer| DrawError::GeometryOverflow)
-}
-
-#[cfg(target_pointer_width = "64")]
-pub(crate) const fn widen(value: u32) -> usize {
-    let [b0, b1, b2, b3] = value.to_le_bytes();
-    usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
-}
-
-#[cfg(target_pointer_width = "32")]
-pub(crate) const fn widen(value: u32) -> usize {
-    usize::from_le_bytes(value.to_le_bytes())
 }
 
 pub(crate) fn pixel_at_or_above(value: f64) -> Result<i32, DrawError> {
@@ -101,7 +92,7 @@ impl PixelExtent {
 
     #[must_use]
     pub const fn pixel_index(self, x: u32, y: u32) -> usize {
-        widen(y) * widen(self.width) + widen(x)
+        widen_u32_to_usize(y) * widen_u32_to_usize(self.width) + widen_u32_to_usize(x)
     }
 
     #[must_use]
@@ -120,7 +111,7 @@ impl PixelExtent {
 
     #[must_use]
     pub const fn pixel_count(self) -> usize {
-        widen(self.width) * widen(self.height)
+        widen_u32_to_usize(self.width) * widen_u32_to_usize(self.height)
     }
 }
 
@@ -139,7 +130,7 @@ pub struct PixelRange {
 impl PixelRange {
     #[must_use]
     pub fn column_offsets(&self) -> Range<usize> {
-        widen(self.columns.start)..widen(self.columns.end)
+        widen_u32_to_usize(self.columns.start)..widen_u32_to_usize(self.columns.end)
     }
 
     #[must_use]

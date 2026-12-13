@@ -63,6 +63,7 @@ pub use coverage::{
 };
 pub use error::DrawError;
 pub use external_color::{ExternalAlpha, ExternalColor, ExternalToneMap, SampledTransfer};
+pub use fast_hash::FastHashBuilder;
 pub use field::{
     ContourField, ExactField, FieldArea, FieldBand, FieldMember, RoundedBox,
     SMOOTH_MIN_QUADRATIC_FACTOR, UnionField, union_blend_width,
@@ -111,7 +112,7 @@ pub use program::{
 };
 pub use scalar::{
     FiniteScalar, NonNegativeScalar, PositiveScalar, ScalarError, UnitInterval, narrow_f64_to_f32,
-    whole_number_at_or_below,
+    whole_number_at_or_below, widen_u32_to_usize,
 };
 pub use scene::{
     BackdropBlur, CommandKind, DrawnArea, FrameDraft, FrameSceneRef, FrameSession, Group,

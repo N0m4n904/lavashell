@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::error::GpuDrawError;
 use crate::held_images::HeldImages;
-use lavashell_draw::{DrawError, ImageHandle, ImageId, ImageSampling, PixelExtent, PixelRange};
+use lavashell_draw::{
+    DrawError, FastHashBuilder, ImageHandle, ImageId, ImageSampling, PixelExtent, PixelRange,
+};
 use lavashell_draw_shaders::records::LevelConstants;
 use std::collections::HashMap;
 use std::sync::{Arc, Weak};
@@ -38,11 +40,11 @@ struct ImageUpload<Image, Levels> {
 }
 
 pub struct UploadedImages<Image> {
-    shared: HashMap<ImageKey, Weak<Image>>,
+    shared: HashMap<ImageKey, Weak<Image>, FastHashBuilder>,
 }
 
 pub struct FrameImages<Image, Levels> {
-    images: HashMap<ImageKey, Arc<Image>>,
+    images: HashMap<ImageKey, Arc<Image>, FastHashBuilder>,
     uploads: Vec<ImageUpload<Image, Levels>>,
 }
 
@@ -100,7 +102,7 @@ impl LevelPlace {
 impl<Image> Default for UploadedImages<Image> {
     fn default() -> Self {
         Self {
-            shared: HashMap::new(),
+            shared: HashMap::with_hasher(FastHashBuilder::new()),
         }
     }
 }
@@ -114,7 +116,7 @@ impl<Image> UploadedImages<Image> {
     ) -> Result<FrameImages<Image, Levels>, Failure> {
         self.shared.retain(|_, image| image.strong_count() > 0);
         let mut frame = FrameImages {
-            images: HashMap::new(),
+            images: HashMap::with_hasher(*self.shared.hasher()),
             uploads: Vec::new(),
         };
         for image_use in uses {

@@ -8,13 +8,13 @@ const HASH_ROTATE_BITS: u32 = 5;
 const FINISH_ROTATE_BITS: u32 = 26;
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FastHashBuilder {
+pub struct FastHashBuilder {
     seed: u64,
 }
 
 impl FastHashBuilder {
     #[must_use]
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         let seed = RandomState::new().hash_one(HASH_INITIAL_STATE);
         Self {
             seed: if seed == 0 { HASH_INITIAL_STATE } else { seed },
@@ -37,14 +37,8 @@ impl BuildHasher for FastHashBuilder {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) struct FastHasher {
+pub struct FastHasher {
     state: u64,
-}
-
-impl Default for FastHasher {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 impl FastHasher {

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::error::GpuDrawError;
 use crate::staged_bytes::StagedTexels;
-use lavashell_draw::{AtlasFormat, AtlasSlot, GlyphAtlas, GlyphAtlasHost};
+use lavashell_draw::{AtlasFormat, AtlasSlot, FastHashBuilder, GlyphAtlas, GlyphAtlasHost};
 use std::collections::HashMap;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -23,7 +23,7 @@ struct HeldPage<Page> {
 
 pub struct GlyphPages<Page> {
     atlas: GlyphAtlas,
-    pages: HashMap<AtlasPage, HeldPage<Page>>,
+    pages: HashMap<AtlasPage, HeldPage<Page>, FastHashBuilder>,
 }
 
 impl AtlasPage {
@@ -41,7 +41,7 @@ impl<Page> GlyphPages<Page> {
     pub fn new(host: &dyn GlyphAtlasHost) -> Self {
         Self {
             atlas: GlyphAtlas::new(host),
-            pages: HashMap::new(),
+            pages: HashMap::with_hasher(FastHashBuilder::new()),
         }
     }
 

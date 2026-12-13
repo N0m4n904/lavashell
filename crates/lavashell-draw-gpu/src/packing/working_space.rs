@@ -4,8 +4,8 @@ use crate::error::GpuDrawError;
 use crate::steps::RootStart;
 use crate::word_space::narrow_to_f32;
 use lavashell_draw::{
-    AtlasMaskKey, AtlasSlot, BackdropBlurPass, BlendMode, Brush, ExecutionPlan, FrameCache,
-    GeometryPass, GlyphAtlas, GlyphMask, GlyphMaskKind, GradientSpec, GradientStops,
+    AtlasMaskKey, AtlasSlot, BackdropBlurPass, BlendMode, Brush, ExecutionPlan, FastHashBuilder,
+    FrameCache, GeometryPass, GlyphAtlas, GlyphMask, GlyphMaskKind, GradientSpec, GradientStops,
     InterpolationSpace, MaskPrecision, OutputColorSpace, OutputHeadroom, Paint, PassKind,
     PositiveScalar, PrimitiveOp, PrimitivePaint, PrimitiveShape, RampEncoding, RampMaskKey,
     RampMaskSpec, TargetStart, UnitInterval, WorkingColor, WorkingTargetId,
@@ -113,8 +113,8 @@ pub(super) struct PreparedSrgbRamps {
     existing: Vec<AtlasMaskKey>,
     missing: Vec<(RampMaskKey, GlyphMask)>,
     uploaded: Vec<(RampMaskKey, AtlasSlot)>,
-    existing_keys: HashSet<AtlasMaskKey>,
-    missing_keys: HashSet<RampMaskKey>,
+    existing_keys: HashSet<AtlasMaskKey, FastHashBuilder>,
+    missing_keys: HashSet<RampMaskKey, FastHashBuilder>,
     cached_ramps: FrameCache<PreparedRampKey, CachedRampOutcome>,
 }
 

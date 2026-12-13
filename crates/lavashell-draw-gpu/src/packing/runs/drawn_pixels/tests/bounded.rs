@@ -188,7 +188,7 @@ fn randomized_bounded_single_and_multi_quad_queries_match_candidate_selection()
 
     for (extent, side) in configs {
         for _ in 0..4_u32 {
-            drawn.clear()?;
+            drawn.clear();
             expected.clear();
             for _ in 0..100_u32 {
                 let max_side = max_sides[rng.next_usize_below(max_sides.len())?];

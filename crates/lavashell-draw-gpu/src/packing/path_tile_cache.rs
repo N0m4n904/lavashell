@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::path_tiles::{PathTiles, bin_segments_into_tiles};
 use crate::error::GpuDrawError;
-use lavashell_draw::{FlatSegment, PathShape, hash_raw_segments};
+use lavashell_draw::{FastHashBuilder, FlatSegment, PathShape, hash_raw_segments};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
 use std::hash::{Hash, Hasher};
@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 #[derive(Default)]
 pub struct PathTileCache {
-    binned: HashMap<ExactSegments, CachedTiles>,
-    by_ptr: HashMap<usize, u64>,
+    binned: HashMap<ExactSegments, CachedTiles, FastHashBuilder>,
+    by_ptr: HashMap<usize, u64, FastHashBuilder>,
 }
 
 struct ExactSegments {

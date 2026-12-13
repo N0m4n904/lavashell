@@ -125,7 +125,7 @@ fn a_grid_built_for_a_smaller_surface_finds_the_run_over_pixels_beyond_it()
         query(&mut drawn, square(5, 5, 10)?, small, cell_side(16)?)?,
         Some(0)
     );
-    drawn.clear()?;
+    drawn.clear();
     drawn.add(square(3000, 20, 10)?, 1);
     let wide = PixelExtent::new(4000, 40)?;
     assert_eq!(
@@ -148,7 +148,7 @@ fn a_grid_rebuilt_for_coarser_cells_finds_the_run_over_a_pixel() -> Result<(), G
         query(&mut drawn, square(101, 101, 2)?, extent, cell_side(2)?)?,
         Some(0)
     );
-    drawn.clear()?;
+    drawn.clear();
     drawn.add(square(200, 200, 60)?, 1);
     drawn.add(square(300, 300, 2)?, 2);
     assert_eq!(
@@ -176,13 +176,13 @@ fn a_cleared_grid_finds_no_run_over_pixels_drawn_before_it_was_cleared()
         query(&mut drawn, across_the_row, extent, cell_side(2)?)?,
         Some(99)
     );
-    drawn.clear()?;
+    drawn.clear();
     drawn.add(square(500, 30, 2)?, 0);
     assert_eq!(
         query(&mut drawn, across_the_row, extent, cell_side(2)?)?,
         Some(0)
     );
-    drawn.clear()?;
+    drawn.clear();
     assert_eq!(
         query(&mut drawn, across_the_row, extent, cell_side(2)?)?,
         None
@@ -244,7 +244,7 @@ fn linear_last_run_over(
         .iter()
         .filter_map(|&(piece, run)| {
             let pixels = piece.pixel_range(extent)?;
-            share_a_pixel(&pixels, &query).then_some(run)
+            common_pixels(&pixels, &query).is_some().then_some(run)
         })
         .max()
 }
@@ -305,87 +305,6 @@ fn multi_level_coarse_and_fine_queries_prune_without_missing_higher_runs()
     Ok(())
 }
 
-fn assert_grid_cleared(drawn: &DrawnPixels) -> Result<(), GridTestFailure> {
-    let grid = grid_of(drawn)?;
-    assert!(grid.levels.iter().all(|level| level.max_run.is_none()));
-    assert!(
-        grid.levels
-            .iter()
-            .all(|level| level.occupied.iter().all(|&word| word == 0))
-    );
-    Ok(())
-}
-
-#[test]
-fn clear_resets_level_and_cell_max_runs_for_both_dense_and_sparse_grids()
--> Result<(), GridTestFailure> {
-    let dense_extent = PixelExtent::new(64, 64)?;
-    let dense_side = cell_side(8)?;
-    let mut dense = DrawnPixels::default();
-    for run in 0..80 {
-        dense.add(
-            square((run % 8) * 8, (run / 8) * 6, 8)?,
-            usize::try_from(run)? + 50,
-        );
-    }
-    assert_eq!(
-        query(&mut dense, square(0, 0, 64)?, dense_extent, dense_side)?,
-        Some(129)
-    );
-    let dense_words: usize = (grid_of(&dense)?.levels.iter())
-        .filter(|level| level.max_run.is_some())
-        .map(|level| level.occupied.len())
-        .sum();
-    assert!(grid_of(&dense)?.links.len() >= dense_words);
-    dense.clear()?;
-    assert_grid_cleared(&dense)?;
-    dense.add(square(0, 0, 8)?, 2);
-    assert_eq!(
-        query(&mut dense, square(0, 0, 64)?, dense_extent, dense_side)?,
-        Some(2)
-    );
-    assert_eq!(grid_of(&dense)?.levels[0].max_run, Some(2));
-    assert_eq!(grid_of(&dense)?.levels[0].cell_max_run[0], 2);
-    dense.add(square(8, 0, 8)?, 0);
-    assert_eq!(
-        query(&mut dense, square(8, 0, 8)?, dense_extent, dense_side)?,
-        Some(0)
-    );
-    assert_eq!(grid_of(&dense)?.levels[0].cell_max_run[1], 0);
-
-    let extent = PixelExtent::new(1024, 1024)?;
-    let side = cell_side(2)?;
-    let mut sparse = DrawnPixels::default();
-    sparse.add(square(100, 100, 2)?, 42);
-    sparse.add(square(500, 500, 2)?, 17);
-    assert_eq!(
-        query(&mut sparse, square(100, 100, 2)?, extent, side)?,
-        Some(42)
-    );
-    assert!(grid_of(&sparse)?.links.len() < grid_of(&sparse)?.levels[0].occupied.len());
-    sparse.clear()?;
-    assert_grid_cleared(&sparse)?;
-    sparse.add(square(100, 100, 2)?, 2);
-    assert_eq!(
-        query(&mut sparse, square(100, 100, 2)?, extent, side)?,
-        Some(2)
-    );
-    let sparse_level = &grid_of(&sparse)?.levels[0];
-    assert_eq!(sparse_level.max_run, Some(2));
-    assert_eq!(sparse_level.cell_max_run[50 * sparse_level.columns + 50], 2);
-    assert_eq!(
-        query(&mut sparse, square(500, 500, 2)?, extent, side)?,
-        None
-    );
-    sparse.clear()?;
-    assert_grid_cleared(&sparse)?;
-    assert_eq!(
-        query(&mut sparse, square(100, 100, 2)?, extent, side)?,
-        None
-    );
-    Ok(())
-}
-
 #[test]
 fn cell_side_rejects_non_power_of_two_values_and_multi_word_rows_match_linear_scan()
 -> Result<(), GridTestFailure> {
@@ -438,7 +357,7 @@ fn randomized_out_of_order_inserts_queries_and_clears_match_linear_scan()
 
     for (extent, side) in configs {
         for pass in 0..6_u32 {
-            drawn.clear()?;
+            drawn.clear();
             expected.clear();
             let piece_count = if pass % 2 == 0 { 120 } else { 12 };
             for step in 0..piece_count {
@@ -482,3 +401,4 @@ fn randomized_out_of_order_inserts_queries_and_clears_match_linear_scan()
 }
 
 mod bounded;
+mod reuse_and_pruning;

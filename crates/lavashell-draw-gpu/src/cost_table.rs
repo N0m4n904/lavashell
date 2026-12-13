@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::workload::WorkloadTracker;
+use lavashell_draw::FastHashBuilder;
 use lavashell_draw_shaders::{MenuGroup, MenuGroups, Partition, ShaderFeatures};
 use lavashell_enum_values::FlagSet;
 use std::collections::HashMap;
@@ -9,8 +10,8 @@ use std::time::Duration;
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CostTable {
     probe_pixels: NonZeroU64,
-    drawing: HashMap<(MenuGroup, MenuGroup), Duration>,
-    switching: HashMap<MenuGroup, Duration>,
+    drawing: HashMap<(MenuGroup, MenuGroup), Duration, FastHashBuilder>,
+    switching: HashMap<MenuGroup, Duration, FastHashBuilder>,
 }
 
 impl CostTable {
@@ -18,10 +19,11 @@ impl CostTable {
 
     #[must_use]
     pub fn new(probe_pixels: NonZeroU64) -> Self {
+        let hasher = FastHashBuilder::new();
         Self {
             probe_pixels,
-            drawing: HashMap::new(),
-            switching: HashMap::new(),
+            drawing: HashMap::with_hasher(hasher),
+            switching: HashMap::with_hasher(hasher),
         }
     }
 

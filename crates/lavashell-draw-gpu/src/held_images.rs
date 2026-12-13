@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::uploaded_images::ImageKey;
-use lavashell_draw::FramesInFlight;
+use lavashell_draw::{FastHashBuilder, FramesInFlight};
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -10,13 +10,13 @@ struct HeldImage<Image> {
 }
 
 pub struct HeldImages<Image> {
-    images: HashMap<ImageKey, HeldImage<Image>>,
+    images: HashMap<ImageKey, HeldImage<Image>, FastHashBuilder>,
 }
 
 impl<Image> Default for HeldImages<Image> {
     fn default() -> Self {
         Self {
-            images: HashMap::new(),
+            images: HashMap::with_hasher(FastHashBuilder::new()),
         }
     }
 }

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::error::{CountedValue, GpuDrawError};
 use crate::packing::{HEADER_RECORDS, PackedLeaf};
-use lavashell_draw::{PlannedLeaf, ResidentLeafId};
+use lavashell_draw::{FastHashBuilder, PlannedLeaf, ResidentLeafId};
 use lavashell_draw_shaders::records::PlacementRecord;
 use std::collections::HashMap;
 use std::ops::Range;
@@ -76,12 +76,12 @@ enum LeafUndo<Sampling> {
 pub struct InstanceSpace<Sampling, Buffer> {
     submitted_buffer: Buffer,
     drawing_buffer: Buffer,
-    leaves: HashMap<LeafKey, ResidentLeaf<Sampling>>,
+    leaves: HashMap<LeafKey, ResidentLeaf<Sampling>, FastHashBuilder>,
     free: Vec<Range<usize>>,
     end: usize,
     undo_leaves: Vec<LeafUndo<Sampling>>,
     saved_layout: Option<(Vec<Range<usize>>, usize)>,
-    occurrences: HashMap<ResidentLeafId, usize>,
+    occurrences: HashMap<ResidentLeafId, usize, FastHashBuilder>,
     released_scratch: Vec<Range<usize>>,
     keys_scratch: Vec<LeafKey>,
     in_frame: bool,
@@ -125,15 +125,16 @@ impl<Sampling> ResidentLeaf<Sampling> {
 
 impl<Sampling, Buffer: Clone> InstanceSpace<Sampling, Buffer> {
     pub fn new(buffer: Buffer) -> Self {
+        let hasher = FastHashBuilder::new();
         Self {
             submitted_buffer: buffer.clone(),
             drawing_buffer: buffer,
-            leaves: HashMap::new(),
+            leaves: HashMap::with_hasher(hasher),
             free: Vec::new(),
             end: 0,
             undo_leaves: Vec::new(),
             saved_layout: None,
-            occurrences: HashMap::new(),
+            occurrences: HashMap::with_hasher(hasher),
             released_scratch: Vec::new(),
             keys_scratch: Vec::new(),
             in_frame: false,

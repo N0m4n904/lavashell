@@ -183,6 +183,19 @@ fn round_half_to_even(significand: u64, shift: u32) -> u64 {
     }
 }
 
+#[cfg(target_pointer_width = "64")]
+#[must_use]
+pub const fn widen_u32_to_usize(value: u32) -> usize {
+    let [b0, b1, b2, b3] = value.to_le_bytes();
+    usize::from_le_bytes([b0, b1, b2, b3, 0, 0, 0, 0])
+}
+
+#[cfg(target_pointer_width = "32")]
+#[must_use]
+pub const fn widen_u32_to_usize(value: u32) -> usize {
+    usize::from_le_bytes(value.to_le_bytes())
+}
+
 pub(crate) const fn canonical_bits(value: f64) -> u64 {
     (value + 0.0).to_bits()
 }

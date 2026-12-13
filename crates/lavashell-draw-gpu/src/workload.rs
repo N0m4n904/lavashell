@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use lavashell_draw::PixelRange;
+use lavashell_draw::{FastHashBuilder, PixelRange};
 use lavashell_draw_shaders::{BlendRoute, Brushing, ShaderFeatures};
 use lavashell_enum_values::{FlagSet, SubsetTable};
 use std::collections::HashSet;
@@ -14,7 +14,7 @@ pub struct DrawnShading {
 pub struct WorkloadTracker {
     pixels: SubsetTable<ShaderFeatures, u64>,
     adjacent: SubsetTable<ShaderFeatures, SubsetTable<ShaderFeatures, u64>>,
-    drawn: HashSet<DrawnShading>,
+    drawn: HashSet<DrawnShading, FastHashBuilder>,
 }
 
 impl Default for WorkloadTracker {
@@ -22,7 +22,7 @@ impl Default for WorkloadTracker {
         Self {
             pixels: SubsetTable::filled(0),
             adjacent: SubsetTable::filled(SubsetTable::filled(0)),
-            drawn: HashSet::new(),
+            drawn: HashSet::with_hasher(FastHashBuilder::new()),
         }
     }
 }

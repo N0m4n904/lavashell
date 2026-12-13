@@ -4,7 +4,7 @@ use super::outlines::{ClipLists, PackedOutline};
 use crate::error::{CountedValue, GpuDrawError};
 use crate::staged_bytes::{SpaceWrite, StagedBytes};
 use crate::word_space::{WordSpace, word_index};
-use lavashell_draw::{ClipStack, Placement, ShapeId};
+use lavashell_draw::{ClipStack, FastHashBuilder, Placement, ShapeId};
 use lavashell_draw_shaders::records::{
     BLOCK_WORDS, InstanceRecord, PlacementRecord, Words, words_of,
 };
@@ -15,12 +15,12 @@ use std::num::NonZeroU64;
 pub(crate) struct RangePack {
     pub(super) words: WordSpace,
     pub(super) instances: Vec<InstanceRecord>,
-    pub(super) outline_at: HashMap<ShapeId, PackedOutline>,
-    pub(super) axis_rrect_at: HashMap<ShapeId, PackedAxisRrect>,
-    pub(super) clips_at: HashMap<ClipStack, ClipLists>,
-    pub(super) filtered_clips_at: HashMap<Vec<u32>, u32>,
+    pub(super) outline_at: HashMap<ShapeId, PackedOutline, FastHashBuilder>,
+    pub(super) axis_rrect_at: HashMap<ShapeId, PackedAxisRrect, FastHashBuilder>,
+    pub(super) clips_at: HashMap<ClipStack, ClipLists, FastHashBuilder>,
+    pub(super) filtered_clips_at: HashMap<Vec<u32>, u32, FastHashBuilder>,
     pub(super) empty_outlines_at: Option<u32>,
-    pub(super) placement_at: HashMap<Placement, u32>,
+    pub(super) placement_at: HashMap<Placement, u32, FastHashBuilder>,
     pub(super) header: Vec<Placement>,
     header_records: usize,
 }
@@ -68,13 +68,14 @@ impl RangePack {
         {
             return None;
         }
+        let hasher = *self.placement_at.hasher();
         Some(Self {
             words: self.words.clone(),
             instances: self.instances.clone(),
-            outline_at: HashMap::new(),
-            axis_rrect_at: HashMap::new(),
-            clips_at: HashMap::new(),
-            filtered_clips_at: HashMap::new(),
+            outline_at: HashMap::with_hasher(hasher),
+            axis_rrect_at: HashMap::with_hasher(hasher),
+            clips_at: HashMap::with_hasher(hasher),
+            filtered_clips_at: HashMap::with_hasher(hasher),
             empty_outlines_at: None,
             placement_at: self.placement_at.clone(),
             header: self.header.clone(),

@@ -3,6 +3,7 @@ use super::PieceSource;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::glyph_pages::AtlasPage;
 use crate::steps::{ImageTexture, Shading};
+use lavashell_draw::FastHashBuilder;
 use lavashell_draw_shaders::{
     BlendRoute, Brushing, Partition, ShaderFeature, ShaderFeatures, ShaderGroup,
 };
@@ -18,7 +19,7 @@ pub(super) struct AxisShapeRunState {
 
 #[derive(Debug, Default)]
 pub(super) struct AxisShapeRuns {
-    by_route: HashMap<BlendRoute, Vec<usize>>,
+    by_route: HashMap<BlendRoute, Vec<usize>, FastHashBuilder>,
 }
 
 pub(super) fn is_axis_coalescible(group: ShaderGroup) -> bool {

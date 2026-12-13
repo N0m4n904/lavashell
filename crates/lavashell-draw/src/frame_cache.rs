@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::fast_hash::FastHashBuilder;
 use std::borrow::Borrow;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -6,15 +7,16 @@ use std::mem;
 
 #[derive(Debug)]
 pub struct FrameCache<Key, Value> {
-    this_frame: HashMap<Key, Value>,
-    last_frame: HashMap<Key, Value>,
+    this_frame: HashMap<Key, Value, FastHashBuilder>,
+    last_frame: HashMap<Key, Value, FastHashBuilder>,
 }
 
 impl<Key, Value> Default for FrameCache<Key, Value> {
     fn default() -> Self {
+        let hasher = FastHashBuilder::new();
         Self {
-            this_frame: HashMap::new(),
-            last_frame: HashMap::new(),
+            this_frame: HashMap::with_hasher(hasher),
+            last_frame: HashMap::with_hasher(hasher),
         }
     }
 }

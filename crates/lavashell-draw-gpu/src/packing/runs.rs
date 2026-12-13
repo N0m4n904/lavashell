@@ -8,7 +8,7 @@ use crate::steps::{DrawRun, GeometryRun, ImageTexture, Shading};
 use crate::workload::WorkloadTracker;
 use coalesce::{AxisShapeRunState, AxisShapeRuns, RunKey, RunState};
 use drawn_pixels::{CellSide, DrawnPixels, RunQueryBounds, finest_cell_side};
-use lavashell_draw::{BlendMode, PixelExtent, PixelRange, PixelRect, ProgramId};
+use lavashell_draw::{BlendMode, FastHashBuilder, PixelExtent, PixelRange, PixelRect, ProgramId};
 use lavashell_draw_shaders::{
     BlendRoute, Brushing, Coverage, DualSource, ExternalBrushing, Partition, ProgramBrushing,
     ShaderFeatures, ShaderGroup,
@@ -78,7 +78,7 @@ pub(super) struct PassPieces<Sampling> {
     drawn_pixels: DrawnPixels,
     planned: Vec<PlannedRun<Sampling>>,
     open_runs: OpenRunPool<Sampling>,
-    runs_by_key: HashMap<RunKey<Sampling>, Vec<usize>>,
+    runs_by_key: HashMap<RunKey<Sampling>, Vec<usize>, FastHashBuilder>,
     axis_shape_runs: AxisShapeRuns,
 }
 
@@ -102,7 +102,7 @@ struct RunPlanner<'pass, Sampling> {
     dual_source: DualSource,
     runs: &'pass mut Vec<PlannedRun<Sampling>>,
     open_runs: &'pass mut OpenRunPool<Sampling>,
-    runs_by_key: &'pass mut HashMap<RunKey<Sampling>, Vec<usize>>,
+    runs_by_key: &'pass mut HashMap<RunKey<Sampling>, Vec<usize>, FastHashBuilder>,
     axis_shape_runs: &'pass mut AxisShapeRuns,
     drawn: &'pass mut DrawnPixels,
 }
@@ -117,7 +117,7 @@ impl<Sampling> Default for PassPieces<Sampling> {
             drawn_pixels: DrawnPixels::default(),
             planned: Vec::new(),
             open_runs: OpenRunPool::default(),
-            runs_by_key: HashMap::new(),
+            runs_by_key: HashMap::with_hasher(FastHashBuilder::new()),
             axis_shape_runs: AxisShapeRuns::default(),
         }
     }
@@ -215,13 +215,13 @@ impl<Sampling: ExternalSamplingKey> PassPieces<Sampling> {
             axis_shape_runs,
             drawn: drawn_pixels,
         };
-        planner.close_runs()?;
+        planner.close_runs();
         for item in items.drain(..) {
             match item {
                 PassItem::Piece { batch, piece } => {
                     planner.add(batch, &batches[batch.0], piece)?;
                 }
-                PassItem::Closed(run) => planner.add_closed(run)?,
+                PassItem::Closed(run) => planner.add_closed(run),
             }
         }
         let mut runs = Vec::with_capacity(planned.len());
@@ -291,7 +291,7 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
             if let Some(at) = self.reading_run_to_join(&key, batch, &piece.drawn)? {
                 at
             } else {
-                self.close_runs()?;
+                self.close_runs();
                 self.open_exact(key, batch)
             }
         } else if let Some(incoming) =
@@ -336,10 +336,10 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
         Ok(())
     }
 
-    fn add_closed(&mut self, run: Box<GeometryRun<Sampling>>) -> Result<(), GpuDrawError> {
+    fn add_closed(&mut self, run: Box<GeometryRun<Sampling>>) {
         self.workload.reset();
         self.runs.push(PlannedRun::Closed(run));
-        self.close_runs()
+        self.close_runs();
     }
 
     fn last_open_run_of(&self, key: &RunKey<Sampling>) -> Option<(usize, &OpenRun<Sampling>)> {
@@ -484,10 +484,10 @@ impl<Sampling: ExternalSamplingKey> RunPlanner<'_, Sampling> {
         at
     }
 
-    fn close_runs(&mut self) -> Result<(), GpuDrawError> {
+    fn close_runs(&mut self) {
         self.runs_by_key.clear();
         self.axis_shape_runs.clear();
-        self.drawn.clear()
+        self.drawn.clear();
     }
 }
 
