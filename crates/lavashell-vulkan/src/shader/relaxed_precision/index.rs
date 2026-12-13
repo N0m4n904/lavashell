@@ -6,16 +6,6 @@ use std::collections::{BTreeMap, BTreeSet};
 
 pub(super) type FieldKey = (Word, u32);
 
-pub(super) struct FunctionInfo {
-    pub(super) params: Vec<Word>,
-    pub(super) returns: Vec<Word>,
-}
-
-pub(super) struct CallSite {
-    pub(super) callee: Word,
-    pub(super) args: Vec<Word>,
-}
-
 pub(super) struct LocalVarInfo {
     pub(super) pointee: Word,
     pub(super) initializer: Option<Word>,
@@ -23,17 +13,23 @@ pub(super) struct LocalVarInfo {
     pub(super) escaped: bool,
 }
 
+#[derive(Default)]
+struct BuildScratch<'module> {
+    function_params: BTreeMap<Word, Vec<Word>>,
+    calls: Vec<&'module Instruction>,
+    access_chain_base: BTreeMap<Word, Word>,
+}
+
 pub(super) struct ModuleIndex<'module> {
     pub(super) types: TypeInfo,
     pub(super) definitions: BTreeMap<Word, &'module Instruction>,
-    pub(super) functions: BTreeMap<Word, FunctionInfo>,
-    pub(super) calls: Vec<CallSite>,
+    pub(super) function_returns: BTreeMap<Word, Vec<Word>>,
+    param_args: BTreeMap<Word, Vec<Word>>,
     pub(super) color_outputs: BTreeSet<Word>,
     pub(super) candidate_inputs: BTreeSet<Word>,
     pub(super) local_vars: BTreeMap<Word, LocalVarInfo>,
     pub(super) output_stores: Vec<Word>,
     pub(super) existing_relaxed: BTreeSet<Word>,
-    access_chain_base: BTreeMap<Word, Word>,
 }
 
 #[derive(Clone, Copy)]
@@ -93,23 +89,24 @@ impl<'module> ModuleIndex<'module> {
         let mut index = Self {
             types,
             definitions: BTreeMap::new(),
-            functions: BTreeMap::new(),
-            calls: Vec::new(),
+            function_returns: BTreeMap::new(),
+            param_args: BTreeMap::new(),
             color_outputs,
             candidate_inputs,
             local_vars: BTreeMap::new(),
             output_stores: Vec::new(),
             existing_relaxed,
-            access_chain_base: BTreeMap::new(),
         };
+        let mut scratch = BuildScratch::default();
         for function in &module.functions {
-            index.index_function(function);
+            index.index_function(function, &mut scratch);
         }
-        index.index_stores_and_escapes(module);
+        index.index_param_args(&scratch);
+        index.index_stores_and_escapes(module, &scratch.access_chain_base);
         index
     }
 
-    fn index_function(&mut self, function: &'module Function) {
+    fn index_function(&mut self, function: &'module Function, scratch: &mut BuildScratch<'module>) {
         let mut params = Vec::new();
         for param in &function.parameters {
             if let Some(id) = param.result_id {
@@ -147,19 +144,11 @@ impl<'module> ModuleIndex<'module> {
                         if let (Some(id), Some(base)) =
                             (instruction.result_id, first_id(&instruction.operands))
                         {
-                            self.access_chain_base.extend([(id, base)]);
+                            scratch.access_chain_base.extend([(id, base)]);
                         }
                     }
                     Op::FunctionCall => {
-                        if let Some(callee) = first_id(&instruction.operands) {
-                            let args = instruction
-                                .operands
-                                .iter()
-                                .skip(1)
-                                .filter_map(Operand::id_ref_any)
-                                .collect();
-                            self.calls.push(CallSite { callee, args });
-                        }
+                        scratch.calls.push(instruction);
                     }
                     Op::ReturnValue => {
                         if let Some(value) = first_id(&instruction.operands) {
@@ -172,25 +161,50 @@ impl<'module> ModuleIndex<'module> {
         }
 
         if let Some(func_id) = function.def.as_ref().and_then(|def| def.result_id) {
-            self.functions
-                .extend([(func_id, FunctionInfo { params, returns })]);
+            scratch.function_params.extend([(func_id, params)]);
+            self.function_returns.extend([(func_id, returns)]);
         }
     }
 
-    fn root_local_var(&self, mut pointer: Word) -> Option<Word> {
-        let mut remaining = self.access_chain_base.len() + 1;
+    fn index_param_args(&mut self, scratch: &BuildScratch<'module>) {
+        for call in &scratch.calls {
+            let Some(callee) = first_id(&call.operands) else {
+                continue;
+            };
+            let Some(params) = scratch.function_params.get(&callee) else {
+                continue;
+            };
+            for (&param_id, arg) in params
+                .iter()
+                .zip(call.operands.iter().skip(1).filter_map(Operand::id_ref_any))
+            {
+                self.param_args.entry(param_id).or_default().push(arg);
+            }
+        }
+    }
+
+    fn root_local_var(
+        &self,
+        access_chain_base: &BTreeMap<Word, Word>,
+        mut pointer: Word,
+    ) -> Option<Word> {
+        let mut remaining = access_chain_base.len() + 1;
         while remaining > 0 {
             if self.local_vars.contains_key(&pointer) {
                 return Some(pointer);
             }
-            let &base = self.access_chain_base.get(&pointer)?;
+            let &base = access_chain_base.get(&pointer)?;
             pointer = base;
             remaining -= 1;
         }
         None
     }
 
-    fn index_stores_and_escapes(&mut self, module: &Module) {
+    fn index_stores_and_escapes(
+        &mut self,
+        module: &Module,
+        access_chain_base: &BTreeMap<Word, Word>,
+    ) {
         for function in &module.functions {
             for block in &function.blocks {
                 for instruction in &block.instructions {
@@ -200,7 +214,7 @@ impl<'module> ModuleIndex<'module> {
                                 id_at(&instruction.operands, 0),
                                 id_at(&instruction.operands, 1),
                             ) {
-                                if let Some(root) = self.root_local_var(pointer)
+                                if let Some(root) = self.root_local_var(access_chain_base, pointer)
                                     && let Some(local) = self.local_vars.get_mut(&root)
                                 {
                                     local.stores.push(value);
@@ -214,7 +228,7 @@ impl<'module> ModuleIndex<'module> {
                             if let (Some(target), Some(source)) = (
                                 id_at(&instruction.operands, 0),
                                 id_at(&instruction.operands, 1),
-                            ) && let Some(root) = self.root_local_var(target)
+                            ) && let Some(root) = self.root_local_var(access_chain_base, target)
                                 && let Some(local) = self.local_vars.get_mut(&root)
                             {
                                 local.stores.push(source);
@@ -255,20 +269,8 @@ impl<'module> ModuleIndex<'module> {
         self.types.constants.contains(&id)
     }
 
-    pub(super) fn call_arguments_for_param(&self, param_id: Word) -> Vec<Word> {
-        let mut args = Vec::new();
-        for call in &self.calls {
-            let Some(info) = self.functions.get(&call.callee) else {
-                continue;
-            };
-            let Some(position) = info.params.iter().position(|&id| id == param_id) else {
-                continue;
-            };
-            if let Some(&arg) = call.args.get(position) {
-                args.push(arg);
-            }
-        }
-        args
+    pub(super) fn call_arguments_for_param(&self, param_id: Word) -> &[Word] {
+        self.param_args.get(&param_id).map_or(&[], Vec::as_slice)
     }
 
     pub(super) fn extract_source(&self, instruction: &Instruction) -> Option<FieldSource> {
@@ -303,7 +305,8 @@ impl<'module> ModuleIndex<'module> {
         let sources = match instruction.class.opcode {
             Op::FunctionParameter => self
                 .call_arguments_for_param(id)
-                .into_iter()
+                .iter()
+                .copied()
                 .map(FieldSource::Id)
                 .collect(),
             Op::Load | Op::FNegate | Op::CopyObject | Op::VectorTimesScalar => {
@@ -311,9 +314,8 @@ impl<'module> ModuleIndex<'module> {
             }
             Op::FunctionCall => {
                 let callee = first_id(&instruction.operands)?;
-                self.functions
+                self.function_returns
                     .get(&callee)?
-                    .returns
                     .iter()
                     .copied()
                     .map(FieldSource::Id)
@@ -402,16 +404,16 @@ impl<'module> ModuleIndex<'module> {
             }
             Op::FunctionCall => {
                 let callee = first_id(&instruction.operands)?;
-                let info = self.functions.get(&callee)?;
-                info.returns
+                self.function_returns
+                    .get(&callee)?
                     .iter()
                     .map(|&returned| FieldSource::Field((returned, field)))
                     .collect()
             }
             Op::FunctionParameter => self
                 .call_arguments_for_param(struct_id)
-                .into_iter()
-                .map(|arg| FieldSource::Field((arg, field)))
+                .iter()
+                .map(|&arg| FieldSource::Field((arg, field)))
                 .collect(),
             _ => return None,
         };

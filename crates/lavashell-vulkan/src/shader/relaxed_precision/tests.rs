@@ -242,3 +242,33 @@ fn coordinate_taint_propagates_through_local_struct_variable_load() -> Result<()
     assert!(audit.op_kinds.contains(&RelaxedOpKind::ImageSampleOrFetch));
     Ok(())
 }
+
+#[test]
+fn function_parameter_stays_full_when_second_call_site_passes_coordinate_tainted_value()
+-> Result<(), TestError> {
+    let source = "
+        @group(0) @binding(0) var tex: texture_2d<f32>;
+        @group(0) @binding(1) var samp: sampler;
+
+        fn scale_color(value: vec4<f32>) -> vec4<f32> {
+            return value * 0.5;
+        }
+
+        @fragment
+        fn fs_multi_call(
+            @location(0) @interpolate(flat) color: vec4<f32>,
+            @location(1) @interpolate(flat) coords: vec4<f32>,
+        ) -> @location(0) vec4<f32> {
+            let from_color = scale_color(color);
+            let from_coords = scale_color(coords);
+            let sampled = textureSampleLevel(tex, samp, coords.xy, 0.0);
+            return sampled + from_color + from_coords;
+        }
+    ";
+    let audit = compile_and_audit(source, "fs_multi_call")?;
+    assert_eq!(audit.decorated_input_loads, 1);
+    assert!(audit.op_kinds.contains(&RelaxedOpKind::ImageSampleOrFetch));
+    assert!(!audit.op_kinds.contains(&RelaxedOpKind::FunctionCall));
+    assert!(!audit.op_kinds.contains(&RelaxedOpKind::ColorArithmetic));
+    Ok(())
+}

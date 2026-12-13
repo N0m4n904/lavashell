@@ -117,19 +117,19 @@ impl TaintState {
         match opcode {
             Op::FunctionParameter => {
                 let mut changed = false;
-                for arg in index.call_arguments_for_param(id) {
+                for &arg in index.call_arguments_for_param(id) {
                     changed |= self.mark_id(index, arg);
                 }
                 changed
             }
             Op::FunctionCall => {
-                let Some(info) =
-                    first_id(&instruction.operands).and_then(|callee| index.functions.get(&callee))
+                let Some(returns) = first_id(&instruction.operands)
+                    .and_then(|callee| index.function_returns.get(&callee))
                 else {
                     return false;
                 };
                 let mut changed = false;
-                for &returned in &info.returns {
+                for &returned in returns {
                     changed |= self.mark_id(index, returned);
                 }
                 changed
