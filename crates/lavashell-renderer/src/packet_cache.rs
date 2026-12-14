@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod content;
+mod content_hash;
+mod recent;
 
 use crate::Painter;
 use crate::bridge::LeafPlacement;
 use content::{
-    CachedContent, ContentKey, ImageMeta, LiveIndex, RetainedPacketKey, StashTarget, packet_matches,
+    CachedContent, ContentKey, ImageMeta, LiveIndex, RecentPacketKey, RetainedPacketKey,
+    StashTarget, packet_matches,
 };
 use lavashell_core::frame::RenderStats;
 use lavashell_core::scene::DrawCommand;
@@ -13,6 +16,7 @@ use lavashell_core::surface::SurfaceId;
 use lavashell_draw::{FastHashBuilder, ResidentLeafId, RetainedLeaf};
 use lavashell_draw_text::Paragraph;
 use lavashell_ids::UniqueId;
+use recent::RecentPackets;
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
@@ -61,8 +65,8 @@ pub(crate) enum CacheKey<'a> {
     Image(&'a ImageLeaf),
 }
 
-struct RetainedEntry {
-    recorded_scale: RecordedScale,
+pub(super) struct RetainedEntry {
+    pub(super) recorded_scale: RecordedScale,
     leaf: RetainedLeaf,
     paragraphs: Vec<Arc<Paragraph>>,
 }
@@ -122,10 +126,12 @@ fn take_offscreen_entry<K: Eq + Hash, T>(
 #[derive(Default)]
 struct SurfaceLeaves {
     frame: u64,
+    hasher: FastHashBuilder,
     leaves: HashMap<NodeKey, CachedLeaf, FastHashBuilder>,
     live_index: LiveIndex,
     offscreen_packets:
         HashMap<RetainedPacketKey, OffscreenEntry<Weak<[DrawCommand]>>, FastHashBuilder>,
+    recent_packets: RecentPackets,
     offscreen_images: HashMap<UniqueId, OffscreenEntry<ImageMeta>, FastHashBuilder>,
 }
 
@@ -157,18 +163,23 @@ impl SurfaceLeaves {
     }
 
     fn stash_offscreen(
+        hasher: FastHashBuilder,
         offscreen_packets: &mut HashMap<
             RetainedPacketKey,
             OffscreenEntry<Weak<[DrawCommand]>>,
             FastHashBuilder,
         >,
+        recent_packets: &mut RecentPackets,
         offscreen_images: &mut HashMap<UniqueId, OffscreenEntry<ImageMeta>, FastHashBuilder>,
         evicted: CachedLeaf,
     ) {
         let CachedLeaf { content, entry, .. } = evicted;
-        match content.into_stash_target() {
+        match content.into_stash_target(hasher) {
             Some(StashTarget::Packet(key, meta)) => {
                 drop(offscreen_packets.insert(key, OffscreenEntry { meta, entry }));
+            }
+            Some(StashTarget::RecentPacket(key, commands)) => {
+                recent_packets.insert(key, commands, entry);
             }
             Some(StashTarget::Image(id, meta)) => {
                 drop(offscreen_images.insert(id, OffscreenEntry { meta, entry }));
@@ -183,17 +194,27 @@ impl SurfaceLeaves {
         placement: LeafPlacement,
     ) -> Option<RetainedEntry> {
         match ContentKey::of(wanted) {
-            ContentKey::Packet { key, commands } => {
-                take_offscreen_entry(&mut self.offscreen_packets, key, placement, |liveness| {
-                    if packet_matches(liveness, commands) {
-                        OffscreenMatch::Matched
-                    } else if liveness.strong_count() == 0 {
-                        OffscreenMatch::Dead
-                    } else {
-                        OffscreenMatch::MismatchKeep
-                    }
-                })
-            }
+            ContentKey::Packet {
+                key,
+                commands,
+                slice,
+                content,
+            } => take_offscreen_entry(&mut self.offscreen_packets, key, placement, |liveness| {
+                if packet_matches(liveness, commands) {
+                    OffscreenMatch::Matched
+                } else if liveness.strong_count() == 0 {
+                    OffscreenMatch::Dead
+                } else {
+                    OffscreenMatch::MismatchKeep
+                }
+            })
+            .or_else(|| {
+                if self.recent_packets.is_empty() {
+                    return None;
+                }
+                let recent_key = RecentPacketKey::of(self.hasher, content, slice);
+                self.recent_packets.take(recent_key, content, placement)
+            }),
             ContentKey::Image(image) => take_offscreen_entry(
                 &mut self.offscreen_images,
                 image.image().id(),
@@ -220,6 +241,7 @@ enum ReplacedLeaf {
 
 pub(crate) struct PacketCache {
     surfaces: HashMap<SurfaceId, SurfaceLeaves, FastHashBuilder>,
+    vacated: HashSet<NodeKey, FastHashBuilder>,
     caching: PacketCaching,
     pub stats: RenderStats,
 }
@@ -228,7 +250,7 @@ pub(crate) struct SurfacePacketCache<'a> {
     entries: &'a mut SurfaceLeaves,
     frame: u64,
     seen_live: usize,
-    vacated: HashSet<NodeKey, FastHashBuilder>,
+    vacated: &'a mut HashSet<NodeKey, FastHashBuilder>,
     caching: PacketCaching,
     pub stats: &'a mut RenderStats,
 }
@@ -269,7 +291,9 @@ impl SurfacePacketCache<'_> {
                 self.seen_live += 1;
                 if matches!(replaced, ReplacedLeaf::StashOffscreen) {
                     SurfaceLeaves::stash_offscreen(
+                        self.entries.hasher,
                         &mut self.entries.offscreen_packets,
+                        &mut self.entries.recent_packets,
                         &mut self.entries.offscreen_images,
                         previous,
                     );
@@ -376,7 +400,9 @@ impl SurfacePacketCache<'_> {
             evicted_any = true;
             self.entries.live_index.remove(evicted_key, &cached.content);
             SurfaceLeaves::stash_offscreen(
+                self.entries.hasher,
                 &mut self.entries.offscreen_packets,
+                &mut self.entries.recent_packets,
                 &mut self.entries.offscreen_images,
                 cached,
             );
@@ -396,6 +422,7 @@ impl PacketCache {
     pub fn new() -> Self {
         Self {
             surfaces: HashMap::with_hasher(FastHashBuilder::new()),
+            vacated: HashSet::with_hasher(FastHashBuilder::new()),
             caching: PacketCaching::Enabled,
             stats: RenderStats::default(),
         }
@@ -403,6 +430,7 @@ impl PacketCache {
 
     pub fn surface(&mut self, surface: SurfaceId) -> SurfacePacketCache<'_> {
         let entries = self.surfaces.entry(surface).or_default();
+        entries.recent_packets.start_frame();
         entries.frame = entries.frame.wrapping_add(1);
         if entries.frame == 0 {
             for cached in entries.leaves.values_mut() {
@@ -411,11 +439,12 @@ impl PacketCache {
             entries.frame = 1;
         }
         let frame = entries.frame;
+        self.vacated.clear();
         SurfacePacketCache {
             entries,
             frame,
             seen_live: 0,
-            vacated: HashSet::with_hasher(FastHashBuilder::new()),
+            vacated: &mut self.vacated,
             caching: self.caching,
             stats: &mut self.stats,
         }
@@ -430,6 +459,7 @@ impl PacketCache {
 
     pub fn clear(&mut self) {
         self.surfaces.clear();
+        self.vacated.clear();
     }
 
     pub fn forget_surface(&mut self, surface: SurfaceId) {

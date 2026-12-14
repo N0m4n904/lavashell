@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::bridge::{
-    self, BridgeError, GradientPaints, LeafPlacement, Recording, TransformMapping,
+    self, BridgeError, GradientPaints, LeafPlacement, PreparedGroup, Recording, ShownGroup,
+    TransformMapping,
 };
 use crate::cached_paths::CachedPaths;
 use crate::decoded_images::DecodedImages;
@@ -12,22 +13,23 @@ use crate::paint::StreamFrames;
 use crate::shader_fills::ShaderFills;
 use crate::source_filters::SourceFilters;
 use crate::text::TextPainting;
-use lavashell_core::geometry::Point;
+use lavashell_core::geometry::{Point, Rect};
+use lavashell_core::retained::Extent;
 use lavashell_core::scene::Affine;
 use lavashell_core::scene::tree::{
-    GroupScope, GroupValues, ImageLeaf, LeafContent, NamespaceId, NodeKey, Packet, PaintVisitor,
-    PlacedGroup, PlacedLeaf, Presented,
+    ImageLeaf, LeafContent, NamespaceId, NodeKey, Packet, PaintVisitor, PlacedGroup, PlacedLeaf,
+    Presented, VisibleArea,
 };
 use lavashell_core::surface::SurfaceId;
 use lavashell_core::units::Dp;
-use lavashell_draw::{AffineTransform, LeafDraft, RetainedLeaf};
+use lavashell_draw::{AffineTransform, LeafDraft, PixelExtent, PixelRect, RetainedLeaf};
 
 enum Planned<'a> {
     Group {
-        values: GroupValues,
-        placement: LeafPlacement,
+        group: ShownGroup,
         children: usize,
     },
+    FailedGroup(BridgeError),
     Retained(RetainedLeaf),
     TransformedRetained {
         transform: AffineTransform,
@@ -69,16 +71,14 @@ impl LeafRecorder<'_> {
     fn record_slice(self, mut steps: &[Planned<'_>], leaf: &mut LeafDraft) {
         while let Some((step, rest)) = steps.split_first() {
             match step {
-                Planned::Group {
-                    values,
-                    placement,
-                    children,
-                } => {
+                Planned::Group { group, children } => {
                     let (body, after) = rest.split_at(*children);
-                    if let Err(failure) = self.record_group(values, *placement, body, leaf) {
-                        self.failures.record_caused(failure.failure(), &failure);
-                    }
+                    group.record(leaf, |inner| self.record_slice(body, inner));
                     steps = after;
+                }
+                Planned::FailedGroup(failure) => {
+                    self.failures.record_caused(failure.failure(), failure);
+                    steps = rest;
                 }
                 Planned::Retained(retained) => {
                     leaf.place_retained(retained);
@@ -98,70 +98,23 @@ impl LeafRecorder<'_> {
             }
         }
     }
+}
 
-    fn record_group(
-        self,
-        values: &GroupValues,
-        placement: LeafPlacement,
-        steps: &[Planned<'_>],
-        leaf: &mut LeafDraft,
-    ) -> Result<(), BridgeError> {
-        let transform = match bridge::transform_mapping(values.transform)? {
-            TransformMapping::Shown(transform) => transform,
-            TransformMapping::Collapsed => return Ok(()),
-        };
-        let clip = values.clip.map(bridge::rounded_rect).transpose()?;
-        let mut recorded = Ok(());
-        leaf.transformed(transform, |moved| {
-            let mut inside = |shown: &mut LeafDraft| {
-                recorded = self.record_faded(values, placement, steps, shown);
-            };
-            match clip {
-                Some(clip) => moved.clipped(clip, inside),
-                None => inside(moved),
-            }
-        });
-        recorded
-    }
-
-    fn record_faded(
-        self,
-        values: &GroupValues,
-        placement: LeafPlacement,
-        steps: &[Planned<'_>],
-        leaf: &mut LeafDraft,
-    ) -> Result<(), BridgeError> {
-        let scope = values.scope.as_deref();
-        let Some(opacity) = values.fade() else {
-            return self.record_scoped(scope, placement, steps, leaf);
-        };
-        let mut scoped = Ok(());
-        bridge::record_opacity(opacity, leaf, |group| {
-            scoped = self.record_scoped(scope, placement, steps, group);
-        })?;
-        scoped
-    }
-
-    fn record_scoped(
-        self,
-        scope: Option<&GroupScope>,
-        placement: LeafPlacement,
-        steps: &[Planned<'_>],
-        leaf: &mut LeafDraft,
-    ) -> Result<(), BridgeError> {
-        let Some(scope) = scope else {
-            self.record_slice(steps, leaf);
-            return Ok(());
-        };
-        Recording::new(self, placement).record_group_scope(scope, leaf, |inner| {
-            self.record_slice(steps, inner);
-        })
-    }
+#[derive(Clone, Copy)]
+struct GroupState {
+    step: Option<usize>,
+    visible: Option<VisibleArea>,
+    in_filter: bool,
+    skip_children: bool,
 }
 
 struct Walk<'p, 'a> {
     recorder: LeafRecorder<'p>,
     dp_to_output: Affine,
+    visible: Option<VisibleArea>,
+    pixel: Dp,
+    in_filter: bool,
+    skip_children: bool,
     cache: SurfacePacketCache<'p>,
     steps: Vec<Planned<'a>>,
 }
@@ -170,12 +123,20 @@ pub(crate) fn plan<'a>(
     recorder: LeafRecorder<'_>,
     tree: Presented<'a>,
     dp_to_output: Affine,
+    output_transform: AffineTransform,
+    extent: PixelExtent,
     cache: &mut PacketCache,
     capacity: usize,
 ) -> PlannedSteps<'a> {
+    let (visible, pixel) = visible_viewport(extent, output_transform, dp_to_output)
+        .map_or((None, Dp::ZERO), |(visible, pixel)| (Some(visible), pixel));
     let mut walk = Walk {
         recorder,
         dp_to_output,
+        visible,
+        pixel,
+        in_filter: false,
+        skip_children: false,
         cache: cache.surface(recorder.surface),
         steps: Vec::with_capacity(capacity),
     };
@@ -185,6 +146,29 @@ pub(crate) fn plan<'a>(
     } = walk;
     cache.retain_live(|key| tree.contains_node(key));
     PlannedSteps(steps)
+}
+
+fn visible_viewport(
+    extent: PixelExtent,
+    dp_to_output: AffineTransform,
+    scene_to_output: Affine,
+) -> Option<(VisibleArea, Dp)> {
+    let scene = dp_to_output
+        .inverse()
+        .ok()?
+        .transform_rect_bounds(PixelRect::from_extent(extent))
+        .ok()?;
+    let pixel = Dp::new(scene_to_output.inverse()?.stretch());
+    if !pixel.is_finite() {
+        return None;
+    }
+    let rect = Rect::new(
+        Dp::new(scene.min_x()),
+        Dp::new(scene.min_y()),
+        Dp::new(scene.width()),
+        Dp::new(scene.height()),
+    );
+    Some((VisibleArea::new(rect), pixel))
 }
 
 impl<'a> Walk<'_, 'a> {
@@ -228,9 +212,18 @@ impl<'a> Walk<'_, 'a> {
 }
 
 impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
-    type Saved = Option<usize>;
+    type Saved = GroupState;
 
-    fn group(&mut self, mut group: PlacedGroup) -> Option<usize> {
+    fn group(&mut self, mut group: PlacedGroup) -> GroupState {
+        let saved = GroupState {
+            step: None,
+            visible: self.visible,
+            in_filter: self.in_filter,
+            skip_children: self.skip_children,
+        };
+        if self.skip_children {
+            return saved;
+        }
         let output = self.dp_to_output.then(group.world);
         if group.snaps_translation {
             group.values.transform = snap_translation_to_pixels(group.values.transform, output);
@@ -238,26 +231,71 @@ impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
         let placement = LeafPlacement {
             pixels_per_dp: output.stretch(),
         };
-        let start = self.steps.len();
-        self.steps.push(Planned::Group {
-            values: group.values,
-            placement,
-            children: 0,
-        });
-        Some(start)
+        match bridge::prepare_group(&group.values, placement, self.recorder.source_filters) {
+            Ok(PreparedGroup::Collapsed) => {
+                self.skip_children = true;
+                saved
+            }
+            Ok(PreparedGroup::Shown(shown)) => {
+                if shown.has_filter() {
+                    self.in_filter = true;
+                } else {
+                    self.visible = self.visible.map(|visible| {
+                        visible.enter_group(
+                            group.values.clip,
+                            group.values.scope.as_deref(),
+                            group.world,
+                        )
+                    });
+                }
+                let start = self.steps.len();
+                self.steps.push(Planned::Group {
+                    group: shown,
+                    children: 0,
+                });
+                GroupState {
+                    step: Some(start),
+                    ..saved
+                }
+            }
+            Err(failure) => {
+                self.steps.push(Planned::FailedGroup(failure));
+                self.skip_children = true;
+                saved
+            }
+        }
     }
 
-    fn graft(&mut self, _: NodeKey, _: NamespaceId) -> Option<usize> {
-        None
+    fn graft(&mut self, _: NodeKey, _: NamespaceId) -> GroupState {
+        GroupState {
+            step: None,
+            visible: self.visible,
+            in_filter: self.in_filter,
+            skip_children: self.skip_children,
+        }
     }
 
     fn leaf(&mut self, leaf: PlacedLeaf<'a>) {
+        if self.skip_children {
+            return;
+        }
         let world = self.dp_to_output.then(leaf.world);
         match bridge::transform_mapping(world) {
             Ok(TransformMapping::Collapsed) => {
                 return;
             }
-            Ok(TransformMapping::Shown(_)) => {}
+            Ok(TransformMapping::Shown(_)) => {
+                if !self.in_filter
+                    && !matches!(leaf.content, LeafContent::Stream(_))
+                    && let Some(visible) = self.visible
+                    && let Some(extent @ Extent::Within(_)) = leaf.content.painted_extent()
+                    && visible
+                        .show_extent(extent, leaf.world, self.pixel)
+                        .is_none()
+                {
+                    return;
+                }
+            }
             Err(_reported_where_the_frame_composes_it) => {}
         }
         let placement = LeafPlacement {
@@ -316,9 +354,21 @@ impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
         }
     }
 
-    fn exit(&mut self, saved: Option<usize>) {
-        if let Some(start) = saved {
+    fn exit(&mut self, saved: GroupState) {
+        self.visible = saved.visible;
+        self.in_filter = saved.in_filter;
+        self.skip_children = saved.skip_children;
+        if let Some(start) = saved.step {
             let children = self.steps.len() - start - 1;
+            if children == 0
+                && matches!(
+                    self.steps.get(start),
+                    Some(Planned::Group { group, .. }) if !group.has_filter()
+                )
+            {
+                self.steps.truncate(start);
+                return;
+            }
             if let Some(Planned::Group { children: slot, .. }) = self.steps.get_mut(start) {
                 *slot = children;
             }

@@ -7,20 +7,19 @@ use lavashell_core::geometry::Point;
 use lavashell_core::gradient::{ColorStop, Gradient, GradientKind as SceneKind, TileMode};
 use lavashell_core::prelude::Brush as SceneBrush;
 use lavashell_draw::{
-    DrawError, FastHashBuilder, FiniteScalar, GradientExtend, GradientKind, GradientSpec,
-    GradientStop, GradientStops, HuePath, InterpolationSpace, NonNegativeScalar, Paint,
-    PositiveScalar, SweepDirection, UnitInterval,
+    DrawError, FastHashBuilder, FiniteScalar, FrameCache, GradientExtend, GradientKind,
+    GradientSpec, GradientStop, GradientStops, HuePath, InterpolationSpace, NonNegativeScalar,
+    Paint, PositiveScalar, SweepDirection, UnitInterval,
 };
 use std::borrow::Borrow;
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::hash::{BuildHasher, Hash, Hasher};
 use std::sync::Arc;
 
 #[derive(Default)]
 pub(crate) struct GradientPaints {
     hasher: FastHashBuilder,
-    cached: RefCell<HashMap<CachedGradientKey, Option<Paint>, FastHashBuilder>>,
+    cached: RefCell<FrameCache<CachedGradientKey, Option<Paint>>>,
 }
 
 #[derive(Clone, Copy)]
@@ -79,29 +78,9 @@ impl Hash for dyn GradientLookup + '_ {
     }
 }
 
-pub(crate) struct FrameGradientPaints<'a>(&'a mut GradientPaints);
-
-impl std::ops::Deref for FrameGradientPaints<'_> {
-    type Target = GradientPaints;
-
-    fn deref(&self) -> &Self::Target {
-        self.0
-    }
-}
-
-impl Drop for FrameGradientPaints<'_> {
-    fn drop(&mut self) {
-        self.0.clear();
-    }
-}
-
 impl GradientPaints {
-    pub(crate) fn for_frame(&mut self) -> FrameGradientPaints<'_> {
-        FrameGradientPaints(self)
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.cached.get_mut().clear();
+    pub(crate) fn start_frame(&mut self) {
+        self.cached.get_mut().start_frame();
     }
 
     pub(crate) fn paint(&self, brush: &SceneBrush) -> Result<Option<Paint>, BridgeError> {
@@ -117,7 +96,7 @@ impl GradientPaints {
             gradient,
         };
         let lookup: &dyn GradientLookup = &lookup_key;
-        if let Some(paint) = self.cached.borrow().get(lookup) {
+        if let Some(paint) = self.cached.borrow_mut().get(lookup) {
             return Ok(paint.clone());
         }
         let built = build_gradient_paint(gradient)?;
@@ -125,12 +104,12 @@ impl GradientPaints {
             hash: lookup_key.hash,
             gradient: gradient.clone(),
         };
-        self.cached.borrow_mut().extend([(key, built.clone())]);
+        self.cached.borrow_mut().insert(key, built.clone());
         Ok(built)
     }
 }
 
-fn canonical_bits(value: f64) -> u64 {
+pub(crate) fn canonical_bits(value: f64) -> u64 {
     (value + 0.0).to_bits()
 }
 
@@ -173,7 +152,7 @@ fn hash_gradient(builder: FastHashBuilder, gradient: &Gradient) -> u64 {
     state.finish()
 }
 
-fn hash_point<H: Hasher>(point: Point, state: &mut H) {
+pub(crate) fn hash_point<H: Hasher>(point: Point, state: &mut H) {
     canonical_bits(point.x.get()).hash(state);
     canonical_bits(point.y.get()).hash(state);
 }
@@ -316,7 +295,8 @@ mod tests {
     }
 
     #[test]
-    fn repeated_identical_gradients_reuse_the_same_arc_until_cleared() -> Result<(), TestError> {
+    fn repeated_identical_gradients_reuse_across_frames_and_evict_after_unused_frame()
+    -> Result<(), TestError> {
         let mut paints = GradientPaints::default();
         let brush = linear_brush(100.0, Color::rgb(0x0022_77cc))?;
         let first = paint_gradient(&paints, &brush)?;
@@ -325,14 +305,19 @@ mod tests {
         assert!(Arc::ptr_eq(&first, &second));
         assert!(!Arc::ptr_eq(&first, &other));
 
-        paints.clear();
-        let after_clear = paint_gradient(&paints, &brush)?;
-        assert!(!Arc::ptr_eq(&first, &after_clear));
+        paints.start_frame();
+        let next_frame = paint_gradient(&paints, &brush)?;
+        assert!(Arc::ptr_eq(&first, &next_frame));
+
+        paints.start_frame();
+        paints.start_frame();
+        let rebuilt = paint_gradient(&paints, &brush)?;
+        assert!(!Arc::ptr_eq(&first, &rebuilt));
         Ok(())
     }
 
     #[test]
-    fn gradient_cache_distinguishes_key_fields_unifies_signed_zeros_and_clears_on_frame_drop()
+    fn gradient_cache_distinguishes_key_fields_unifies_signed_zeros_and_evicts_unused_variants()
     -> Result<(), TestError> {
         let mut paints = GradientPaints::default();
         let base = Gradient::linear(
@@ -397,11 +382,16 @@ mod tests {
             assert!(!Arc::ptr_eq(&base_spec, &spec));
         }
 
-        let scoped_spec = {
-            let scoped = paints.for_frame();
-            paint_gradient(&scoped, &SceneBrush::Gradient(base.clone()))?
-        };
-        assert!(Arc::ptr_eq(&base_spec, &scoped_spec));
+        paints.start_frame();
+        let kept = paint_gradient(&paints, &SceneBrush::Gradient(base.clone()))?;
+        assert!(Arc::ptr_eq(&base_spec, &kept));
+
+        paints.start_frame();
+        let still_kept = paint_gradient(&paints, &SceneBrush::Gradient(base.clone()))?;
+        assert!(Arc::ptr_eq(&base_spec, &still_kept));
+
+        paints.start_frame();
+        paints.start_frame();
         let rebuilt = paint_gradient(&paints, &SceneBrush::Gradient(base))?;
         assert!(!Arc::ptr_eq(&base_spec, &rebuilt));
         Ok(())

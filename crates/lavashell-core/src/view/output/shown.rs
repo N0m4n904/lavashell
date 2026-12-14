@@ -8,13 +8,14 @@ use super::{ComponentSlots, GroupId, Painted, PaintedLeaf, ShownFrame};
 use crate::scene::tree::{
     Change, Content, Group, NamespaceId, Node, Packet, SceneNodeId, SceneTree, Slot, SlotChange,
 };
-use crate::scene::{Affine, ChangeSink, SinkId};
+use crate::scene::{Affine, ChangeSink, DrawCommand, SinkId};
 use crate::ui::NodeId;
 use crate::view::FrameError;
 use crate::view::retained::RetainedCanvases;
 use diff::{Counters, NodeIdentity, mirrored_key, replacement};
+use groups::{FilledParent, PlacementCursor};
 use lavashell_ids::IdCounter;
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::Arc;
 
 #[derive(Default)]
@@ -27,26 +28,20 @@ pub(in crate::view) struct Shown {
     items: HashMap<SceneNodeId, Arc<[Painted]>>,
     scene_ids: IdCounter,
     stand_ins: BTreeSet<NamespaceId>,
-    filled: Vec<(Option<SceneNodeId>, usize)>,
+    filled: Vec<FilledParent>,
 }
 
 struct PlaceContext<'a, S> {
     component_slots: &'a ComponentSlots,
     canvases: &'a RetainedCanvases,
-    filled: &'a mut Vec<(Option<SceneNodeId>, usize)>,
+    filled: &'a mut Vec<FilledParent>,
     sink: &'a mut S,
     missing_slot: bool,
-}
-
-enum PlacedItem {
-    Placed,
-    Empty,
 }
 
 #[derive(Clone, Copy)]
 struct GroupPlacement<'a> {
     parent: Option<SceneNodeId>,
-    index: usize,
     group_id: GroupId,
     group: &'a Group,
     items: &'a Arc<[Painted]>,
@@ -133,13 +128,11 @@ impl Shown {
             self.filled = filled;
             return Err(error);
         }
-        for &(parent, placed) in &filled {
-            if let Err(error) = self.remove_unplaced(parent, placed, sink) {
-                self.filled = filled;
-                return Err(error);
-            }
-        }
+        let removed = filled
+            .drain(..)
+            .try_for_each(|entry| self.remove_unplaced(entry, sink));
         self.filled = filled;
+        removed?;
         self.apply_dirty_canvases(frame.dirty_canvases, frame.canvases, sink)?;
         self.remove_ungrafted_stand_ins()
             .map_err(FrameError::Mirror)?;
@@ -163,30 +156,45 @@ impl Shown {
         sink: &mut S,
     ) -> Result<(), FrameError<S::Error>> {
         for &node in dirty {
-            let Some(ids) = self.canvas_ids.get(&node).cloned() else {
-                continue;
-            };
             let Some(commands) = canvases.commands(node) else {
                 continue;
             };
-            for id in ids {
-                let unchanged = matches!(
-                    self.tree.content(mirrored_key(id)),
-                    Some(Content::Packet(shown))
-                        if Arc::ptr_eq(shown.commands(), commands)
-                            || shown.commands()[..] == commands[..]
-                );
-                if !unchanged {
-                    let packet = Packet::new(commands.clone()).map_err(FrameError::Packet)?;
-                    self.change(
-                        Change::SetContent {
-                            id,
-                            content: Content::Packet(packet),
-                        },
-                        sink,
-                    )?;
-                }
+            let Some(ids) = self.canvas_ids.get(&node) else {
+                continue;
+            };
+            if let &[id] = ids.as_slice() {
+                self.sync_canvas_leaf(id, commands, sink)?;
+                continue;
             }
+            let ids = ids.clone();
+            for id in ids {
+                self.sync_canvas_leaf(id, commands, sink)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn sync_canvas_leaf<S: ChangeSink>(
+        &mut self,
+        id: SceneNodeId,
+        commands: &Arc<[DrawCommand]>,
+        sink: &mut S,
+    ) -> Result<(), FrameError<S::Error>> {
+        let unchanged = matches!(
+            self.tree.content(mirrored_key(id)),
+            Some(Content::Packet(shown))
+                if Arc::ptr_eq(shown.commands(), commands)
+                    || shown.commands()[..] == commands[..]
+        );
+        if !unchanged {
+            let packet = Packet::new(commands.clone()).map_err(FrameError::Packet)?;
+            self.change(
+                Change::SetContent {
+                    id,
+                    content: Content::Packet(packet),
+                },
+                sink,
+            )?;
         }
         Ok(())
     }
@@ -242,16 +250,11 @@ impl Shown {
         counters: &mut Counters,
         place: &mut PlaceContext<'_, S>,
     ) -> Result<(), FrameError<S::Error>> {
-        let mut placed = 0;
+        let mut cursor = PlacementCursor::default();
         for item in items {
-            if matches!(
-                self.place(parent, placed, item, counters, place)?,
-                PlacedItem::Placed
-            ) {
-                placed += 1;
-            }
+            self.place(parent, item, counters, &mut cursor, place)?;
         }
-        place.filled.push((parent, placed));
+        place.filled.push(cursor.into_filled(parent));
         Ok(())
     }
 
@@ -282,15 +285,31 @@ impl Shown {
 
     fn remove_unplaced<S: ChangeSink>(
         &mut self,
-        parent: Option<SceneNodeId>,
-        placed: usize,
+        filled: FilledParent,
         sink: &mut S,
     ) -> Result<(), FrameError<S::Error>> {
-        let children = (self.tree.children(SceneTree::ROOT, parent)).map_err(FrameError::Mirror)?;
-        if children.len() <= placed {
-            return Ok(());
-        }
-        let leftovers = children[placed..].to_vec();
+        let children =
+            (self.tree.children(SceneTree::ROOT, filled.parent)).map_err(FrameError::Mirror)?;
+        let leftovers = match filled.placed_ids {
+            None => {
+                if children.len() <= filled.count {
+                    return Ok(());
+                }
+                children[filled.count..].to_vec()
+            }
+            Some(ids) => {
+                let mut kept = HashSet::with_capacity(ids.len());
+                kept.extend(ids);
+                if children.len() == kept.len() && children.iter().all(|id| kept.contains(id)) {
+                    return Ok(());
+                }
+                children
+                    .iter()
+                    .copied()
+                    .filter(|id| !kept.contains(id))
+                    .collect()
+            }
+        };
         for id in leftovers {
             self.forget(id).map_err(FrameError::Mirror)?;
             self.change(Change::Remove { id }, sink)?;
@@ -301,11 +320,11 @@ impl Shown {
     fn place<S: ChangeSink>(
         &mut self,
         parent: Option<SceneNodeId>,
-        index: usize,
         item: &Painted,
         counters: &mut Counters,
+        cursor: &mut PlacementCursor,
         place: &mut PlaceContext<'_, S>,
-    ) -> Result<PlacedItem, FrameError<S::Error>> {
+    ) -> Result<(), FrameError<S::Error>> {
         match item {
             Painted::Leaf(painted) => {
                 let identity = counters.leaf_identity(painted);
@@ -319,16 +338,16 @@ impl Shown {
                 let shown = self.tree.content(mirrored_key(id));
                 let is_shown = shown.is_some();
                 match replacement(painted, shown, place.canvases).map_err(FrameError::Packet)? {
-                    None => self.position(id, parent, index, place.sink)?,
+                    None => self.position_after(id, parent, cursor, place.sink)?,
                     Some(content) if is_shown => {
                         self.change(Change::SetContent { id, content }, place.sink)?;
-                        self.position(id, parent, index, place.sink)?;
+                        self.position_after(id, parent, cursor, place.sink)?;
                     }
                     Some(content) => {
-                        self.insert(id, parent, index, Node::Leaf(content), place.sink)?;
+                        self.insert_after(id, parent, cursor, Node::Leaf(content), place.sink)?;
                     }
                 }
-                Ok(PlacedItem::Placed)
+                Ok(())
             }
             Painted::Scope {
                 owner,
@@ -338,9 +357,8 @@ impl Shown {
                 let id = self
                     .id(counters.scope_identity(*owner))
                     .map_err(FrameError::NumberSceneNode)?;
-                self.scope_group(id, parent, index, values, place.sink)?;
-                self.place_children(Some(id), items, counters, place)?;
-                Ok(PlacedItem::Placed)
+                self.scope_group(id, parent, cursor, values, place.sink)?;
+                self.place_children(Some(id), items, counters, place)
             }
             Painted::Group {
                 id: group_id,
@@ -349,28 +367,24 @@ impl Shown {
             } => {
                 let target = GroupPlacement {
                     parent,
-                    index,
                     group_id: *group_id,
                     group,
                     items,
                 };
-                self.place_group(target, place)?;
-                Ok(PlacedItem::Placed)
+                self.place_group(target, cursor, place)
             }
             Painted::ComponentSlot(child) => {
                 let Some(placed) = place.component_slots.get(*child) else {
                     place.missing_slot = true;
-                    return Ok(PlacedItem::Empty);
+                    return Ok(());
                 };
                 let target = GroupPlacement {
                     parent,
-                    index,
                     group_id: GroupId::Component(*child),
                     group: &placed.group,
                     items: &placed.items,
                 };
-                self.place_group(target, place)?;
-                Ok(PlacedItem::Placed)
+                self.place_group(target, cursor, place)
             }
         }
     }
@@ -378,11 +392,12 @@ impl Shown {
     fn place_group<S: ChangeSink>(
         &mut self,
         target: GroupPlacement<'_>,
+        cursor: &mut PlacementCursor,
         place: &mut PlaceContext<'_, S>,
     ) -> Result<(), FrameError<S::Error>> {
         let id =
             (self.id(NodeIdentity::Group(target.group_id))).map_err(FrameError::NumberSceneNode)?;
-        self.group(id, target.parent, target.index, target.group, place.sink)?;
+        self.group(id, target.parent, cursor, target.group, place.sink)?;
         if self
             .items
             .get(&id)
@@ -406,7 +421,7 @@ impl Shown {
         let missing = place.missing_slot;
         place.missing_slot = outer_missing || missing;
         if missing {
-            self.items.retain(|&kept, _| kept != id);
+            drop(self.items.remove(&id));
         } else {
             self.items.extend([(id, Arc::clone(items))]);
         }

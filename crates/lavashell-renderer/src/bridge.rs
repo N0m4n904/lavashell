@@ -10,6 +10,7 @@ mod field;
 mod fill;
 mod framing;
 mod geometry;
+mod group;
 mod image;
 mod opacity;
 mod opacity_layer;
@@ -34,21 +35,22 @@ use crate::shader_fills::ShaderFills;
 use crate::source_filters::SourceFilters;
 use crate::text::{TextPainting, failure_of as text_failure};
 pub(crate) use blend::blend_mode;
-pub(crate) use brush::GradientPaints;
+pub(crate) use brush::{GradientPaints, canonical_bits, hash_point};
 pub(crate) use color::working_color;
 pub(crate) use geometry::{
-    TransformMapping, clip_rect, elliptical_rect_contour, pixel_rect, point, polygon_contour,
-    rounded_rect, rounded_rect_contour, transform, transform_mapping,
+    TransformMapping, elliptical_rect_contour, pixel_rect, point, polygon_contour,
+    rounded_rect_contour, transform, transform_mapping,
 };
+use geometry::{clip_rect, rounded_rect};
+pub(crate) use group::{PreparedGroup, ShownGroup, prepare_group};
 use lavashell_core::prelude::{
-    BlendMode, Brush as SceneBrush, DrawCommand, NumberError, ShaderFillId, SourceFilterId,
+    Brush as SceneBrush, DrawCommand, NumberError, ShaderFillId, SourceFilterId,
 };
-use lavashell_core::scene::tree::{GroupScope, LeafContent};
+use lavashell_core::scene::tree::LeafContent;
 use lavashell_core::shape::Shape;
 use lavashell_core::surface::SurfaceId;
 use lavashell_draw::{DrawError, LeafDraft, Paint, PathData, PositiveScalar, UnionField};
 use lavashell_draw_text::{Paragraph, TextError};
-pub(crate) use opacity::record as record_opacity;
 use std::cell::{Cell, RefCell};
 use std::slice::Iter;
 use std::sync::Arc;
@@ -213,25 +215,6 @@ impl<'r> Recording<'r> {
         };
         if let Err(failure) = recorded {
             self.leave_out(&failure);
-        }
-    }
-
-    pub fn record_group_scope(
-        &self,
-        scope: &GroupScope,
-        leaf: &mut LeafDraft,
-        inside: impl FnOnce(&mut LeafDraft),
-    ) -> Result<(), BridgeError> {
-        match scope {
-            GroupScope::Clip { rect, corners } => clip::record(*rect, *corners, leaf, inside),
-            GroupScope::Effect {
-                bounds,
-                blur,
-                filter,
-            } => {
-                let blend = BlendMode::SourceOver;
-                effect_layer::record(self, *bounds, blend, *blur, filter.as_ref(), leaf, inside)
-            }
         }
     }
 

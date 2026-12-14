@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::CacheKey;
+use super::content_hash::hash_commands;
 use lavashell_core::geometry::Rect;
 use lavashell_core::image::ImageLiveness;
 use lavashell_core::scene::DrawCommand;
@@ -31,10 +32,45 @@ impl RetainedPacketKey {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub(super) struct RecentPacketKey {
+    hash: u64,
+    slice: PacketSlice,
+}
+
+impl RecentPacketKey {
+    pub(super) fn of(
+        builder: FastHashBuilder,
+        commands: &[DrawCommand],
+        slice: PacketSlice,
+    ) -> Self {
+        Self {
+            hash: hash_commands(builder, commands),
+            slice,
+        }
+    }
+}
+
+pub(super) enum RecentCommands {
+    Whole(Arc<[DrawCommand]>),
+    Inner(InnerCommands),
+}
+
+impl RecentCommands {
+    pub(super) fn slice(&self) -> &[DrawCommand] {
+        match self {
+            Self::Whole(commands) => commands,
+            Self::Inner(inner) => inner.commands(),
+        }
+    }
+}
+
 pub(super) enum ContentKey<'a> {
     Packet {
         key: RetainedPacketKey,
         commands: &'a Arc<[DrawCommand]>,
+        slice: PacketSlice,
+        content: &'a [DrawCommand],
     },
     Image(&'a ImageLeaf),
 }
@@ -45,10 +81,16 @@ impl<'a> ContentKey<'a> {
             CacheKey::Packet { commands, .. } => Self::Packet {
                 key: RetainedPacketKey::new(commands, PacketSlice::Whole),
                 commands,
+                slice: PacketSlice::Whole,
+                content: commands,
             },
-            CacheKey::InnerCommands { commands, .. } => Self::Packet {
+            CacheKey::InnerCommands {
+                commands, outer, ..
+            } => Self::Packet {
                 key: RetainedPacketKey::new(commands, PacketSlice::Inner),
                 commands,
+                slice: PacketSlice::Inner,
+                content: outer.commands(),
             },
             CacheKey::Image(image) => Self::Image(image),
         }
@@ -149,6 +191,7 @@ impl LiveIndex {
 
 pub(super) enum StashTarget {
     Packet(RetainedPacketKey, Weak<[DrawCommand]>),
+    RecentPacket(RecentPacketKey, RecentCommands),
     Image(UniqueId, ImageMeta),
 }
 
@@ -156,7 +199,7 @@ pub(super) enum CachedContent {
     Packet {
         generation: ContentGeneration,
         key: RetainedPacketKey,
-        liveness: Weak<[DrawCommand]>,
+        commands: Arc<[DrawCommand]>,
     },
     InnerCommands {
         generation: ContentGeneration,
@@ -180,7 +223,7 @@ impl CachedContent {
             } => Self::Packet {
                 generation: (*generation).clone(),
                 key: RetainedPacketKey::new(commands, PacketSlice::Whole),
-                liveness: Arc::downgrade(commands),
+                commands: Arc::clone(commands),
             },
             CacheKey::InnerCommands {
                 generation,
@@ -211,10 +254,18 @@ impl CachedContent {
         }
     }
 
-    pub(super) fn into_stash_target(self) -> Option<StashTarget> {
+    pub(super) fn into_stash_target(self, hasher: FastHashBuilder) -> Option<StashTarget> {
         match self {
-            Self::Packet { key, liveness, .. } => {
-                (liveness.strong_count() > 0).then_some(StashTarget::Packet(key, liveness))
+            Self::Packet { key, commands, .. } => {
+                if Arc::strong_count(&commands) > 1 {
+                    Some(StashTarget::Packet(key, Arc::downgrade(&commands)))
+                } else {
+                    let recent_key = RecentPacketKey::of(hasher, &commands, PacketSlice::Whole);
+                    Some(StashTarget::RecentPacket(
+                        recent_key,
+                        RecentCommands::Whole(commands),
+                    ))
+                }
             }
             Self::InnerCommands {
                 key,
@@ -222,8 +273,17 @@ impl CachedContent {
                 inner,
                 ..
             } => {
-                drop(inner);
-                (liveness.strong_count() > 0).then_some(StashTarget::Packet(key, liveness))
+                if liveness.strong_count() > 1 {
+                    drop(inner);
+                    Some(StashTarget::Packet(key, liveness))
+                } else {
+                    let recent_key =
+                        RecentPacketKey::of(hasher, inner.commands(), PacketSlice::Inner);
+                    Some(StashTarget::RecentPacket(
+                        recent_key,
+                        RecentCommands::Inner(inner),
+                    ))
+                }
             }
             Self::Image { id, meta, .. } => meta
                 .liveness
@@ -235,10 +295,23 @@ impl CachedContent {
     pub(super) fn matches_shifted(&self, wanted: &CacheKey<'_>) -> bool {
         match (self, ContentKey::of(wanted)) {
             (
-                Self::Packet { key, liveness, .. } | Self::InnerCommands { key, liveness, .. },
+                Self::Packet {
+                    key,
+                    commands: live,
+                    ..
+                },
                 ContentKey::Packet {
                     key: wanted_key,
                     commands,
+                    ..
+                },
+            ) => *key == wanted_key && Arc::ptr_eq(live, commands),
+            (
+                Self::InnerCommands { key, liveness, .. },
+                ContentKey::Packet {
+                    key: wanted_key,
+                    commands,
+                    ..
                 },
             ) => *key == wanted_key && packet_matches(liveness, commands),
             (Self::Image { id, meta, .. }, ContentKey::Image(image)) => {
@@ -253,10 +326,28 @@ impl CachedContent {
         match (self, wanted) {
             (
                 Self::Packet {
-                    generation: cached, ..
+                    generation: cached,
+                    key: cached_key,
+                    commands: cached_commands,
                 },
-                CacheKey::Packet { generation, .. },
-            ) => cached == *generation,
+                CacheKey::Packet {
+                    generation,
+                    commands,
+                },
+            ) => {
+                if cached == *generation {
+                    return true;
+                }
+                if !Arc::ptr_eq(cached_commands, commands)
+                    && cached_commands.as_ref() != commands.as_ref()
+                {
+                    return false;
+                }
+                *cached = (*generation).clone();
+                *cached_key = RetainedPacketKey::new(commands, PacketSlice::Whole);
+                *cached_commands = Arc::clone(commands);
+                true
+            }
             (
                 Self::Image {
                     generation: cached, ..

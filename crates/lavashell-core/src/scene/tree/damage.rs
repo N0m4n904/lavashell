@@ -1,12 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::order::{StoredGraft, StoredGroup, StoredLeaf, StoredVisitor};
 use super::slot::GroupValuesRef;
-use super::{
-    ContentGeneration, GroupScope, GroupValues, LeafContent, NamespaceId, NodeKey, Presented, Rect,
-};
+use super::{ContentGeneration, GroupValues, NamespaceId, NodeKey, Presented, Rect, VisibleArea};
 use crate::geometry::Viewport;
-use crate::retained::Extent;
-use crate::scene::Affine;
 use crate::units::Dp;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -100,9 +96,7 @@ impl PaintedView<'_> {
 #[derive(Clone, Copy)]
 struct Enclosing {
     changed: bool,
-    contributing: Option<Rect>,
-    visible: Option<Rect>,
-    reach: Dp,
+    area: VisibleArea,
 }
 
 struct Pass<'a> {
@@ -133,9 +127,7 @@ impl DamageTracker {
             pixel: viewport.pixel(),
             scope: Enclosing {
                 changed: false,
-                contributing: Some(area),
-                visible: Some(area),
-                reach: Dp::ZERO,
+                area: VisibleArea::new(area),
             },
             damage: (self.viewport != Some(viewport)).then_some(area),
         };
@@ -162,21 +154,6 @@ impl DamageTracker {
 }
 
 impl Pass<'_> {
-    fn filtered_output(
-        &self,
-        clipped: Enclosing,
-        scope: &GroupScope,
-        world: Affine,
-    ) -> Option<Rect> {
-        let bounds = scope.filtered_bounds()?;
-        let spread = scope.spread() * world.stretch();
-        clipped.show(
-            Extent::from(bounds)
-                .mapped(world)
-                .outset(spread + self.pixel),
-        )
-    }
-
     fn record_node(
         &mut self,
         key: NodeKey,
@@ -239,14 +216,14 @@ impl<'p> StoredVisitor<'p> for Pass<'_> {
     type Saved = Enclosing;
 
     fn group(&mut self, group: StoredGroup<'p>) -> Enclosing {
-        let clipped = group.values.clip.map_or(self.scope, |clip| {
-            self.scope.within(clip.rect, Dp::ZERO, group.world)
-        });
+        let clipped = self.scope.area.clip(group.values.clip, group.world);
         let scope = group.values.scope.map(Deref::deref);
-        let output = scope.and_then(|scope| self.filtered_output(clipped, scope, group.world));
-        let enclosed = scope.map_or(clipped, |scope| {
-            clipped.within(scope.visible_area(), scope.spread(), group.world)
-        });
+        let output =
+            scope.and_then(|scope| clipped.filtered_output(scope, group.world, self.pixel));
+        let enclosed = Enclosing {
+            changed: self.scope.changed,
+            area: clipped.scope(scope, group.world),
+        };
         let painted = PaintedView::Group {
             values: group.values,
             output,
@@ -260,9 +237,10 @@ impl<'p> StoredVisitor<'p> for Pass<'_> {
     }
 
     fn leaf(&mut self, leaf: StoredLeaf<'p>) {
-        let output = painted_extent(leaf.leaf.content).and_then(|extent| {
+        let output = leaf.leaf.content.painted_extent().and_then(|extent| {
             self.scope
-                .show(extent.mapped(leaf.leaf.world).outset(self.pixel))
+                .area
+                .show_extent(extent, leaf.leaf.world, self.pixel)
         });
         let painted = PaintedView::Leaf {
             generation: leaf.leaf.content.generation(),
@@ -273,26 +251,6 @@ impl<'p> StoredVisitor<'p> for Pass<'_> {
 
     fn exit(&mut self, saved: Enclosing) {
         self.scope = saved;
-    }
-}
-
-impl Enclosing {
-    fn within(self, area: Rect, spread: Dp, world: Affine) -> Self {
-        let area = Extent::from(area).mapped(world);
-        let spread = spread * world.stretch();
-        let reach = self.reach + spread;
-        Self {
-            contributing: (self.contributing)
-                .and_then(|contributing| area.within(contributing.outset(spread))),
-            visible: (self.visible).and_then(|visible| area.outset(reach).within(visible)),
-            reach,
-            ..self
-        }
-    }
-
-    fn show(self, painted: Extent) -> Option<Rect> {
-        let contributed = painted.within(self.contributing?)?;
-        contributed.outset(self.reach).intersection(self.visible?)
     }
 }
 
@@ -308,14 +266,6 @@ impl PaintedNode {
 impl Record {
     fn output(&self) -> Option<Rect> {
         self.painted.output()
-    }
-}
-
-fn painted_extent(content: LeafContent<'_>) -> Option<Extent> {
-    match content {
-        LeafContent::Packet(packet) => packet.footprint().output,
-        LeafContent::Image(image) => Some(image.destination().into()),
-        LeafContent::Stream(stream) => Some(stream.destination().into()),
     }
 }
 

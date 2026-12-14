@@ -85,8 +85,7 @@ impl RetainedCanvases {
     pub fn forget(&mut self, id: NodeId) {
         if let Some(canvas) = self.entries.remove(&id) {
             let key = canvas.scope.key();
-            self.scope_nodes
-                .retain(|scope_key, node| *scope_key != key && *node != id);
+            let _removed_scope = self.scope_nodes.remove(&key);
             canvas.scope.forget(Phase::Paint);
         }
     }

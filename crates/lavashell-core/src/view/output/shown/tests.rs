@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod placement;
+
 use super::super::{ComponentSlots, PaintedLeaf, ShownFrame, placed_at};
 use super::*;
 use crate::geometry::{Color, Point, Rect, Size};
@@ -9,7 +11,7 @@ use crate::scene::tree::{
     ApplyError, GroupValues, ImageLeaf, LeafContent, NamespaceId, NamespaceIds, NodeKey,
     PaintVisitor, PlacedGroup, PlacedLeaf,
 };
-use crate::test_error::TestResult;
+use crate::test_error::{Exactly, TestResult};
 use crate::ui::NodeId;
 use crate::units::{Dp, DpExt};
 use std::time::Duration;
@@ -264,9 +266,32 @@ fn grafts_that_swap_places_move_their_leaves_instead_of_grafting_again() -> Test
             .iter()
             .all(|kind| *kind == Received::Insert)
     );
+    let [first_node, scope_node] = consumer
+        .sink
+        .tree
+        .children(SceneTree::ROOT, None)?
+        .to_vec()
+        .exactly("root graft and scope")?;
+    let [second_node] = consumer
+        .sink
+        .tree
+        .children(SceneTree::ROOT, Some(scope_node))?
+        .to_vec()
+        .exactly("graft inside scope")?;
     assert_eq!(
         consumer.show(&[graft(second), faded(None, 0.5, vec![graft(first)])])?,
-        [Received::Move; 3]
+        [Received::Move; 2]
+    );
+    assert_eq!(
+        consumer.sink.tree.children(SceneTree::ROOT, None)?,
+        [second_node, scope_node]
+    );
+    assert_eq!(
+        consumer
+            .sink
+            .tree
+            .children(SceneTree::ROOT, Some(scope_node))?,
+        [first_node]
     );
     Ok(())
 }

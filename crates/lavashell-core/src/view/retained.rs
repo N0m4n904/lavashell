@@ -172,7 +172,7 @@ impl Retained {
     }
 
     pub fn forget_painting(&mut self, id: NodeId) {
-        self.paintings.retain(|kept, _| *kept != id);
+        drop(self.paintings.remove(&id));
     }
 
     pub fn record_composition(&mut self) {
@@ -180,8 +180,8 @@ impl Retained {
     }
 
     fn remove_component(&mut self, id: NodeId) {
-        self.paintings.retain(|kept, _| *kept != id);
-        self.layouts.retain(|kept, _| *kept != id);
+        drop(self.paintings.remove(&id));
+        drop(self.layouts.remove(&id));
     }
 }
 

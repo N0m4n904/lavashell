@@ -100,12 +100,12 @@ impl Painter {
         self.text.start_frame(frame.surface);
         self.images.forget_dropped();
         self.paths.forget_dropped();
+        self.gradients.start_frame();
         let dp_to_output =
             crate::bridge::transform(frame.dp_to_output).map_err(Error::OutputTransform)?;
         let clear = crate::bridge::working_color(frame.clear).map_err(Error::ClearColor)?;
         let repainted = crate::damage::repainted_pixels(frame.damage, dp_to_output, frame.extent)
             .map_err(Error::Damage)?;
-        let gradients = self.gradients.for_frame();
         let recorder = LeafRecorder {
             surface: frame.surface,
             failures: &self.failures,
@@ -116,12 +116,14 @@ impl Painter {
             text: &self.text,
             images: &self.images,
             paths: &self.paths,
-            gradients: &gradients,
+            gradients: &self.gradients,
         };
         let steps = crate::plan::plan(
             recorder,
             frame.tree,
             frame.dp_to_output,
+            dp_to_output,
+            frame.extent,
             &mut self.packet_cache,
             self.last_planned_steps,
         );
@@ -152,7 +154,6 @@ impl Painter {
             draft.time_whole_frame(label);
         }
         draft.draw(outlined);
-        drop(gradients);
         scene.map_err(Error::SceneImage)?;
         (self.planning)
             .plan_into(frame.surface, draft.finish_borrowed(), plan)

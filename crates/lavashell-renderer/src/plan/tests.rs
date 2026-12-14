@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod culling;
+
 use super::*;
 use crate::test_error::TestError;
 use crate::text::TextConfiguration;

@@ -33,6 +33,7 @@ mod tests;
 mod trie;
 #[cfg(test)]
 mod trie_tests;
+mod visibility;
 
 pub use change::{ApplyError, Change, SlotChange};
 pub use damage::DamageTracker;
@@ -49,6 +50,7 @@ pub use slot::{
     Clamp, Group, GroupValues, Slot, SlotMotion, SlotValue, TransformMotion, TranslationAlignment,
 };
 pub use snapshot::SceneSnapshot;
+pub use visibility::VisibleArea;
 
 use crate::geometry::Rect;
 use crate::retained::{Footprint, UnbalancedRestore};
