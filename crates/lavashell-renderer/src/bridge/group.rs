@@ -11,7 +11,7 @@ use lavashell_draw::{AffineTransform, Group, LeafDraft, RoundedRect};
 
 pub(crate) enum PreparedGroup {
     Collapsed,
-    Shown(ShownGroup),
+    Shown(Box<ShownGroup>),
 }
 
 pub(crate) struct ShownGroup {
@@ -88,10 +88,10 @@ pub(crate) fn prepare_group(
             |sigma| sigma * placement.pixels_per_dp,
         )?)),
     };
-    Ok(PreparedGroup::Shown(ShownGroup {
+    Ok(PreparedGroup::Shown(Box::new(ShownGroup {
         transform,
         clip,
         opacity,
         scope,
-    }))
+    })))
 }

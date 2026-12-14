@@ -26,7 +26,7 @@ use lavashell_draw::{AffineTransform, LeafDraft, PixelExtent, PixelRect, Retaine
 
 enum Planned<'a> {
     Group {
-        group: ShownGroup,
+        group: Box<ShownGroup>,
         children: usize,
     },
     FailedGroup(BridgeError),
