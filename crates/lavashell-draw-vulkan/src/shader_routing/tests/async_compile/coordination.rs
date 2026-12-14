@@ -144,7 +144,7 @@ fn prebuild_and_request_compile_share_the_async_compiler_and_switch_partition_wh
 -> Result<(), DeviceTestFailure> {
     let device = open_test_device()?;
     let cache = PipelineCache::new(&device, None)?;
-    let mut pipelines = Pipelines::new(&cache, &ProgramLayer::default())?;
+    let mut pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
     let key = CalibrationKey::of(&device.physical_device().properties());
     let costs = smaller_groups_much_faster()?;
     let record = StoredCalibration::encode(&costs, MenuGroups::new(MenuGroup::ALL), &key)?;
@@ -161,7 +161,7 @@ fn prebuild_and_request_compile_share_the_async_compiler_and_switch_partition_wh
     calibration.frames_since_evaluation = FRAMES_BETWEEN_EVALUATIONS - 1;
 
     let rects_key = shape_key(MenuGroup::Rects.group(), TargetFormat::Rgba16F);
-    routing.request_compile(&pipelines, vec![rects_key]);
+    routing.request_compile(&mut pipelines, vec![rects_key]);
     assert!(
         routing
             .compiler
@@ -186,7 +186,7 @@ fn prebuild_and_request_compile_share_the_async_compiler_and_switch_partition_wh
     }
 
     routing.frame_submitted(
-        &pipelines,
+        &mut pipelines,
         SubmittedFrame {
             finished_a_frame: true,
             app_frame_gpu: &[],
@@ -232,7 +232,7 @@ fn prebuild_and_request_compile_share_the_async_compiler_and_switch_partition_wh
 fn probe_worker_failure_keeps_async_compiler_running() -> Result<(), DeviceTestFailure> {
     let device = open_test_device()?;
     let cache = PipelineCache::new(&device, None)?;
-    let mut pipelines = Pipelines::new(&cache, &ProgramLayer::default())?;
+    let mut pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
     let key = CalibrationKey::of(&device.physical_device().properties());
     let store = CalibrationStore::new(key, MeasuredShaderCalibration::default());
     let mut routing = ShaderRouting::calibrating(store, None, ShaderProbes::Allowed);

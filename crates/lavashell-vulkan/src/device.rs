@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::device_queue::retirement::{RetirementSender, RetirementWork, retirement_channel};
+use crate::device_queue::retirement::{
+    QueueUpdate, RetirementSender, RetirementWork, UpdateSender, retirement_channel, update_channel,
+};
 use crate::ownership::{KeepAlive, Ownership};
 use crate::{
     BufferOffsetAlignment, DeviceFeature, DeviceQueue, Error, ExtensionSet, Features, HostInstance,
@@ -45,6 +47,7 @@ pub struct Device {
     instance: Arc<Instance>,
     memory: ConsistentCell<MemoryInUse>,
     retirements: RetirementSender,
+    updates: UpdateSender,
 }
 
 impl Device {
@@ -125,6 +128,7 @@ impl Device {
         // queue of this family, which is index 0.
         let raw_queue = unsafe { device.get_device_queue(request.queue_family, 0) };
         let (retirements, retirements_rx) = retirement_channel();
+        let (updates, updates_rx) = update_channel();
         let device = Arc::new(Self {
             handle: Ownership::Owned(device),
             queue_family: request.queue_family,
@@ -137,8 +141,9 @@ impl Device {
             instance: instance.clone(),
             memory: ConsistentCell::default(),
             retirements,
+            updates,
         });
-        let queue = DeviceQueue::new(Arc::clone(&device), raw_queue, retirements_rx);
+        let queue = DeviceQueue::new(Arc::clone(&device), raw_queue, retirements_rx, updates_rx);
         Ok((device, queue))
     }
 
@@ -156,6 +161,7 @@ impl Device {
             .properties()
             .limits;
         let (retirements, retirements_rx) = retirement_channel();
+        let (updates, updates_rx) = update_channel();
         let device = Arc::new(Self {
             handle: Ownership::Borrowed {
                 handle: host.device,
@@ -169,8 +175,9 @@ impl Device {
             instance,
             memory: ConsistentCell::default(),
             retirements,
+            updates,
         });
-        let queue = DeviceQueue::new(Arc::clone(&device), host.queue, retirements_rx);
+        let queue = DeviceQueue::new(Arc::clone(&device), host.queue, retirements_rx, updates_rx);
         (device, queue)
     }
 
@@ -238,6 +245,10 @@ impl Device {
 
     pub(crate) fn retire(&self, work: RetirementWork) {
         self.retirements.send(work);
+    }
+
+    pub(crate) fn send_update(&self, update: QueueUpdate) {
+        self.updates.send(update);
     }
 
     pub(crate) fn require_same_device(&self, other: &Self) -> Result<(), Error> {

@@ -342,9 +342,10 @@ fn started_over(
     let measured = MeasuredShaderCalibration::default();
     let store = CalibrationStore::new(key, measured.clone());
     let backend = VulkanDrawBackend::with_stores(
-        &PipelineCache::new(&device, None)?,
+        PipelineCache::new(&device, None)?,
         &ProgramLayer::default(),
         BackendStores {
+            pipeline_cache: None,
             calibration: Some((store, Some(&record), probes)),
             drawn_pipelines: None,
         },
@@ -364,9 +365,10 @@ fn without_a_stored_calibration(
     let key = CalibrationKey::of(&device.physical_device().properties());
     let store = CalibrationStore::new(key, MeasuredShaderCalibration::default());
     Ok(VulkanDrawBackend::with_stores(
-        &PipelineCache::new(device, None)?,
+        PipelineCache::new(device, None)?,
         &ProgramLayer::default(),
         BackendStores {
+            pipeline_cache: None,
             calibration: Some((store, None, probes)),
             drawn_pipelines: None,
         },

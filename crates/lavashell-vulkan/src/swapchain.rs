@@ -4,7 +4,7 @@ mod display_timing;
 mod handle;
 mod request;
 
-use crate::device_queue::retirement::{RetirementWork, Retiring};
+use crate::device_queue::retirement::{QueueUpdate, RetirementWork, Retiring};
 use crate::sync::Fence;
 use crate::{
     DeviceFeature, DeviceQueue, Error, ExtensionSet, Image, Presentation, Status, Submission,
@@ -17,11 +17,11 @@ use ash::vk;
 pub use display_timing::{PastPresentationTiming, PresentTiming};
 pub(crate) use handle::SwapchainHandle;
 use lavashell_enum_values::FlagSet;
+use lavashell_ids::UniqueId;
 pub use request::{SwapchainProperty, SwapchainRequest};
 use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Acquiring {
     fence: Fence,
@@ -108,10 +108,10 @@ impl Swapchain {
             return Err(Error::ForeignObject);
         }
         let old_swapchain = old.map_or(vk::SwapchainKHR::null(), |old| {
-            if old.owner.retired.swap(true, Ordering::AcqRel) {
-                vk::SwapchainKHR::null()
-            } else {
+            if queue.retire_swapchain(&old.owner.id) {
                 old.owner.raw
+            } else {
+                vk::SwapchainKHR::null()
             }
         });
         let info = request.info(surface.handle()).old_swapchain(old_swapchain);
@@ -130,13 +130,13 @@ impl Swapchain {
             ash::google::display_timing::Device::new(device.instance().ash(), device.ash())
         });
         let owner = Arc::new(SwapchainHandle {
+            id: UniqueId::new(),
             raw,
             functions,
             maintenance,
             display_timing,
             device,
             surface: surface.clone(),
-            retired: AtomicBool::new(false),
         });
         // SAFETY: The swapchain was just created on the live device. ash 0.38 offers vkGetSwapchainImagesKHR only as an
         // unsafe function.
@@ -440,7 +440,9 @@ impl Swapchain {
 
 impl Drop for Swapchain {
     fn drop(&mut self) {
-        self.owner.retired.store(true, Ordering::Release);
+        self.owner
+            .device
+            .send_update(QueueUpdate::RetireSwapchain(self.owner.id.clone()));
         let frames = std::mem::take(&mut self.frames);
         let acquiring = std::mem::take(&mut self.acquiring);
         if frames.is_empty() && acquiring.is_empty() {

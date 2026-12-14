@@ -138,7 +138,7 @@ fn a_50_card_frame_takes_one_geometry_and_one_encode_pass_and_uploads_its_instan
     let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
     let mut backend =
-        VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
+        VulkanDrawBackend::with_stores(cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_render_target(
         &device,
         &mut queue,

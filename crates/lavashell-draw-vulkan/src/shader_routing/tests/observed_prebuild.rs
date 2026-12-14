@@ -28,7 +28,7 @@ enum ObservedPrebuildTestError {
 }
 
 fn backend_with_manifest(
-    cache: &Arc<PipelineCache>,
+    cache: PipelineCache,
     stored: Option<&[u8]>,
     recorded: RecordedDrawnPipelines,
 ) -> Result<VulkanDrawBackend, ObservedPrebuildTestError> {
@@ -38,6 +38,7 @@ fn backend_with_manifest(
         cache,
         &ProgramLayer::default(),
         BackendStores {
+            pipeline_cache: None,
             calibration: None,
             drawn_pipelines: Some(store),
         },
@@ -51,7 +52,7 @@ fn observed_pipelines_skip_frame_one_duplicates_and_prebuild_post_frame_one_keys
     let key = DeviceRecordKey::of(&device.physical_device().properties());
     let first_cache = PipelineCache::new(&device, None)?;
     let recorded = RecordedDrawnPipelines::default();
-    let mut first_backend = backend_with_manifest(&first_cache, None, recorded.clone())?;
+    let mut first_backend = backend_with_manifest(first_cache, None, recorded.clone())?;
 
     let rect_plan = rect_scene()?;
     let clipped_plan = clipped_scene()?;
@@ -83,11 +84,11 @@ fn observed_pipelines_skip_frame_one_duplicates_and_prebuild_post_frame_one_keys
     let second_cache = PipelineCache::new(&device, None)?;
     let second_recorded = RecordedDrawnPipelines::default();
     let mut second_backend =
-        backend_with_manifest(&second_cache, Some(&published), second_recorded.clone())?;
+        backend_with_manifest(second_cache, Some(&published), second_recorded.clone())?;
 
     assert!(!second_backend.resources.pipelines.is_built(rects_key));
     assert!(!second_backend.resources.pipelines.is_built(clipped_key));
-    assert_eq!(second_cache.pipelines_built(), 0);
+    assert_eq!(second_backend.pipelines().pipelines_built(), 0);
     assert!(
         second_backend
             .resources
@@ -111,7 +112,7 @@ fn observed_pipelines_skip_frame_one_duplicates_and_prebuild_post_frame_one_keys
                 |compiler| !compiler.is_in_flight(rects_key) && compiler.is_in_flight(clipped_key)
             )
     );
-    let built_after_frame_one = second_cache.pipelines_built();
+    let built_after_frame_one = second_backend.pipelines().pipelines_built();
 
     drive_until_compiled(&mut second_backend, &[clipped_key], |backend| {
         awaited(backend, &mut queue, &mut target, &rect_plan)
@@ -129,13 +130,19 @@ fn observed_pipelines_skip_frame_one_duplicates_and_prebuild_post_frame_one_keys
             .as_ref()
             .is_some_and(|compiler| !compiler.has_in_flight())
     );
-    assert_eq!(second_cache.pipelines_built(), built_after_frame_one + 1);
+    assert_eq!(
+        second_backend.pipelines().pipelines_built(),
+        built_after_frame_one + 1
+    );
     assert_eq!(second_recorded.take(), None);
 
-    let built_before_clipped = second_cache.pipelines_built();
+    let built_before_clipped = second_backend.pipelines().pipelines_built();
     let second_clipped_pixels = working(&mut second_backend, &mut queue, &clipped_plan)?;
     assert_eq!(second_clipped_pixels, first_clipped_pixels);
-    assert_eq!(second_cache.pipelines_built(), built_before_clipped);
+    assert_eq!(
+        second_backend.pipelines().pipelines_built(),
+        built_before_clipped
+    );
     assert_eq!(second_recorded.take(), None);
     Ok(())
 }
@@ -147,7 +154,7 @@ fn corrupt_stored_manifest_is_ignored_at_startup_and_replaced_once_a_frame_draws
     let key = DeviceRecordKey::of(&device.physical_device().properties());
     let recorded = RecordedDrawnPipelines::default();
     let cache = PipelineCache::new(&device, None)?;
-    let mut backend = backend_with_manifest(&cache, Some(b"corrupt manifest"), recorded.clone())?;
+    let mut backend = backend_with_manifest(cache, Some(b"corrupt manifest"), recorded.clone())?;
     assert!(
         backend
             .resources
@@ -176,7 +183,7 @@ fn adopted_unrendered_pipelines_are_not_recorded_and_partition_changes_prune_sta
     let key = DeviceRecordKey::of(&device.physical_device().properties());
     let cache = PipelineCache::new(&device, None)?;
     let recorded = RecordedDrawnPipelines::default();
-    let mut backend = backend_with_manifest(&cache, None, recorded.clone())?;
+    let mut backend = backend_with_manifest(cache, None, recorded.clone())?;
 
     let rects_key = shape_key(MenuGroup::Rects.group(), TargetFormat::Rgba16F);
     let unrendered_key = PipelineKey::Draw(
@@ -185,7 +192,8 @@ fn adopted_unrendered_pipelines_are_not_recorded_and_partition_changes_prune_sta
         MenuGroup::Clipped.group(),
         TargetFormat::Rgba16F,
     );
-    let mut helper_pipelines = backend.resources.pipelines.sharing_shapes(&cache);
+    let worker_cache = backend.resources.pipelines.worker_cache()?;
+    let mut helper_pipelines = backend.resources.pipelines.sharing_shapes(worker_cache);
     helper_pipelines.prepare([unrendered_key])?;
     let adopted = Arc::clone(helper_pipelines.pipeline(unrendered_key)?);
     backend

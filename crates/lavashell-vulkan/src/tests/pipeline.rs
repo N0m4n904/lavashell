@@ -69,7 +69,7 @@ fn create(
     blend: Option<Blend>,
 ) -> Result<Arc<GraphicsPipeline>, Error> {
     let spec = GraphicsPipelineSpec {
-        cache: &fixture.cache,
+        cache: fixture.cache.cache_ref(),
         vertex,
         fragment,
         blend,
@@ -422,7 +422,8 @@ fn a_pipeline_layout_fails_for_more_descriptors_of_a_kind_than_a_stage_allows() 
 fn a_pipeline_cache_reads_back_bytes_that_a_new_cache_of_the_device_starts_from()
 -> Result<(), TestError> {
     let fixture = fixture()?;
-    let _built_into_the_cache = fixture.masked()?;
+    let built = fixture.masked_into(fixture.cache.cache_ref())?;
+    assert!(Arc::ptr_eq(built.render_pass(), &fixture.pass));
     let bytes = fixture.cache.bytes()?;
     let properties = fixture.device.physical_device().properties();
     assert!(written_for(&bytes, &properties));
@@ -432,35 +433,28 @@ fn a_pipeline_cache_reads_back_bytes_that_a_new_cache_of_the_device_starts_from(
 }
 
 #[test]
-fn a_pipeline_cache_counts_each_pipeline_built_through_it() -> Result<(), TestError> {
-    let fixture = fixture()?;
-    assert_eq!(fixture.cache.pipelines_built(), 0);
-    let _first = fixture.masked()?;
-    assert_eq!(fixture.cache.pipelines_built(), 1);
-    let _second = fixture.masked()?;
-    assert_eq!(fixture.cache.pipelines_built(), 2);
-    Ok(())
-}
-
-#[test]
-fn a_copied_pipeline_cache_merges_into_its_original_only_the_pipelines_built_since_the_last_merge()
--> Result<(), TestError> {
-    let fixture = fixture()?;
-    let _built_into_the_original = fixture.masked()?;
-    let mut copied = fixture.cache.copied()?;
-    assert_eq!(copied.cache().pipelines_built(), 0);
-    let _first = fixture.masked_into(copied.cache())?;
-    let _second = fixture.masked_into(copied.cache())?;
-    assert_eq!(fixture.cache.pipelines_built(), 1);
-    copied.merge_into_original()?;
-    assert_eq!(fixture.cache.pipelines_built(), 3);
-    copied.merge_into_original()?;
-    assert_eq!(fixture.cache.pipelines_built(), 3);
-    let _third = fixture.masked_into(copied.cache())?;
-    copied.merge_into_original()?;
-    assert_eq!(fixture.cache.pipelines_built(), 4);
+fn a_worker_pipeline_cache_merges_into_the_owned_cache() -> Result<(), TestError> {
+    let mut fixture = fixture()?;
+    let empty_bytes = fixture.cache.bytes()?;
+    let worker = fixture.cache.worker_copy()?;
+    let first = fixture.masked_into(worker.cache_ref())?;
+    assert_ne!(first.handle(), vk::Pipeline::null());
+    fixture.cache.merge_from(&worker)?;
     let properties = fixture.device.physical_device().properties();
-    assert!(written_for(&fixture.cache.bytes()?, &properties));
+    let merged_bytes = fixture.cache.bytes()?;
+    assert!(written_for(&merged_bytes, &properties));
+    assert_ne!(merged_bytes, empty_bytes);
+    assert!(merged_bytes.len() > empty_bytes.len());
+    let restored = PipelineCache::new(&fixture.device, Some(&merged_bytes))?;
+    let rebuilt = fixture.masked_into(restored.cache_ref())?;
+    assert!(Arc::ptr_eq(rebuilt.render_pass(), &fixture.pass));
+    let other_device = device()?;
+    let other_cache = PipelineCache::new(&other_device, None)?;
+    let foreign_worker = other_cache.worker_copy()?;
+    assert!(matches!(
+        fixture.cache.merge_from(&foreign_worker),
+        Err(Error::ForeignObject)
+    ));
     Ok(())
 }
 
@@ -481,18 +475,17 @@ fn pipeline_cache_bytes_of_another_device_or_cut_short_do_not_count_as_written_f
 }
 
 #[test]
-fn an_offered_cache_gives_a_device_made_after_an_earlier_one_a_cache_of_its_own()
--> Result<(), TestError> {
+fn an_offered_cache_keeps_its_initial_bytes_for_each_device_opened_from_it() -> Result<(), TestError>
+{
     let lost = device()?;
+    let initial = PipelineCache::new(&lost, None)?.bytes()?;
     let mut offered = OfferedPipelineCache::default();
-    offered.offer(PipelineCache::new(&lost, None)?.bytes()?);
-    let first = offered.cache(&lost)?;
-    assert!(Arc::ptr_eq(&offered.cache(&lost)?, &first));
+    offered.offer(initial.clone());
+    assert_eq!(offered.initial(), Some(initial.as_slice()));
     let replacement = device()?;
-    let second = offered.cache(&replacement)?;
-    assert!(Arc::ptr_eq(second.device(), &replacement));
-    assert!(Arc::ptr_eq(&offered.cache(&replacement)?, &second));
+    let restored = PipelineCache::new(&replacement, offered.initial())?;
+    assert!(Arc::ptr_eq(restored.device(), &replacement));
     let properties = replacement.physical_device().properties();
-    assert!(written_for(&second.bytes()?, &properties));
+    assert!(written_for(&restored.bytes()?, &properties));
     Ok(())
 }

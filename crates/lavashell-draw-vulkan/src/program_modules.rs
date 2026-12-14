@@ -3,7 +3,7 @@ use crate::error::{BackendStep, VulkanDrawError};
 use crate::spirv_programs::{combining_fragment_module, fragment_module, stage_module};
 use lavashell_draw_shaders::{Program, ShaderProgram};
 use lavashell_vulkan::{
-    Blend, Device, GraphicsPipeline, GraphicsPipelineSpec, ImageSamplerPair, PipelineCache,
+    Blend, Device, GraphicsPipeline, GraphicsPipelineSpec, ImageSamplerPair, PipelineCacheRef,
     PipelineLayout, RenderPass, ShaderModule, ShaderPrecision, ShaderStage, ValidatedShaderWords,
 };
 use std::collections::HashMap;
@@ -140,7 +140,7 @@ impl ProgramModules {
 
     pub(crate) fn build(
         &mut self,
-        cache: &PipelineCache,
+        cache: PipelineCacheRef<'_>,
         shape: PipelineShape<'_>,
     ) -> Result<Arc<GraphicsPipeline>, VulkanDrawError> {
         let vertex = match self.vertices.entry(shape.vertex) {

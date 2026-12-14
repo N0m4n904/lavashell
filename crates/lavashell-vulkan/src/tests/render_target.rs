@@ -151,7 +151,7 @@ fn a_held_image_becomes_a_render_target_that_keeps_what_was_drawn_into_it() -> R
         .finish(&mut producer.queue)?;
     let imported = ImportedImage::new(&consumer, &release)?;
     let mut recording = Commands::new(&consumer)?.record()?;
-    let lender = Arc::new(super::TakenBack::default());
+    let (lender, taken) = super::taken_back();
     let held = recording.acquire(
         &imported,
         super::lent(release, &lender),
@@ -164,6 +164,7 @@ fn a_held_image_becomes_a_render_target_that_keeps_what_was_drawn_into_it() -> R
         read_back_target(&mut consumer.queue, &mut target)?,
         GREEN.repeat(16)
     );
+    drop(taken);
     Ok(())
 }
 

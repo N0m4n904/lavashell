@@ -97,7 +97,7 @@ pub use pipeline::{
     PipelineError, PipelineLayout, PushConstantRange,
 };
 pub use pipeline_cache::{
-    CopiedPipelineCache, OfferedPipelineCache, PipelineCache, PipelineCacheMerge,
+    OfferedPipelineCache, PipelineCache, PipelineCacheMerge, PipelineCacheRef, WorkerPipelineCache,
 };
 pub use recordable_image::{RecordableImage, RecordedImage};
 pub use render_pass::{

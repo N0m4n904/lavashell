@@ -10,8 +10,8 @@ use crate::uploaded_images::UploadedImage;
 use ash::vk;
 use lavashell_draw_gpu::{HeldImages, PathTileCache, WorkingTargetSource, WorkingTargets};
 use lavashell_vulkan::{
-    ColorFormat, Device, Framebuffer, Image, ImageDescription, ImageView, Recording, RenderPass,
-    ResidentImage,
+    ColorFormat, Device, DeviceQueue, Framebuffer, Image, ImageDescription, ImageView, Recording,
+    RenderPass, ResidentImage,
 };
 use std::sync::Arc;
 
@@ -309,7 +309,11 @@ impl SurfaceImages {
         working.prepare(&source, offscreen_targets, steps)
     }
 
-    pub(crate) fn track(&self, recording: &mut Recording) -> Result<(), VulkanDrawError> {
+    pub(crate) fn track(
+        &self,
+        recording: &mut Recording,
+        queue: &DeviceQueue,
+    ) -> Result<(), VulkanDrawError> {
         let mut track_working =
             |working: &WorkingTargets<ResidentTarget, ScratchTarget>| -> Result<(), VulkanDrawError> {
                 let targets = (working.offscreen().iter())
@@ -319,7 +323,7 @@ impl SurfaceImages {
                 let scratch =
                     (working.scratch().into_iter().flatten()).map(|target| &target.resident);
                 for resident in targets.chain(scratch) {
-                    (recording.track_resident(resident))
+                    (recording.track_resident(queue, resident))
                         .map_err(VulkanDrawError::at(BackendStep::RecordFrame))?;
                 }
                 Ok(())

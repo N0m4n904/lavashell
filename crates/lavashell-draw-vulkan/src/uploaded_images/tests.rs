@@ -56,7 +56,7 @@ impl Surfaces {
             .collect::<Result<_, _>>()?;
         Ok(Self {
             backend: VulkanDrawBackend::with_stores(
-                &PipelineCache::new(&device, None)?,
+                PipelineCache::new(&device, None)?,
                 &ProgramLayer::default(),
                 BackendStores::default(),
             )?,

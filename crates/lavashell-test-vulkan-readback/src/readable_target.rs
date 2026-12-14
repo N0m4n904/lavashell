@@ -57,7 +57,7 @@ impl ReadableTarget {
                 let lent = LentRelease::new(release, Arc::new(DroppedOnReturn));
                 let held = (recording.acquire(image.imported(), lent, vk::ImageLayout::GENERAL))
                     .map_err(ReadbackError::Fill)?;
-                image.record_contents(&mut recording, &held, &request.contents)?;
+                image.record_contents(consumer_queue, &mut recording, &held, &request.contents)?;
                 let (created, target) =
                     (held.submit_as_render_target(consumer_queue, recording, color_space))
                         .map_err(ReadbackError::Fill)?;
@@ -68,7 +68,7 @@ impl ReadableTarget {
             }
             TargetRest::Kept(layout) => {
                 let resting = ImageState::new(layout, QueueFamily::Device);
-                let target = filled(&image, recording, request, resting)?
+                let target = filled(&image, consumer_queue, recording, request, resting)?
                     .submit_as_render_target(consumer_queue, image.image(), layout, color_space)
                     .and_then(|(created, target)| {
                         consumer_queue
@@ -83,7 +83,7 @@ impl ReadableTarget {
                 (target, sync)
             }
             TargetRest::Hosted(exit) => {
-                let target = filled(&image, recording, request, HOSTED_ENTRY)?
+                let target = filled(&image, consumer_queue, recording, request, HOSTED_ENTRY)?
                     .submit_as_host_image(consumer_queue, image.image(), exit)
                     .and_then(|(cleared, host)| {
                         consumer_queue.wait_for(cleared).map(|_idle_commands| host)
@@ -162,13 +162,19 @@ impl ReadableTarget {
 
 fn filled(
     image: &ReadableImage,
+    consumer_queue: &mut DeviceQueue,
     mut recording: Recording,
     request: &ReadableImageRequest,
     resting: ImageState,
 ) -> Result<Recorded, ReadbackError> {
     (recording.discard(image.image(), vk::ImageLayout::TRANSFER_DST_OPTIMAL))
         .map_err(ReadbackError::Fill)?;
-    image.record_contents(&mut recording, image.image(), &request.contents)?;
+    image.record_contents(
+        consumer_queue,
+        &mut recording,
+        image.image(),
+        &request.contents,
+    )?;
     (recording.transition(image.image(), resting)).map_err(ReadbackError::Fill)?;
     recording.finish().map_err(ReadbackError::Fill)
 }

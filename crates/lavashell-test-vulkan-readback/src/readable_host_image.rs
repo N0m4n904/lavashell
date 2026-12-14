@@ -33,7 +33,12 @@ impl ReadableHostImage {
                     .map_err(ReadbackError::Fill)?;
                 (recording.discard(image.image(), vk::ImageLayout::TRANSFER_DST_OPTIMAL))
                     .map_err(ReadbackError::Fill)?;
-                image.record_contents(&mut recording, image.image(), &request.contents)?;
+                image.record_contents(
+                    consumer_queue,
+                    &mut recording,
+                    image.image(),
+                    &request.contents,
+                )?;
                 (recording.transition(image.image(), RELEASED)).map_err(ReadbackError::Fill)?;
                 recording
                     .finish()

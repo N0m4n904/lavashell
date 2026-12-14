@@ -17,8 +17,9 @@ use lavashell_draw_shaders::{
     SHADOW_MASK_ENTRY, ShaderGroup, ShaderProgram, ShaderTarget, VS_INDEXED_ENTRY,
 };
 use lavashell_vulkan::{
-    AttachmentLoad, Blend, Device, GraphicsPipeline, PipelineCache, PipelineLayout, RenderPass,
-    ShaderPrecision, ShaderStage,
+    AttachmentLoad, Blend, Device, GraphicsPipeline, PipelineCache, PipelineCacheMerge,
+    PipelineCacheRef, PipelineLayout, RenderPass, ShaderPrecision, ShaderStage,
+    WorkerPipelineCache,
 };
 use shapes::DrawLayouts;
 pub(crate) use shapes::{
@@ -43,8 +44,34 @@ pub(crate) enum PipelineKey {
     ShadowMask(MaskPrecision),
 }
 
-pub(crate) struct Pipelines {
-    cache: Arc<PipelineCache>,
+pub(crate) trait PipelineCacheHandle {
+    fn device(&self) -> &Arc<Device>;
+    fn cache_ref(&self) -> PipelineCacheRef<'_>;
+}
+
+impl PipelineCacheHandle for PipelineCache {
+    fn device(&self) -> &Arc<Device> {
+        Self::device(self)
+    }
+
+    fn cache_ref(&self) -> PipelineCacheRef<'_> {
+        Self::cache_ref(self)
+    }
+}
+
+impl PipelineCacheHandle for Arc<WorkerPipelineCache> {
+    fn device(&self) -> &Arc<Device> {
+        WorkerPipelineCache::device(self)
+    }
+
+    fn cache_ref(&self) -> PipelineCacheRef<'_> {
+        WorkerPipelineCache::cache_ref(self)
+    }
+}
+
+pub(crate) struct Pipelines<C = PipelineCache> {
+    cache: C,
+    built_count: u64,
     shapes: Arc<PipelineShapes>,
     external: ExternalLayouts,
     registered: HashMap<ProgramId, Arc<ValidatedProgram>>,
@@ -196,9 +223,9 @@ fn validate_registered(
     ))
 }
 
-impl Pipelines {
+impl Pipelines<PipelineCache> {
     pub(crate) fn new(
-        cache: &Arc<PipelineCache>,
+        cache: PipelineCache,
         programs: &ProgramLayer,
     ) -> Result<Self, VulkanDrawError> {
         let shapes = PipelineShapes::new(cache.device())?;
@@ -217,31 +244,78 @@ impl Pipelines {
         ))
     }
 
-    pub(crate) fn sharing_shapes(&self, cache: &Arc<PipelineCache>) -> Self {
+    pub(crate) fn sharing_shapes(
+        &self,
+        cache: Arc<WorkerPipelineCache>,
+    ) -> Pipelines<Arc<WorkerPipelineCache>> {
         let modules = (self.modules.iter())
             .map(|(&program, existing)| (program, ProgramModules::new(existing.words().clone())))
             .collect();
-        Self::with_shapes(cache, Arc::clone(&self.shapes), HashMap::new(), modules)
+        Pipelines::with_shapes(cache, Arc::clone(&self.shapes), HashMap::new(), modules)
     }
 
-    pub(crate) const fn cache(&self) -> &Arc<PipelineCache> {
-        &self.cache
+    pub(crate) fn cache_bytes(&self) -> Result<Vec<u8>, lavashell_vulkan::Error> {
+        self.cache.bytes()
     }
 
+    pub(crate) fn worker_cache(&self) -> Result<Arc<WorkerPipelineCache>, lavashell_vulkan::Error> {
+        self.cache.worker_copy()
+    }
+
+    pub(crate) fn merge_worker_cache(
+        &mut self,
+        source: &WorkerPipelineCache,
+        built: u64,
+    ) -> Result<(), lavashell_vulkan::Error> {
+        self.cache.merge_from(source)?;
+        self.built_count = self.built_count.saturating_add(built);
+        Ok(())
+    }
+
+    pub(crate) fn merge_probe_bytes(
+        &mut self,
+        bytes: &[u8],
+        built: u64,
+    ) -> Result<PipelineCacheMerge, lavashell_vulkan::Error> {
+        if built == 0 {
+            return Ok(PipelineCacheMerge::NothingBuilt);
+        }
+        let outcome = self.cache.merge_bytes(bytes)?;
+        if outcome == PipelineCacheMerge::Merged {
+            self.built_count = self.built_count.saturating_add(built);
+        }
+        Ok(outcome)
+    }
+
+    pub(crate) fn adopt(&mut self, prebuilt: Vec<(PipelineKey, Arc<GraphicsPipeline>)>) {
+        for (key, pipeline) in prebuilt {
+            if !self.built.contains_key(&key) {
+                self.built.extend([(key, pipeline)]);
+            }
+        }
+    }
+}
+
+impl<C: PipelineCacheHandle> Pipelines<C> {
     fn with_shapes(
-        cache: &Arc<PipelineCache>,
+        cache: C,
         shapes: Arc<PipelineShapes>,
         registered: HashMap<ProgramId, Arc<ValidatedProgram>>,
         modules: HashMap<ShaderProgram, ProgramModules>,
     ) -> Self {
         Self {
-            cache: Arc::clone(cache),
+            cache,
+            built_count: 0,
             shapes,
             external: ExternalLayouts::default(),
             registered,
             modules,
             built: HashMap::new(),
         }
+    }
+
+    pub(crate) const fn pipelines_built(&self) -> u64 {
+        self.built_count
     }
 
     pub(crate) fn device(&self) -> &Arc<Device> {
@@ -259,6 +333,7 @@ impl Pipelines {
         for key in keys {
             if !self.built.contains_key(&key) {
                 let pipeline = self.build(key)?;
+                self.built_count = self.built_count.saturating_add(1);
                 self.built.extend([(key, pipeline)]);
             }
         }
@@ -289,25 +364,6 @@ impl Pipelines {
         }
     }
 
-    pub(crate) fn adopt(&mut self, prebuilt: Vec<(PipelineKey, Arc<GraphicsPipeline>)>) {
-        for (key, pipeline) in prebuilt {
-            if !self.built.contains_key(&key) {
-                self.built.extend([(key, pipeline)]);
-            }
-        }
-    }
-
-    fn modules(&mut self, program: ShaderProgram) -> Result<&mut ProgramModules, DrawError> {
-        let Self {
-            registered,
-            modules,
-            ..
-        } = self;
-        compiled(modules, program, || {
-            Ok(ProgramModules::new(words_of(program, registered)?))
-        })
-    }
-
     fn build_shape(
         &mut self,
         key: PipelineKey,
@@ -323,8 +379,17 @@ impl Pipelines {
             precision: key.fragment_precision(),
             blend,
         };
-        let cache = Arc::clone(&self.cache);
-        Ok(self.modules(key.program())?.build(&cache, shape)?)
+        let Self {
+            cache,
+            registered,
+            modules,
+            ..
+        } = self;
+        let program = key.program();
+        let compiled_modules = compiled(modules, program, || {
+            Ok(ProgramModules::new(words_of(program, registered)?))
+        })?;
+        Ok(compiled_modules.build(cache.cache_ref(), shape)?)
     }
 
     fn build(&mut self, key: PipelineKey) -> Result<Arc<GraphicsPipeline>, DrawError> {
@@ -410,7 +475,7 @@ impl Pipelines {
     }
 }
 
-impl ProgramSupport for Pipelines {
+impl<C> ProgramSupport for Pipelines<C> {
     fn draws_program(&self, program: ProgramId) -> bool {
         self.registered.contains_key(&program)
     }

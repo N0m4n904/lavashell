@@ -4,7 +4,7 @@ use lavashell_draw_gpu::{BufferGrowth, CapacityLimit, CountedValue, HeldBuffer, 
 use lavashell_enum_values::FlagSet;
 use lavashell_vulkan::{
     Buffer, BufferDescription, BufferMemoryKind, BufferUse, BufferUses, DescriptorPool,
-    DescriptorSet, DescriptorSetLayout, Device,
+    DescriptorSet, DescriptorSetLayout, Device, DeviceQueue,
 };
 use std::num::{NonZeroU32, NonZeroU64, NonZeroUsize};
 use std::sync::Arc;
@@ -87,23 +87,29 @@ impl GrowingBuffer {
     pub(crate) fn upload(
         &mut self,
         device: &Arc<Device>,
+        queue: &mut DeviceQueue,
         bytes: &[u8],
     ) -> Result<(Arc<Buffer>, BufferGrowth), VulkanDrawError> {
         let (buffer, growth) = self.with_room(device, bytes.len())?;
         buffer
-            .write(0, bytes)
+            .write(queue, 0, bytes)
             .map_err(VulkanDrawError::at(BackendStep::UploadFrameData))?;
         Ok((buffer, growth))
     }
 }
 
-pub(crate) struct SetPool {
-    layout: Arc<DescriptorSetLayout>,
-    pool: Option<(Arc<DescriptorPool>, NonZeroUsize)>,
+struct SizedPool {
+    pool: DescriptorPool,
+    capacity: NonZeroUsize,
 }
 
-pub(crate) struct ReservedSets {
-    unallocated: Option<(Arc<DescriptorPool>, NonZeroUsize)>,
+pub(crate) struct SetPool {
+    layout: Arc<DescriptorSetLayout>,
+    pool: Option<SizedPool>,
+}
+
+pub(crate) struct ReservedSets<'pool> {
+    unallocated: Option<(&'pool mut DescriptorPool, NonZeroUsize)>,
 }
 
 impl SetPool {
@@ -111,22 +117,32 @@ impl SetPool {
         Self { layout, pool: None }
     }
 
-    pub(crate) fn reserve(&mut self, sets: usize) -> Result<ReservedSets, VulkanDrawError> {
+    pub(crate) fn reset(&mut self) -> Result<(), VulkanDrawError> {
+        if let Some(sized) = &mut self.pool {
+            sized
+                .pool
+                .reset()
+                .map_err(VulkanDrawError::at(BackendStep::BindFrameData))?;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn reserve(&mut self, sets: usize) -> Result<ReservedSets<'_>, VulkanDrawError> {
         let Some(sets) = NonZeroUsize::new(sets) else {
             return Ok(ReservedSets { unallocated: None });
         };
-        let pool = match &self.pool {
-            Some((pool, capacity)) if *capacity >= sets => Arc::clone(pool),
-            Some(_) | None => {
-                let capacity = (sets.checked_next_power_of_two())
-                    .ok_or(VulkanDrawError::too_large(CountedValue::DescriptorSets))?;
-                let count = (u32::try_from(capacity.get()).and_then(NonZeroU32::try_from))
-                    .map_err(VulkanDrawError::range(CountedValue::DescriptorSets))?;
-                let pool = DescriptorPool::new(&self.layout, count)
-                    .map_err(VulkanDrawError::at(BackendStep::BindFrameData))?;
-                self.pool = Some((Arc::clone(&pool), capacity));
-                pool
-            }
+        let needs_new = self.pool.as_ref().is_none_or(|sized| sized.capacity < sets);
+        let pool = if needs_new {
+            let capacity = (sets.checked_next_power_of_two())
+                .ok_or(VulkanDrawError::too_large(CountedValue::DescriptorSets))?;
+            let count = (u32::try_from(capacity.get()).and_then(NonZeroU32::try_from))
+                .map_err(VulkanDrawError::range(CountedValue::DescriptorSets))?;
+            let pool = DescriptorPool::new(&self.layout, count)
+                .map_err(VulkanDrawError::at(BackendStep::BindFrameData))?;
+            &mut self.pool.insert(SizedPool { pool, capacity }).pool
+        } else {
+            (self.pool.as_mut().map(|sized| &mut sized.pool))
+                .ok_or(VulkanDrawError::UnreservedDescriptorSet)?
         };
         Ok(ReservedSets {
             unallocated: Some((pool, sets)),
@@ -134,12 +150,15 @@ impl SetPool {
     }
 }
 
-impl ReservedSets {
+impl ReservedSets<'_> {
     pub(crate) fn allocate(&mut self) -> Result<DescriptorSet, VulkanDrawError> {
         let (pool, left) =
-            (self.unallocated.as_ref()).ok_or(VulkanDrawError::UnreservedDescriptorSet)?;
+            (self.unallocated.as_mut()).ok_or(VulkanDrawError::UnreservedDescriptorSet)?;
         let set = (pool.allocate()).map_err(VulkanDrawError::at(BackendStep::BindFrameData))?;
-        self.unallocated = NonZeroUsize::new(left.get() - 1).map(|left| (Arc::clone(pool), left));
+        match NonZeroUsize::new(left.get() - 1) {
+            Some(remaining) => *left = remaining,
+            None => self.unallocated = None,
+        }
         Ok(set)
     }
 }

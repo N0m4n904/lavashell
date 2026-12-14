@@ -9,7 +9,7 @@ mod transition;
 #[cfg(test)]
 pub(crate) mod unordered_writes;
 
-use crate::buffer::BufferHold;
+use crate::buffer::BufferHolds;
 use crate::render_target_claim::RenderTargetClaim;
 use crate::sync::{Fence, SyncFdSemaphore};
 use crate::{
@@ -22,11 +22,11 @@ use lavashell_ids::SurfaceKey;
 pub use pass::RenderPassRecording;
 use render_target::TrackedRenderTarget;
 pub use render_target::{ExternalBindings, QueuedTarget, RenderTarget, RenderTargetError};
-pub(crate) use resident_image::FOREIGN;
 pub use resident_image::ResidentImage;
-use resident_image::{Settled, TrackedResident};
+use resident_image::TrackedResident;
+pub(crate) use resident_image::{FOREIGN, Settled};
 use std::any::Any;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 use transition::{Access, Tracked};
@@ -72,12 +72,12 @@ struct UsedResources {
     images: TrackedImages,
     buffers: Vec<Arc<Buffer>>,
     _kept_alive: Vec<KeepAlive>,
-    _holds: Vec<BufferHold>,
 }
 
 struct PendingCommands {
     submission: Submission,
     recorded: Recorded,
+    holds: BufferHolds,
 }
 
 pub struct Submitted {
@@ -245,7 +245,6 @@ impl Recording {
             images: self.images,
             buffers: self.buffers,
             _kept_alive: self.kept_alive,
-            _holds: Vec::new(),
         };
         Ok(Recorded {
             commands: self.commands,
@@ -314,10 +313,14 @@ impl Recorded {
         Ok((submitted, fence))
     }
 
-    fn discards_a_render_target_image(&self, claimed_by_batch: Option<&RenderTargetClaim>) -> bool {
+    fn discards_a_render_target_image(
+        &self,
+        queue: &DeviceQueue,
+        claimed_by_batch: Option<&RenderTargetClaim>,
+    ) -> bool {
         self.discarded.iter().any(|image| {
             let claimed_here = claimed_by_batch.is_some_and(|claim| Arc::ptr_eq(claim, image));
-            image.render_target_claims() > usize::from(claimed_here)
+            queue.render_target_claims(image.id()) > usize::from(claimed_here)
         })
     }
 
@@ -354,15 +357,10 @@ impl Recorded {
     ) -> Result<Submitted, Error> {
         let device = Arc::clone(self.commands.device());
         device.require_same_device(queue.device())?;
-        let used = std::mem::take(&mut *self.resources);
-        let holds = used.buffers.iter().cloned().map(BufferHold::new).collect();
-        *self.resources = UsedResources {
-            _holds: holds,
-            ..used
-        };
+        queue.apply_updates();
         let settles = std::mem::take(&mut self.settles);
-        let locked = Settled::lock_all(&settles)?;
-        if self.discards_a_render_target_image(claimed_by_batch) {
+        queue.validate_residents(&settles)?;
+        if self.discards_a_render_target_image(queue, claimed_by_batch) {
             return Err(RenderTargetError::ImageDiscarded.into());
         }
         let fence = Fence::new(&device)?;
@@ -376,11 +374,19 @@ impl Recorded {
         // caller guarantees the states and lifetimes of the semaphores. The returned `Submitted` keeps the pool and
         // all referenced resources alive until `fence` signals through `DeviceQueue` retirement or reclaim.
         unsafe { queue.submit(&info, &fence) }?;
-        locked.apply();
+        queue.apply_residents(&settles);
+        let held: HashSet<_> = self
+            .resources
+            .buffers
+            .iter()
+            .map(|buffer| buffer.id().clone())
+            .collect();
+        let holds = BufferHolds::new(queue, held.into_iter().collect());
         Ok(Submitted {
             pending: Some(PendingCommands {
                 submission: Submission::new(fence),
                 recorded: self,
+                holds,
             }),
         })
     }
@@ -411,10 +417,12 @@ impl Submitted {
         let Some(PendingCommands {
             submission,
             recorded,
+            mut holds,
         }) = self.pending.take()
         else {
             return Ok(None);
         };
+        holds.release_on(queue);
         submission.drop_completed();
         Ok(Some(recorded.commands))
     }
@@ -427,10 +435,12 @@ impl Submitted {
         let Some(PendingCommands {
             submission,
             recorded,
+            mut holds,
         }) = self.pending.take()
         else {
             return Err(Error::NoCommandBuffer);
         };
+        holds.release_on(queue);
         submission.drop_completed();
         Ok(recorded.commands)
     }
@@ -445,9 +455,10 @@ impl Submitted {
         let PendingCommands {
             submission,
             recorded,
+            holds,
         } = self.pending.take()?;
         let (fence, sub_payload) = submission.take_parts()?;
-        Some((fence, Box::new((recorded, sub_payload))))
+        Some((fence, Box::new((holds, recorded, sub_payload))))
     }
 }
 
@@ -456,9 +467,10 @@ impl Drop for Submitted {
         if let Some(PendingCommands {
             submission,
             recorded,
+            holds,
         }) = self.pending.take()
         {
-            submission.retire_with(Box::new(recorded));
+            submission.retire_with(Box::new((holds, recorded)));
         }
     }
 }

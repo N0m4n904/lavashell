@@ -32,10 +32,12 @@ impl Submitted {
         let Some(PendingCommands {
             submission,
             recorded,
+            mut holds,
         }) = self.pending.take()
         else {
             return Ok(None);
         };
+        holds.release_on(queue);
         submission.drop_completed();
         let span_times = read_span_times(queue, &recorded.timers, timer)?;
         Ok(Some((recorded.commands, span_times)))
@@ -53,10 +55,12 @@ impl Submitted {
         let Some(PendingCommands {
             submission,
             recorded,
+            mut holds,
         }) = self.pending.take()
         else {
             return Err(Error::NoCommandBuffer);
         };
+        holds.release_on(queue);
         submission.drop_completed();
         let span_times = read_span_times(queue, &recorded.timers, timer)?;
         Ok((recorded.commands, span_times))

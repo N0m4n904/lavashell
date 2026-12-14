@@ -67,7 +67,7 @@ fn the_levels_a_draw_generated_go_once_their_generation_finished_while_the_surfa
 -> Result<(), DeviceTestFailure> {
     let (device, mut queue) = open_test_device_and_queue()?;
     let mut backend = VulkanDrawBackend::with_stores(
-        &PipelineCache::new(&device, None)?,
+        PipelineCache::new(&device, None)?,
         &ProgramLayer::default(),
         BackendStores::default(),
     )?;

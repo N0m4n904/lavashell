@@ -84,10 +84,8 @@ fn assert_keeps_specialized(
 fn unbuilt_specialized_run_uses_smallest_built_superset_or_keeps_specialized()
 -> Result<(), DeviceTestFailure> {
     let device = open_test_device()?;
-    let mut pipelines = Pipelines::new(
-        &PipelineCache::new(&device, None)?,
-        &ProgramLayer::default(),
-    )?;
+    let mut pipelines =
+        Pipelines::new(PipelineCache::new(&device, None)?, &ProgramLayer::default())?;
     let f16 = TargetFormat::Rgba16F;
     let shape_f16 = (Brushing::Shape, SHAPE_ROUTE, f16);
 
@@ -165,10 +163,8 @@ fn unbuilt_specialized_run_uses_smallest_built_superset_or_keeps_specialized()
 fn duplicate_unbuilt_specialized_runs_deduplicate_compile_requests() -> Result<(), DeviceTestFailure>
 {
     let device = open_test_device()?;
-    let mut pipelines = Pipelines::new(
-        &PipelineCache::new(&device, None)?,
-        &ProgramLayer::default(),
-    )?;
+    let mut pipelines =
+        Pipelines::new(PipelineCache::new(&device, None)?, &ProgramLayer::default())?;
     let f16 = TargetFormat::Rgba16F;
     pipelines.prepare([shape_key(ShaderGroup::full(), f16)])?;
     let mut steps = [

@@ -32,7 +32,7 @@ struct Slot {
 
 enum Release {
     Ready(Commands, ExportableImage),
-    Pending(PendingExport),
+    Pending(Box<PendingExport>),
     Released(Commands),
 }
 
@@ -151,18 +151,19 @@ impl Slot {
         returned.exported();
         let release = transfer::release(queue, image, commands, Lease::new(returned))?;
         Ok(Self {
-            release: Release::Pending(PendingExport { release, scene }),
+            release: Release::Pending(Box::new(PendingExport { release, scene })),
             ..self
         })
     }
 
     fn collect(self, queue: &mut DeviceQueue, bridge: &SceneBridge) -> Result<Self, Error> {
-        let Release::Pending(PendingExport { release, scene }) = self.release else {
+        let Release::Pending(pending) = self.release else {
             return Ok(self);
         };
+        let PendingExport { release, scene } = *pending;
         let release = match release.poll(queue) {
             Ok(ReleaseProgress::Pending(release)) => {
-                Release::Pending(PendingExport { release, scene })
+                Release::Pending(Box::new(PendingExport { release, scene }))
             }
             Ok(ReleaseProgress::Complete(completed)) => complete_export(bridge, scene, completed),
             Err(error) => return Err(end_failed_export(bridge, error)),
@@ -171,9 +172,10 @@ impl Slot {
     }
 
     fn drain(self, queue: &mut DeviceQueue, bridge: &SceneBridge) -> Result<Self, Error> {
-        let Release::Pending(PendingExport { release, scene }) = self.release else {
+        let Release::Pending(pending) = self.release else {
             return Ok(self);
         };
+        let PendingExport { release, scene } = *pending;
         let completed = release
             .wait(queue)
             .map_err(|error| end_failed_export(bridge, error))?;

@@ -79,6 +79,7 @@ impl Reader {
     pub fn held_image(
         &mut self,
         consumer: &Arc<Device>,
+        consumer_queue: &mut DeviceQueue,
         recording: &mut Recording,
         request: &ReadableImageRequest,
         resting: vk::ImageLayout,
@@ -87,6 +88,7 @@ impl Reader {
             &self.device,
             &mut self.device_queue,
             consumer,
+            consumer_queue,
             recording,
             request,
             resting,

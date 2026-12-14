@@ -107,7 +107,7 @@ fn rows_written_into_an_image_from_a_buffer_read_back_into_a_buffer_unchanged()
     let uploaded = (0..32).collect::<Vec<u8>>();
     let uses = BufferUses::new([BufferUse::TransferSource]);
     let upload = host_buffer(&device, 32, uses, BufferMemoryKind::HostUpload)?;
-    upload.write(0, &uploaded)?;
+    upload.write(&mut device.queue, 0, &uploaded)?;
     let readback = HostReadback::new(&device, 32)?;
     let mut recording = Commands::new(&device)?.record()?;
     recording.discard(&image, vk::ImageLayout::GENERAL)?;
@@ -127,7 +127,7 @@ fn one_channel_rows_from_two_offsets_of_one_buffer_land_where_each_copy_names()
     let uploaded = (1..=12).collect::<Vec<u8>>();
     let uses = BufferUses::new([BufferUse::TransferSource]);
     let upload = host_buffer(&device, 12, uses, BufferMemoryKind::HostUpload)?;
-    upload.write(0, &uploaded)?;
+    upload.write(&mut device.queue, 0, &uploaded)?;
     let readback = HostReadback::new(&device, 16)?;
     let mut recording = Commands::new(&device)?.record()?;
     recording.discard(&image, vk::ImageLayout::GENERAL)?;
@@ -227,8 +227,8 @@ fn range_copy(
 fn a_buffer_copy_moves_each_range_to_its_destination_offset() -> Result<(), TestError> {
     let mut device = device()?;
     let (source, destination) = (transfer_buffer(&device)?, transfer_buffer(&device)?);
-    source.write(0, &(1..=16).collect::<Vec<u8>>())?;
-    destination.write(0, &[0; 16])?;
+    source.write(&mut device.queue, 0, &(1..=16).collect::<Vec<u8>>())?;
+    destination.write(&mut device.queue, 0, &[0; 16])?;
     let mut recording = Commands::new(&device)?.record()?;
     recording.copy_buffer(
         &source,
@@ -252,9 +252,9 @@ fn a_buffer_copy_reads_what_an_earlier_copy_wrote_into_its_source() -> Result<()
         transfer_buffer(&device)?,
         transfer_buffer(&device)?,
     );
-    first.write(0, &(1..=16).collect::<Vec<u8>>())?;
-    second.write(0, &[0; 16])?;
-    third.write(0, &[0; 16])?;
+    first.write(&mut device.queue, 0, &(1..=16).collect::<Vec<u8>>())?;
+    second.write(&mut device.queue, 0, &[0; 16])?;
+    third.write(&mut device.queue, 0, &[0; 16])?;
     let mut recording = Commands::new(&device)?.record()?;
     recording.copy_buffer(&first, &second, &[range_copy(0, 0, 16)?])?;
     recording.copy_buffer(&second, &third, &[range_copy(4, 0, 4)?])?;
@@ -274,8 +274,8 @@ fn bytes_copied_through_a_gpu_only_buffer_read_back_unchanged() -> Result<(), Te
     let uses = BufferUses::new([BufferUse::TransferSource, BufferUse::TransferDestination]);
     let resident = host_buffer(&device, 16, uses, BufferMemoryKind::GpuOnly)?;
     let bytes = (1..=16).collect::<Vec<u8>>();
-    upload.write(0, &bytes)?;
-    readback.write(0, &[0; 16])?;
+    upload.write(&mut device.queue, 0, &bytes)?;
+    readback.write(&mut device.queue, 0, &[0; 16])?;
     let mut recording = Commands::new(&device)?.record()?;
     recording.copy_buffer(&upload, &resident, &[range_copy(0, 0, 16)?])?;
     recording.copy_buffer(&resident, &readback, &[range_copy(0, 0, 16)?])?;

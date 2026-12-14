@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::Device;
+use crate::device_queue::retirement::QueueUpdate;
 use crate::error::next_step_after;
 use crate::memory_type::{MemoryNeeds, allocate_from_memory_types, memory_types_for_device};
+use crate::{Device, DeviceQueue};
 use ash::vk;
-use lavashell_actor::lock_ignoring_poison;
 use lavashell_enum_values::FlagSet;
 use lavashell_enum_values::{enum_with_values, flag_set};
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
+use lavashell_ids::UniqueId;
 use std::num::{NonZeroU64, TryFromIntError};
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 flag_set!(pub enum BufferUse in BufferUses { TransferSource, TransferDestination, Storage } pub const ALL;);
 
@@ -56,6 +57,8 @@ pub enum BufferError {
     },
     #[error("the host cannot access the buffer while a pending submission uses it")]
     InUse,
+    #[error("the queue belongs to another device than the buffer")]
+    ForeignDevice,
     #[error("the host cannot access a GPU-only buffer")]
     GpuOnly,
     #[error("the operation needs a buffer with {required:?}, but the buffer has {uses:?}")]
@@ -66,14 +69,18 @@ pub enum BufferError {
 }
 
 pub struct Buffer {
+    id: UniqueId,
     handle: BufferHandle,
     _memory: BufferMemory,
-    mapping: Mutex<Mapping>,
+    host: Option<HostMapping>,
     uses: BufferUses,
     size: NonZeroU64,
 }
 
-pub(crate) struct BufferHold(Arc<Buffer>);
+pub(crate) struct BufferHolds {
+    device: Arc<Device>,
+    buffers: Vec<UniqueId>,
+}
 
 struct BufferHandle {
     device: Arc<Device>,
@@ -84,11 +91,6 @@ struct BufferMemory {
     device: Arc<Device>,
     raw: vk::DeviceMemory,
     size: vk::DeviceSize,
-}
-
-struct Mapping {
-    host: Option<HostMapping>,
-    holds: usize,
 }
 
 struct HostMapping {
@@ -129,14 +131,18 @@ impl Buffer {
         let host = (description.memory.is_host_mapped())
             .then(|| memory.map(description.size))
             .transpose()?;
-        let mapping = Mutex::new(Mapping { host, holds: 0 });
         Ok(Arc::new(Self {
+            id: UniqueId::new(),
             handle,
             _memory: memory,
-            mapping,
+            host,
             uses: description.uses,
             size: description.size,
         }))
+    }
+
+    pub(crate) const fn id(&self) -> &UniqueId {
+        &self.id
     }
 
     #[must_use]
@@ -154,14 +160,35 @@ impl Buffer {
         self.size
     }
 
-    pub fn write(&self, offset: usize, bytes: &[u8]) -> Result<(), BufferError> {
-        self.with_idle_range(offset, bytes.len(), |start| {
-            // SAFETY: The mapped memory is reachable only through a raw pointer. `with_idle_range` checked that the
-            // bytes from `start` on lie inside the mapping, which stays valid as long as the buffer. No pending
-            // submission uses the buffer, and the lock on the mapping blocks new submissions and other host accesses
-            // until the copy ends. The source is host memory outside the mapping.
-            unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), start, bytes.len()) };
-        })
+    pub fn write(
+        &self,
+        queue: &mut DeviceQueue,
+        offset: usize,
+        bytes: &[u8],
+    ) -> Result<(), BufferError> {
+        if !Arc::ptr_eq(&self.handle.device, queue.device()) {
+            return Err(BufferError::ForeignDevice);
+        }
+        queue.apply_updates();
+        if queue.holds_buffer(&self.id) {
+            queue.poll_retired();
+            if queue.holds_buffer(&self.id) {
+                return Err(BufferError::InUse);
+            }
+        }
+        let start = self
+            .host
+            .as_ref()
+            .ok_or(BufferError::GpuOnly)?
+            .range(offset, bytes.len())?;
+        // SAFETY: The mapped memory is reachable only through a raw pointer. `range` checked that the
+        // bytes from `start` on lie inside the mapping, which stays valid as long as the buffer. `queue`
+        // belongs to the buffer's device and is unique and `!Sync`, so `&mut DeviceQueue` prevents any
+        // concurrent host write or new GPU submission on this device while the copy runs, and the check
+        // above verified that no pending submission uses the buffer. The source is host memory outside
+        // the mapping.
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), start, bytes.len()) };
+        Ok(())
     }
 
     pub(crate) fn require_use(&self, required: BufferUse) -> Result<(), BufferError> {
@@ -174,31 +201,32 @@ impl Buffer {
             })
         }
     }
+}
 
-    fn with_idle_range<T>(
-        &self,
-        offset: usize,
-        length: usize,
-        access: impl FnOnce(*mut u8) -> T,
-    ) -> Result<T, BufferError> {
-        let mapping = lock_ignoring_poison(&self.mapping);
-        if mapping.holds > 0 {
-            return Err(BufferError::InUse);
+impl BufferHolds {
+    pub(crate) fn new(queue: &mut DeviceQueue, buffers: Vec<UniqueId>) -> Self {
+        queue.hold_buffers(&buffers);
+        Self {
+            device: Arc::clone(queue.device()),
+            buffers,
         }
-        Ok(access(mapping.range(offset, length)?))
+    }
+
+    pub(crate) fn release_on(&mut self, queue: &mut DeviceQueue) {
+        let buffers = std::mem::take(&mut self.buffers);
+        if !buffers.is_empty() {
+            queue.release_buffers(&buffers);
+        }
     }
 }
 
-impl BufferHold {
-    pub(crate) fn new(buffer: Arc<Buffer>) -> Self {
-        lock_ignoring_poison(&buffer.mapping).holds += 1;
-        Self(buffer)
-    }
-}
-
-impl Drop for BufferHold {
+impl Drop for BufferHolds {
     fn drop(&mut self) {
-        lock_ignoring_poison(&self.0.mapping).holds -= 1;
+        let buffers = std::mem::take(&mut self.buffers);
+        if !buffers.is_empty() {
+            self.device
+                .send_update(QueueUpdate::ReleaseBuffers(buffers));
+        }
     }
 }
 
@@ -244,6 +272,7 @@ impl NamesNextStep for BufferError {
             | Self::MappedLength(_)
             | Self::Range { .. }
             | Self::InUse
+            | Self::ForeignDevice
             | Self::GpuOnly
             | Self::Use { .. } => NextStep::ReportTheFailure,
         }
@@ -287,14 +316,6 @@ impl BufferMemory {
     }
 }
 
-impl Mapping {
-    fn range(&self, offset: usize, length: usize) -> Result<*mut u8, BufferError> {
-        (self.host.as_ref())
-            .ok_or(BufferError::GpuOnly)?
-            .range(offset, length)
-    }
-}
-
 impl HostMapping {
     fn range(&self, offset: usize, length: usize) -> Result<*mut u8, BufferError> {
         if (offset.checked_add(length)).is_none_or(|end| end > self.length) {
@@ -308,10 +329,15 @@ impl HostMapping {
     }
 }
 
-// SAFETY: The pointer addresses device memory that the owning buffer mapped. The mapping is not bound to the thread
-// that created it. The buffer accesses the mapping only through the `Mutex` around this value, so a move to another
-// thread hands over the whole access.
+// SAFETY: The pointer addresses device memory that the owning buffer mapped and keeps alive until
+// `BufferMemory::drop`. The mapping is not bound to the thread that created it, and every access
+// requires `&mut DeviceQueue` of the buffer's device.
 unsafe impl Send for HostMapping {}
+
+// SAFETY: Writing through `HostMapping` requires `&mut DeviceQueue` of the buffer's device. Each
+// `Device` has at most one `DeviceQueue`, which is `!Sync`, so at most one thread can access the
+// mapped memory of any buffer of that device at a time.
+unsafe impl Sync for HostMapping {}
 
 impl Drop for BufferHandle {
     fn drop(&mut self) {

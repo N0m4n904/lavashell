@@ -145,7 +145,7 @@ fn with_pipelines_and_root(
     target: &mut RenderTarget,
     f: impl FnOnce(&Pipelines, &mut FrameData, &mut FrameRoot<'_>) -> Result<(), DeviceTestFailure>,
 ) -> Result<(), DeviceTestFailure> {
-    let pipelines = Pipelines::new(&PipelineCache::new(device, None)?, &ProgramLayer::default())?;
+    let pipelines = Pipelines::new(PipelineCache::new(device, None)?, &ProgramLayer::default())?;
     let root_resident = ResidentTarget::new(
         device,
         &pipelines.shapes().working,

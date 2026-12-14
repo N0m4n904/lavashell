@@ -21,7 +21,7 @@ use std::sync::Arc;
 fn new_pipelines(features: Features) -> Result<Pipelines, DeviceTestFailure> {
     let device = open_test_device_with(features)?;
     Ok(Pipelines::new(
-        &PipelineCache::new(&device, None)?,
+        PipelineCache::new(&device, None)?,
         &ProgramLayer::default(),
     )?)
 }
@@ -167,7 +167,7 @@ fn a_frame_of_one_solid_rect_parses_only_the_program_it_draws_with() -> Result<(
 {
     let (device, mut queue) = open_test_device_and_queue()?;
     let mut backend = VulkanDrawBackend::with_stores(
-        &PipelineCache::new(&device, None)?,
+        PipelineCache::new(&device, None)?,
         &ProgramLayer::default(),
         BackendStores::default(),
     )?;
@@ -285,8 +285,8 @@ fn sharing_shapes_reuses_already_parsed_programs_without_reparsing() -> Result<(
         rects,
         TargetFormat::Rgba16F,
     )])?;
-    let worker_cache = PipelineCache::new(main.device(), None)?;
-    let mut shared = main.sharing_shapes(&worker_cache);
+    let worker_cache = main.worker_cache()?;
+    let mut shared = main.sharing_shapes(worker_cache);
     assert!(shared.built.is_empty());
     assert_eq!(
         shared.modules.keys().copied().collect::<HashSet<_>>(),

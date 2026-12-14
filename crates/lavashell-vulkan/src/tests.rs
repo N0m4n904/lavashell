@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use ash::vk;
+use lavashell_actor::{DrainReceiver, DrainSender, drain_queue};
 use lavashell_enum_values::FlagSet;
 use lavashell_test_ash::{DebugMessenger, SoleDeviceError, SpirvValError};
 use std::ffi::CStr;
 use std::num::TryFromIntError;
 use std::ops::Deref;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 mod buffer;
 mod converted_view;
@@ -297,23 +298,32 @@ fn released_red(
     Ok(release)
 }
 
-#[derive(Default)]
-struct TakenBack(Mutex<Vec<ExternalRelease>>);
+pub(super) struct TakenBack(DrainSender<ExternalRelease>);
 
 impl ReleaseLender for TakenBack {
     fn take_back(&self, release: ExternalRelease) {
-        (self.0.lock().unwrap_or_else(PoisonError::into_inner)).push(release);
+        if let Err((unsent, ())) = self.0.send(release) {
+            drop(unsent);
+        }
     }
 }
 
-impl TakenBack {
+pub(super) struct TakenBackReceiver(DrainReceiver<ExternalRelease>);
+
+impl TakenBackReceiver {
     fn only_release(&self) -> Result<ExternalRelease, TestError> {
-        let mut taken = std::mem::take(&mut *self.0.lock().unwrap_or_else(PoisonError::into_inner));
+        let mut taken = Vec::new();
+        self.0.drain(&mut taken);
         match (taken.pop(), taken.len()) {
             (Some(release), 0) => Ok(release),
             (last, earlier) => Err(TestError::TakenBack(earlier + usize::from(last.is_some()))),
         }
     }
+}
+
+pub(super) fn taken_back() -> (Arc<TakenBack>, TakenBackReceiver) {
+    let (sender, receiver) = drain_queue();
+    (Arc::new(TakenBack(sender)), TakenBackReceiver(receiver))
 }
 
 fn lent(release: ExternalRelease, lender: &Arc<TakenBack>) -> LentRelease {
@@ -325,12 +335,12 @@ fn lent(release: ExternalRelease, lender: &Arc<TakenBack>) -> LentRelease {
 fn a_lent_release_dropped_before_it_is_acquired_goes_back_to_its_lender_once()
 -> Result<(), TestError> {
     let mut producer = device()?;
-    let lender = Arc::new(TakenBack::default());
+    let (lender, taken) = taken_back();
     let exportable = Image::exportable(&producer, &description())?;
     let release = released_red(&producer.device, &mut producer.queue, exportable)?;
     drop(lent(release, &lender));
     let mut recording = Commands::new(&producer)?.record()?;
-    let exportable = recording.reacquire(lender.only_release()?)?;
+    let exportable = recording.reacquire(taken.only_release()?)?;
     let submitted = recording.finish()?.submit(&mut producer.queue)?;
     drop(producer.queue.wait_for(submitted)?);
     released_red(&producer.device, &mut producer.queue, exportable).map(drop)
@@ -373,7 +383,7 @@ fn a_cleared_image_is_released_imported_by_another_device_and_returned() -> Resu
     assert_eq!(release.description(), description());
     let imported = ImportedImage::new(&consumer, &release)?;
     let mut recording = Commands::new(&consumer)?.record()?;
-    let lender = Arc::new(TakenBack::default());
+    let (lender, taken) = taken_back();
     let held = recording.acquire(&imported, lent(release, &lender), vk::ImageLayout::GENERAL)?;
     let sampled = ImageState::new(
         vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
@@ -385,7 +395,7 @@ fn a_cleared_image_is_released_imported_by_another_device_and_returned() -> Resu
         .finish(&mut consumer.queue)?;
     assert!(Arc::ptr_eq(commands.device(), &consumer));
     let mut recording = Commands::new(&producer)?.record()?;
-    let exportable = recording.reacquire(lender.only_release()?)?;
+    let exportable = recording.reacquire(taken.only_release()?)?;
     recording.transition(&exportable, sampled)?;
     let submitted = recording.finish()?.submit(&mut producer.queue)?;
     let commands = producer.queue.wait_for(submitted)?;
@@ -402,7 +412,7 @@ fn a_held_image_is_released_by_a_recording_other_than_the_one_that_acquired_it()
     let release = released_red(&producer.device, &mut producer.queue, exportable)?;
     let imported = ImportedImage::new(&consumer, &release)?;
     let mut acquiring = Commands::new(&consumer)?.record()?;
-    let lender = Arc::new(TakenBack::default());
+    let (lender, taken) = taken_back();
     let held = acquiring.acquire(&imported, lent(release, &lender), vk::ImageLayout::GENERAL)?;
     let submitted = acquiring.finish()?.submit(&mut consumer.queue)?;
     let acquired = consumer.queue.wait_for(submitted)?;
@@ -410,7 +420,7 @@ fn a_held_image_is_released_by_a_recording_other_than_the_one_that_acquired_it()
         .map_err(|(_unreleased_image, error)| error)?
         .finish(&mut consumer.queue)?;
     let mut recording = Commands::new(&producer)?.record()?;
-    let exportable = recording.reacquire(lender.only_release()?)?;
+    let exportable = recording.reacquire(taken.only_release()?)?;
     let submitted = recording.finish()?.submit(&mut producer.queue)?;
     drop(producer.queue.wait_for(submitted)?);
     released_red(&producer.device, &mut producer.queue, exportable).map(drop)
@@ -424,7 +434,8 @@ fn a_held_image_is_not_released_while_a_copy_of_its_resident_binds_it() -> Resul
     let release = released_red(&producer.device, &mut producer.queue, exportable)?;
     let imported = ImportedImage::new(&consumer, &release)?;
     let mut acquiring = Commands::new(&consumer)?.record()?;
-    let lent = lent(release, &Arc::default());
+    let (lender, taken) = taken_back();
+    let lent = lent(release, &lender);
     let held = acquiring.acquire(&imported, lent, vk::ImageLayout::GENERAL)?;
     let submitted = acquiring.finish()?.submit(&mut consumer.queue)?;
     let acquired = consumer.queue.wait_for(submitted)?;
@@ -433,6 +444,7 @@ fn a_held_image_is_not_released_while_a_copy_of_its_resident_binds_it() -> Resul
         held.release(&mut consumer.queue, acquired.record()?),
         Err((_, Error::HeldImageBound))
     ));
+    drop(taken);
     Ok(())
 }
 
@@ -452,14 +464,12 @@ fn a_release_of_another_image_is_not_acquired() -> Result<(), TestError> {
         Image::exportable(&producer.device, &description())?,
     )?;
     let mut recording = Commands::new(&consumer)?.record()?;
+    let (lender, taken) = taken_back();
     assert!(matches!(
-        recording.acquire(
-            &imported,
-            lent(second, &Arc::default()),
-            vk::ImageLayout::GENERAL
-        ),
+        recording.acquire(&imported, lent(second, &lender), vk::ImageLayout::GENERAL),
         Err(Error::ForeignRelease)
     ));
+    drop(taken);
     Ok(())
 }
 

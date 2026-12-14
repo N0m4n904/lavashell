@@ -67,12 +67,6 @@ pub(crate) enum TestError {
     #[error(transparent)]
     CacheStore(#[from] crate::test_cache_store::MemoryStoreError),
     #[error(transparent)]
-    StartCacheWriter(#[from] lavashell_actor::SpawnError<Infallible>),
-    #[error(transparent)]
-    StopCacheWriter(#[from] lavashell_actor::JoinError<Infallible>),
-    #[error("the cache writer stopped before it reported a failed write")]
-    NoFailedWriteReported(#[from] std::sync::mpsc::RecvError),
-    #[error(transparent)]
     Points(#[from] lavashell_core::shape::PointsError),
     #[error(transparent)]
     Outline(#[from] lavashell_renderer::OutlineError),

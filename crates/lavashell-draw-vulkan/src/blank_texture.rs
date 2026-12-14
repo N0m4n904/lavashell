@@ -4,7 +4,7 @@ use crate::sampled_state::SAMPLED;
 use crate::surface_state::{TRANSPARENT, created};
 use ash::vk;
 use lavashell_vulkan::{
-    ColorFormat, Device, ImageDescription, ImageView, Recording, ResidentImage,
+    ColorFormat, Device, DeviceQueue, ImageDescription, ImageView, Recording, ResidentImage,
 };
 use std::sync::Arc;
 
@@ -37,8 +37,12 @@ impl BlankTexture {
         &self.view
     }
 
-    pub(crate) fn track(&self, recording: &mut Recording) -> Result<(), VulkanDrawError> {
-        (recording.track_resident(&self.resident))
+    pub(crate) fn track(
+        &self,
+        recording: &mut Recording,
+        queue: &DeviceQueue,
+    ) -> Result<(), VulkanDrawError> {
+        (recording.track_resident(queue, &self.resident))
             .and_then(|()| recording.transition(self.resident.image(), SAMPLED))
             .map_err(VulkanDrawError::at(BackendStep::RecordFrame))
     }

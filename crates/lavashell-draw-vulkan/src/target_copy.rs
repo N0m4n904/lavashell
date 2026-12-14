@@ -9,9 +9,9 @@ use lavashell_draw_shaders::COVER_TRIANGLE_VERTICES;
 use lavashell_vulkan::{GraphicsPipeline, Recording};
 use std::sync::Arc;
 
-pub(crate) struct CopyPass<'pass> {
+pub(crate) struct CopyPass<'pass, 'pool> {
     pub(crate) pipeline: &'pass Arc<GraphicsPipeline>,
-    pub(crate) sets: &'pass mut FrameTextureSets,
+    pub(crate) sets: &'pass mut FrameTextureSets<'pool>,
 }
 
 fn fits_in(area: vk::Rect2D, extent: vk::Extent2D) -> bool {
@@ -24,7 +24,7 @@ fn fits_in(area: vk::Rect2D, extent: vk::Extent2D) -> bool {
         && reaches(area.offset.y, area.extent.height, extent.height)
 }
 
-impl CopyPass<'_> {
+impl CopyPass<'_, '_> {
     pub(crate) fn record(
         &mut self,
         recording: &mut Recording,

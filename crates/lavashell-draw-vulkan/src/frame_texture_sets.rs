@@ -32,10 +32,10 @@ pub(crate) struct TextureViews<View> {
     pub(crate) destination: Option<View>,
 }
 
-pub(crate) struct ReservedTextureSets {
-    pub(crate) textures: ReservedSets,
-    pub(crate) single_image: ReservedSets,
-    pub(crate) external: HashMap<ExternalSampling, ReservedSets>,
+pub(crate) struct ReservedTextureSets<'pool> {
+    pub(crate) textures: ReservedSets<'pool>,
+    pub(crate) single_image: ReservedSets<'pool>,
+    pub(crate) external: HashMap<ExternalSampling, ReservedSets<'pool>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -44,10 +44,10 @@ enum WrittenSet {
     SingleImage(usize),
 }
 
-pub(crate) struct FrameTextureSets {
+pub(crate) struct FrameTextureSets<'pool> {
     blank: Arc<ImageView>,
     linear_sampler: Arc<Sampler>,
-    reserved: ReservedTextureSets,
+    reserved: ReservedTextureSets<'pool>,
     written: HashMap<WrittenSet, Arc<DescriptorSet>>,
 }
 
@@ -99,11 +99,11 @@ impl<View> TextureViews<View> {
     }
 }
 
-impl FrameTextureSets {
+impl<'pool> FrameTextureSets<'pool> {
     pub(crate) fn new(
         blank: Arc<ImageView>,
         linear_sampler: Arc<Sampler>,
-        reserved: ReservedTextureSets,
+        reserved: ReservedTextureSets<'pool>,
     ) -> Self {
         Self {
             blank,

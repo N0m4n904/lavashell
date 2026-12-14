@@ -330,7 +330,7 @@ fn a_held_image_reads_back_what_was_written_into_it_once_it_is_handed_back()
         let contents = ImageContents::Cleared([0.0, 0.0, 0.0, 1.0]);
         let general = vk::ImageLayout::GENERAL;
         let (mut readable, held) =
-            reader.held_image(device, &mut recording, &unorm(contents), general)?;
+            reader.held_image(device, queue, &mut recording, &unorm(contents), general)?;
         let white = vk::ClearColorValue { float32: [1.0; 4] };
         recording.clear(&held, white)?;
         readable.hand_back(queue, held, recording)?;
@@ -348,7 +348,8 @@ fn a_held_image_refuses_a_read_while_it_is_held() -> Result<(), ReadbackTestFail
         let mut recording = Commands::new(device)?.record()?;
         let contents = unorm(ImageContents::Discarded);
         let general = vk::ImageLayout::GENERAL;
-        let (mut readable, held) = reader.held_image(device, &mut recording, &contents, general)?;
+        let (mut readable, held) =
+            reader.held_image(device, queue, &mut recording, &contents, general)?;
         assert!(matches!(
             reader.read_held_image(&readable, queue),
             Err(ReadbackError::HeldImageNotReturned)
@@ -364,7 +365,8 @@ fn a_held_image_dropped_without_its_release_refuses_a_read() -> Result<(), Readb
         let mut recording = Commands::new(device)?.record()?;
         let contents = unorm(ImageContents::Cleared([1.0, 0.0, 0.0, 1.0]));
         let attachment = vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL;
-        let (readable, held) = reader.held_image(device, &mut recording, &contents, attachment)?;
+        let (readable, held) =
+            reader.held_image(device, queue, &mut recording, &contents, attachment)?;
         let submitted = recording.finish()?.submit(queue)?;
         let _idle_commands: Commands = queue.wait_for(submitted)?;
         drop(held);
@@ -382,9 +384,10 @@ fn a_readable_held_image_refuses_the_held_image_of_another() -> Result<(), Readb
         let mut recording = Commands::new(device)?.record()?;
         let contents = unorm(ImageContents::Discarded);
         let general = vk::ImageLayout::GENERAL;
-        let (mut readable, held) = reader.held_image(device, &mut recording, &contents, general)?;
+        let (mut readable, held) =
+            reader.held_image(device, queue, &mut recording, &contents, general)?;
         let (_other_readable, other_held) =
-            reader.held_image(device, &mut recording, &contents, general)?;
+            reader.held_image(device, queue, &mut recording, &contents, general)?;
         let refused = readable.hand_back(queue, other_held, Commands::new(device)?.record()?);
         assert!(matches!(refused, Err(ReadbackError::ForeignHeldImage)));
         readable.hand_back(queue, held, recording)?;

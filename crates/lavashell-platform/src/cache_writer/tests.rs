@@ -148,37 +148,3 @@ fn writers_of_two_entries_in_one_store_each_leave_their_own_bytes() -> Result<()
     );
     Ok(())
 }
-
-#[test]
-fn deferred_replacement_runs_on_the_writer_thread_and_falls_back_to_unwritten_on_none()
--> Result<(), TestError> {
-    let store = MemoryCacheStore::shared();
-    let slot = store.storage().slot(CacheEntry::PipelineCache);
-    let caller_thread = std::thread::current().id();
-    let (mut writer, failures) = writer_reporting_failures(&slot, None)?;
-    writer.replace_from(move || {
-        assert_ne!(std::thread::current().id(), caller_thread);
-        Some(vec![9, 8, 7])
-    })?;
-    writer.stop()?;
-    assert_eq!(slot.read()?, Some(vec![9, 8, 7]));
-    assert_eq!(failures.iter().count(), 0);
-
-    store.set_fail_writes(true)?;
-    let (mut retrying, retrying_failures) = writer_reporting_failures(&slot, None)?;
-    retrying.replace_from(|| Some(vec![5, 4]))?;
-    assert!(matches!(
-        retrying_failures.recv()?,
-        CacheError::Write { .. }
-    ));
-    store.set_fail_writes(false)?;
-    retrying.replace_from_and_stop(|| None)?;
-    assert_eq!(slot.read()?, Some(vec![5, 4]));
-    assert_eq!(retrying_failures.iter().count(), 0);
-
-    let (mut final_writer, final_failures) = writer_reporting_failures(&slot, None)?;
-    final_writer.replace_from_and_stop(|| Some(vec![1, 2, 3]))?;
-    assert_eq!(slot.read()?, Some(vec![1, 2, 3]));
-    assert_eq!(final_failures.iter().count(), 0);
-    Ok(())
-}

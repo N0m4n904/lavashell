@@ -7,7 +7,9 @@ use crate::frame_path::{
     record_root_start,
 };
 use crate::frame_root::FrameRoot;
-use crate::frame_slots::{FrameBindings, FrameCompletion, FrameSlot, FrameSlots, FrameTimer};
+use crate::frame_slots::{
+    FrameBindings, FrameCompletion, FrameSlot, FrameSlots, FrameTimer, PreparedBindings,
+};
 use crate::glyph_pages::mask_staging;
 use crate::instance_buffer::{DeviceInstanceSpace, reserve_space};
 use crate::level_generation::{GeneratedLevels, RecordedPasses};
@@ -21,6 +23,7 @@ use crate::staged_uploads::{SpaceWrites, StagedUploads};
 use crate::steps::FrameData;
 use crate::surface_state::{ResidentRootSpace, ResidentTarget, SurfaceImages};
 use crate::uploaded_images::{FrameImages, UploadedImages};
+use lavashell_actor::Outlet;
 use lavashell_draw::{
     CompletedFrame, DrawError, ExecutionPlan, ExternalImageId, FrameId, FrameMetrics,
     FramesInFlight, PassTimings, ThreadCpuStamp, UntimedPasses,
@@ -29,6 +32,8 @@ use lavashell_draw_gpu::{
     FrameShading, PathTileCache, StepWalker, SurfacePacking, TimedSpan, frame_cpu_time,
 };
 use lavashell_error_chain::erased_failure::ErasedFailure;
+use lavashell_error_chain::message_chain;
+use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use lavashell_ids::IdCounter;
 use lavashell_vulkan::ExternalSampling;
 use lavashell_vulkan::{
@@ -43,6 +48,8 @@ pub(crate) struct DrawResources {
     pub(crate) routing: ShaderRouting,
     pub(crate) device: Arc<Device>,
     pub(crate) pipelines: Pipelines,
+    pipeline_cache: Option<Outlet<Vec<u8>>>,
+    published_pipelines: u64,
     pass_clock: Result<TimestampClock, UntimedPasses>,
     frame: FrameData,
     frame_ids: IdCounter,
@@ -64,7 +71,7 @@ pub(crate) type FrameExternals = HashMap<ExternalImageId, BoundExternalImage>;
 
 struct RecordingInputs<'frame> {
     commands: Commands,
-    bindings: FrameBindings,
+    bindings: FrameBindings<'frame>,
     externals: &'frame FrameExternals,
     timer: Option<FrameTimer>,
     staged: &'frame StagedUploads,
@@ -84,7 +91,7 @@ struct PreparedSubmission {
     staged: StagedUploads,
     commands: Commands,
     slot: FrameSlot,
-    bindings: FrameBindings,
+    prepared: PreparedBindings,
 }
 
 struct RecordedFrame {
@@ -113,6 +120,7 @@ impl DrawResources {
     pub(crate) fn new(
         pipelines: Pipelines,
         routing: ShaderRouting,
+        pipeline_cache: Option<Outlet<Vec<u8>>>,
     ) -> Result<Self, VulkanDrawError> {
         let device = Arc::clone(pipelines.device());
         let pass_clock =
@@ -124,6 +132,8 @@ impl DrawResources {
             blank: BlankTexture::new(&device)?,
             frame: FrameData::new(mask_staging(device.buffer_offset_alignment())?),
             pipelines,
+            pipeline_cache,
+            published_pipelines: 0,
             routing,
             device,
             pass_clock,
@@ -131,6 +141,44 @@ impl DrawResources {
             images: UploadedImages::default(),
             last_submitted: None,
         })
+    }
+
+    fn publish_pipeline_cache(&mut self) {
+        let Some(writer) = &self.pipeline_cache else {
+            return;
+        };
+        if !writer.is_open() {
+            self.pipeline_cache = None;
+            return;
+        }
+        let built = self.pipelines.pipelines_built();
+        if built == self.published_pipelines {
+            return;
+        }
+        match self.pipelines.cache_bytes() {
+            Ok(bytes) => {
+                self.published_pipelines = built;
+                if let Err(closed) = writer.push(bytes) {
+                    log::warn!(
+                        "the renderer cannot hand its pipeline cache to be written, so the app \
+                         builds its GPU pipelines anew at the next start; the cause: {}. {}",
+                        message_chain(closed),
+                        NextStep::ReportTheFailure
+                    );
+                    self.pipeline_cache = None;
+                }
+            }
+            Err(failure) => {
+                if !failure.is_device_lost() {
+                    log::warn!(
+                        "the renderer cannot read its pipeline cache back from the GPU, so the app \
+                         builds its GPU pipelines anew at the next start; the cause: {}. {}",
+                        message_chain(&failure),
+                        failure.next_step()
+                    );
+                }
+            }
+        }
     }
 
     pub(crate) fn pass_timing(&self) -> Result<(), UntimedPasses> {
@@ -208,7 +256,11 @@ impl DrawResources {
         let prepared = ThreadCpuStamp::now();
         let inputs = RecordingInputs {
             commands: submission.commands,
-            bindings: submission.bindings,
+            bindings: submission.slot.bind_pools(
+                submission.prepared,
+                &self.pipelines,
+                self.blank.view(),
+            )?,
             externals: &externals,
             timer,
             staged: &submission.staged,
@@ -216,7 +268,7 @@ impl DrawResources {
             path,
             promotion,
         };
-        let frame = self.record(plan, surface, &mut root, inputs)?;
+        let frame = self.record(plan, surface, &mut root, queue, inputs)?;
         let submitting = Instant::now();
         let submitted = root.submit(queue, frame.recorded)?;
         let frame_interval = (self.last_submitted.replace(submitting))
@@ -230,15 +282,11 @@ impl DrawResources {
         (surface.slots).finish(queue, submitted, submission.slot, completion)?;
         let submitted_until_finished =
             (completion == FrameCompletion::Awaited).then(|| submitting.elapsed());
-        self.routing.frame_submitted(
-            &self.pipelines,
-            SubmittedFrame {
-                finished_a_frame: surface.slots.finished_a_frame(),
-                app_frame_gpu: &surface.slots.take_finished_app_frame_gpu(),
-                frame_interval,
-                refresh_cycle: root.target.refresh_cycle(),
-                has_timestamps: self.pass_clock.is_ok(),
-            },
+        self.note_submitted_frame(
+            surface.slots,
+            frame_interval,
+            root.target.refresh_cycle(),
+            queue.is_lost(),
         );
         let generated_passes = (submission.generated.as_ref())
             .map_or_else(RecordedPasses::default, GeneratedLevels::recorded);
@@ -257,6 +305,28 @@ impl DrawResources {
         })
     }
 
+    fn note_submitted_frame(
+        &mut self,
+        slots: &mut FrameSlots,
+        frame_interval: Option<Duration>,
+        refresh_cycle: Option<Duration>,
+        device_lost: bool,
+    ) {
+        self.routing.frame_submitted(
+            &mut self.pipelines,
+            SubmittedFrame {
+                finished_a_frame: slots.finished_a_frame(),
+                app_frame_gpu: &slots.take_finished_app_frame_gpu(),
+                frame_interval,
+                refresh_cycle,
+                has_timestamps: self.pass_clock.is_ok(),
+            },
+        );
+        if !device_lost {
+            self.publish_pipeline_cache();
+        }
+    }
+
     fn prepare_submission(
         &mut self,
         plan: &ExecutionPlan,
@@ -267,6 +337,7 @@ impl DrawResources {
     ) -> Result<PreparedSubmission, DrawError> {
         let (images, image_copies) = self.images.prepare(
             &self.device,
+            queue,
             &self.pipelines,
             surface.images.held(),
             &self.frame.image_uses,
@@ -280,7 +351,7 @@ impl DrawResources {
                 &self.pipelines,
             );
             if !missing.is_empty() {
-                self.routing.request_compile(&self.pipelines, missing);
+                self.routing.request_compile(&mut self.pipelines, missing);
             }
         }
         let decodes = self.frame.clear_over_host_pixels().is_some() || promotion.decodes();
@@ -290,7 +361,7 @@ impl DrawResources {
             .chain(images.pipelines())
             .collect();
         self.pipelines.prepare(used.iter().copied())?;
-        self.routing.record_drawn(&self.pipelines, &used);
+        self.routing.record_drawn(&mut self.pipelines, &used);
         let offscreen = plan.offscreen_target_count();
         (surface.images).prepare(
             &self.device,
@@ -304,13 +375,7 @@ impl DrawResources {
                 .slots
                 .take(&self.device, queue, &self.pipelines.shapes().sets)?;
         let space = reserve_space(surface.space, &self.device, self.frame.space_bytes())?;
-        let bindings = slot.bind(
-            &self.device,
-            &self.pipelines,
-            &self.frame,
-            &space.buffer,
-            self.blank.view(),
-        )?;
+        let prepared = slot.prepare_bindings(&self.device, queue, &self.frame, &space.buffer)?;
         let mut copies = (surface.images.glyphs_mut()).prepare(
             &self.device,
             &self.frame.mask_uploads,
@@ -319,7 +384,7 @@ impl DrawResources {
         copies.extend(image_copies);
         let space = SpaceWrites::new(space, &self.frame.space_writes);
         let staged = StagedUploads::new(
-            slot.stage(&self.device, self.frame.staged_bytes.as_bytes())?,
+            slot.stage(&self.device, queue, self.frame.staged_bytes.as_bytes())?,
             space,
             copies,
         );
@@ -330,7 +395,7 @@ impl DrawResources {
             staged,
             commands,
             slot,
-            bindings,
+            prepared,
         })
     }
 
@@ -339,6 +404,7 @@ impl DrawResources {
         plan: &ExecutionPlan,
         surface: &mut SurfaceFrame<'_>,
         root: &mut FrameRoot<'_>,
+        queue: &DeviceQueue,
         inputs: RecordingInputs<'_>,
     ) -> Result<RecordedFrame, DrawError> {
         let RecordingInputs {
@@ -353,7 +419,7 @@ impl DrawResources {
         } = inputs;
         let record = VulkanDrawError::at(BackendStep::RecordFrame);
         let mut recording = commands.record().map_err(&record)?;
-        self.track_resources(&mut recording, surface, root, externals, images)?;
+        self.track_resources(&mut recording, queue, surface, root, externals, images)?;
         staged.record(&mut recording)?;
         if let Some(frame_timer) = &timer {
             (recording.reset_timer(&frame_timer.timer))
@@ -434,24 +500,32 @@ impl DrawResources {
     fn track_resources(
         &self,
         recording: &mut Recording,
+        queue: &DeviceQueue,
         surface: &SurfaceFrame<'_>,
         root: &FrameRoot<'_>,
         externals: &FrameExternals,
         images: &FrameImages,
     ) -> Result<(), DrawError> {
         let record = VulkanDrawError::at(BackendStep::RecordFrame);
-        (recording.track_resident(surface.root.resident())).map_err(&record)?;
+        (recording.track_resident(queue, surface.root.resident())).map_err(&record)?;
         root.track(recording).map_err(&record)?;
-        surface.images.track(recording)?;
-        (surface.images.glyphs()).track_pages(recording, frame_atlas_pages(&self.frame))?;
-        images.track(recording)?;
+        surface.images.track(recording, queue)?;
+        (surface.images.glyphs()).track_pages(recording, queue, frame_atlas_pages(&self.frame))?;
+        images.track(recording, queue)?;
         for bound in externals.values() {
-            (recording.track_resident(bound.image()))
+            (recording.track_resident(queue, bound.image()))
                 .and_then(|()| recording.transition(bound.image().image(), SAMPLED))
                 .map_err(&record)?;
         }
-        self.blank.track(recording)?;
+        self.blank.track(recording, queue)?;
         Ok(())
+    }
+}
+
+impl Drop for DrawResources {
+    fn drop(&mut self) {
+        self.routing.stop_and_merge(&mut self.pipelines);
+        self.publish_pipeline_cache();
     }
 }
 

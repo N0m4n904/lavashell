@@ -4,12 +4,11 @@ mod batch;
 use crate::error::next_step_after;
 use crate::{Buffer, Device, ImageView, Sampler, ShaderStages};
 use ash::vk;
-use lavashell_actor::lock_ignoring_poison;
 use lavashell_enum_values::enum_with_values;
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use std::collections::BTreeMap;
 use std::num::{NonZeroU32, NonZeroU64};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 enum_with_values! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -43,6 +42,10 @@ pub enum DescriptorError {
     CreateLayout(#[source] vk::Result),
     #[error("cannot create a descriptor pool")]
     CreatePool(#[source] vk::Result),
+    #[error("cannot reset a descriptor pool")]
+    ResetPool(#[source] vk::Result),
+    #[error("cannot reset a descriptor pool while sets allocated from it are still live")]
+    PoolInUse,
     #[error("cannot allocate a descriptor set")]
     Allocate(#[source] vk::Result),
     #[error("the driver allocated no descriptor set")]
@@ -79,14 +82,18 @@ pub struct DescriptorSetLayout {
     immutable_sampler: Option<Arc<Sampler>>,
 }
 
-pub struct DescriptorPool {
-    handle: Mutex<vk::DescriptorPool>,
+struct DescriptorPoolHandle {
+    raw: vk::DescriptorPool,
     layout: Arc<DescriptorSetLayout>,
+}
+
+pub struct DescriptorPool {
+    handle: Arc<DescriptorPoolHandle>,
 }
 
 pub struct DescriptorSet {
     handle: vk::DescriptorSet,
-    pool: Arc<DescriptorPool>,
+    pool: Arc<DescriptorPoolHandle>,
     resources: BTreeMap<u32, DescriptorResource>,
 }
 
@@ -277,62 +284,82 @@ impl Drop for DescriptorSetLayout {
     }
 }
 
+impl Drop for DescriptorPoolHandle {
+    fn drop(&mut self) {
+        // SAFETY: ash 0.38 offers vkDestroyDescriptorPool only as an unsafe function. The pool belongs to the device.
+        // The owning `DescriptorPool` and every `DescriptorSet` allocated from it hold an `Arc` of this handle, so
+        // no set or pending command buffer referencing it remains when it drops.
+        unsafe { (self.layout.device.ash()).destroy_descriptor_pool(self.raw, None) };
+    }
+}
+
 impl DescriptorPool {
     pub fn new(
         layout: &Arc<DescriptorSetLayout>,
         sets: NonZeroU32,
-    ) -> Result<Arc<Self>, DescriptorError> {
+    ) -> Result<Self, DescriptorError> {
         let sizes = layout.pool_sizes(sets)?;
         let info = vk::DescriptorPoolCreateInfo::default()
-            .flags(vk::DescriptorPoolCreateFlags::FREE_DESCRIPTOR_SET)
             .max_sets(sets.get())
             .pool_sizes(&sizes);
         let device = &layout.device;
         // SAFETY: ash 0.38 offers vkCreateDescriptorPool only as an unsafe function. The device exists as long as the
         // `Arc` of the layout. The pool has room for `sets` sets, which is above zero, with every binding of the layout
         // once per set, and a combined image sampler as often as the most planes a sampler conversion can take.
-        let handle = unsafe { device.ash().create_descriptor_pool(&info, None) }
+        let raw = unsafe { device.ash().create_descriptor_pool(&info, None) }
             .map_err(DescriptorError::CreatePool)?;
-        Ok(Arc::new(Self {
-            handle: Mutex::new(handle),
-            layout: layout.clone(),
-        }))
+        Ok(Self {
+            handle: Arc::new(DescriptorPoolHandle {
+                raw,
+                layout: layout.clone(),
+            }),
+        })
     }
 
-    pub fn allocate(self: &Arc<Self>) -> Result<DescriptorSet, DescriptorError> {
-        let layouts = [self.layout.handle];
-        let sets = self.with_pool(|pool| {
-            let info = vk::DescriptorSetAllocateInfo::default()
-                .descriptor_pool(pool)
-                .set_layouts(&layouts);
-            // SAFETY: ash 0.38 offers vkAllocateDescriptorSets only as an unsafe function. The pool and its layout
-            // belong to the device. The lock around the pool blocks every other allocation and free from it.
-            unsafe { self.layout.device.ash().allocate_descriptor_sets(&info) }
-        });
+    pub fn allocate(&mut self) -> Result<DescriptorSet, DescriptorError> {
+        let layouts = [self.handle.layout.handle];
+        let info = vk::DescriptorSetAllocateInfo::default()
+            .descriptor_pool(self.handle.raw)
+            .set_layouts(&layouts);
+        // SAFETY: ash 0.38 offers vkAllocateDescriptorSets only as an unsafe function. The pool and its layout belong
+        // to the live device. `&mut self` grants exclusive access to the pool, satisfying Vulkan external
+        // synchronization on the pool, and no per-set free runs from `DescriptorSet::drop`.
+        let sets = unsafe {
+            self.handle
+                .layout
+                .device
+                .ash()
+                .allocate_descriptor_sets(&info)
+        };
         let handle = (sets.map_err(DescriptorError::Allocate)?.first().copied())
             .ok_or(DescriptorError::NoSet)?;
         Ok(DescriptorSet {
             handle,
-            pool: self.clone(),
+            pool: Arc::clone(&self.handle),
             resources: BTreeMap::new(),
         })
     }
 
-    fn with_pool<T>(&self, use_pool: impl FnOnce(vk::DescriptorPool) -> T) -> T {
-        let pool = lock_ignoring_poison(&self.handle);
-        use_pool(*pool)
+    pub fn reset(&mut self) -> Result<(), DescriptorError> {
+        let Some(pool) = Arc::get_mut(&mut self.handle) else {
+            return Err(DescriptorError::PoolInUse);
+        };
+        // SAFETY: ash 0.38 offers vkResetDescriptorPool only as an unsafe function. The pool belongs to the live
+        // device. `&mut self` provides external synchronization on the pool, and `Arc::get_mut` guarantees that
+        // every `DescriptorSet` allocated from this pool has already dropped (including every pending submission that
+        // bound one).
+        unsafe {
+            pool.layout
+                .device
+                .ash()
+                .reset_descriptor_pool(pool.raw, vk::DescriptorPoolResetFlags::empty())
+        }
+        .map_err(DescriptorError::ResetPool)
     }
-}
 
-impl Drop for DescriptorPool {
-    fn drop(&mut self) {
-        let pool = *self
-            .handle
-            .get_mut()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        // SAFETY: ash 0.38 offers vkDestroyDescriptorPool only as an unsafe function. The pool belongs to the device.
-        // Every set allocated from the pool has an `Arc` of it, so no set is left when it drops.
-        unsafe { (self.layout.device.ash()).destroy_descriptor_pool(pool, None) };
+    #[must_use]
+    pub fn handle(&self) -> vk::DescriptorPool {
+        self.handle.raw
     }
 }
 
@@ -358,29 +385,16 @@ impl DescriptorSet {
     }
 }
 
-impl Drop for DescriptorSet {
-    fn drop(&mut self) {
-        let freed = self.pool.with_pool(|pool| {
-            // SAFETY: ash 0.38 offers vkFreeDescriptorSets only as an unsafe function. The set was allocated from this
-            // pool, which was created with FREE_DESCRIPTOR_SET. Recordings that bind the set have an `Arc` of it until
-            // their submissions complete, so no pending command uses it. The lock around the pool blocks every other
-            // allocation and free from it.
-            unsafe { (self.pool.layout.device.ash()).free_descriptor_sets(pool, &[self.handle]) }
-        });
-        if let Err(error) = freed {
-            log::error!("cannot free a descriptor set: {error}");
-        }
-    }
-}
-
 impl NamesNextStep for DescriptorError {
     fn next_step(&self) -> NextStep {
         match self {
-            Self::CreateLayout(result) | Self::CreatePool(result) | Self::Allocate(result) => {
-                next_step_after(*result)
-            }
+            Self::CreateLayout(result)
+            | Self::CreatePool(result)
+            | Self::ResetPool(result)
+            | Self::Allocate(result) => next_step_after(*result),
             Self::NoSet => NextStep::UpdateGraphicsDriver,
-            Self::DuplicateBinding(_)
+            Self::PoolInUse
+            | Self::DuplicateBinding(_)
             | Self::Binding { .. }
             | Self::StorageRange { .. }
             | Self::Conversion(_)

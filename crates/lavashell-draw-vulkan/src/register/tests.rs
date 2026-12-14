@@ -129,8 +129,7 @@ fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_r
         .clone();
 
     let mut second = start_backend(&registered, &second_offered, &device)?;
-    let second_cache = Arc::clone(second.pipelines().cache());
-    assert_eq!(second_cache.pipelines_built(), 0);
+    assert_eq!(second.pipelines().pipelines_built(), 0);
     assert!(!second.pipelines().is_built(rects_key));
     assert!(!second.pipelines().is_built(clipped_key));
 
@@ -144,7 +143,7 @@ fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_r
     assert!(frame_one.submitted_until_finished.is_some());
     assert!(second.pipelines().is_built(rects_key));
     assert!(!second.pipelines().is_built(clipped_key));
-    let built_after_frame_one = second_cache.pipelines_built();
+    let built_after_frame_one = second.pipelines().pipelines_built();
 
     while !second.pipelines().is_built(clipped_key) {
         let drawn = second.draw_frame(
@@ -155,8 +154,11 @@ fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_r
         )?;
         assert!(drawn.submitted_until_finished.is_some());
     }
-    assert_eq!(second_cache.pipelines_built(), built_after_frame_one + 1);
-    let built_before_clipped = second_cache.pipelines_built();
+    assert_eq!(
+        second.pipelines().pipelines_built(),
+        built_after_frame_one + 1
+    );
+    let built_before_clipped = second.pipelines().pipelines_built();
 
     let frame_clipped = second.draw_frame(
         &mut second_target,
@@ -166,7 +168,7 @@ fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_r
     )?;
     assert!(frame_clipped.submitted_until_finished.is_some());
     second.retire_surface(second_target.key());
-    assert_eq!(second_cache.pipelines_built(), built_before_clipped);
+    assert_eq!(second.pipelines().pipelines_built(), built_before_clipped);
     assert_eq!(second_recorded.take(), None);
     Ok(())
 }

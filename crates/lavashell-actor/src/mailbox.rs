@@ -176,7 +176,11 @@ where
         convert: impl Fn(U) -> T + Send + Sync + 'static,
     ) -> Outlet<U> {
         let sender = self.clone();
-        Outlet::new(move |item| sender.deliver(convert(item)))
+        let shared = Arc::clone(&self.shared);
+        Outlet::with_open(
+            move |item| sender.deliver(convert(item)),
+            move || shared.lock().is_ok_and(|state| state.receiving),
+        )
     }
 }
 

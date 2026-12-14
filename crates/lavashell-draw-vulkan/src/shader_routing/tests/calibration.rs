@@ -6,8 +6,7 @@ fn every_menu_partition_draws_the_working_pixels_the_full_group_draws()
 -> Result<(), DeviceTestFailure> {
     let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
-    let mut backend =
-        VulkanDrawBackend::probing(Pipelines::new(&cache, &ProgramLayer::default())?)?;
+    let mut backend = VulkanDrawBackend::probing(Pipelines::new(cache, &ProgramLayer::default())?)?;
     let plan = every_class_scene()?;
     let mut reader = Reader::new(&device)?;
     let mut target = readable_working_target(&device, &mut queue, &mut reader)?;
@@ -31,8 +30,7 @@ fn axis_rrect_band_and_cutout_draw_identical_working_pixels_under_full_and_speci
 -> Result<(), DeviceTestFailure> {
     let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
-    let mut backend =
-        VulkanDrawBackend::probing(Pipelines::new(&cache, &ProgramLayer::default())?)?;
+    let mut backend = VulkanDrawBackend::probing(Pipelines::new(cache, &ProgramLayer::default())?)?;
     let mut session = FrameSession::default();
     let mut draft = session.begin(PixelExtent::new(SIDE, SIDE)?);
     draft.clear(WorkingColor::from_srgb_u8(20, 24, 32, 255));
@@ -166,8 +164,7 @@ fn a_cheaper_partition_found_by_an_evaluation_is_prebuilt_by_the_worker_into_the
     for _ in 1..FRAMES_BETWEEN_EVALUATIONS {
         drawn(&mut stored.backend, &mut stored.queue, &plan)?;
     }
-    let renderer_cache = Arc::clone(stored.backend.resources.pipelines.cache());
-    let built_by_the_renderer = renderer_cache.pipelines_built();
+    let built_by_the_renderer = stored.backend.resources.pipelines.pipelines_built();
     let Some(CalibrationState::Calibrated {
         pending_switch: Some(pending),
         ..
@@ -192,7 +189,7 @@ fn a_cheaper_partition_found_by_an_evaluation_is_prebuilt_by_the_worker_into_the
         full
     );
     assert!(
-        renderer_cache.pipelines_built()
+        stored.backend.resources.pipelines.pipelines_built()
             >= built_by_the_renderer + u64::try_from(expected_keys.len())?
     );
     let routed = Arc::clone(&stored.backend.resources.routing.partition);

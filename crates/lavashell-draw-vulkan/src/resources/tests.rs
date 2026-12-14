@@ -36,16 +36,17 @@ fn a_reservation_allocates_exactly_the_sets_it_reserved_from_a_pool_kept_until_m
         "{beyond:?}"
     );
     drop(allocated);
-    let capacity = |pool: &SetPool| pool.pool.as_ref().map(|(_, capacity)| capacity.get());
+    pool.reset()?;
+    let capacity = |pool: &SetPool| pool.pool.as_ref().map(|sized| sized.capacity.get());
     assert_eq!(capacity(&pool), Some(4));
-    let kept = pool.pool.as_ref().map(|(kept, _)| Arc::clone(kept));
+    let kept = pool.pool.as_ref().map(|sized| sized.pool.handle());
     let within_capacity = pool.reserve(4)?;
     assert!(
         (within_capacity.unallocated.as_ref())
-            .zip(kept.as_ref())
-            .is_some_and(|((pool, _), kept)| Arc::ptr_eq(pool, kept))
+            .zip(kept)
+            .is_some_and(|((pool, _), kept)| pool.handle() == kept)
     );
-    drop(pool.reserve(5)?);
+    assert!(pool.reserve(5)?.unallocated.is_some());
     assert_eq!(capacity(&pool), Some(8));
     Ok(())
 }

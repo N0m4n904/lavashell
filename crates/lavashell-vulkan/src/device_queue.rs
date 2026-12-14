@@ -1,18 +1,22 @@
 // SPDX-License-Identifier: GPL-3.0-only
 pub(crate) mod retirement;
 
+use crate::commands::Settled;
 use crate::fd::exported_fd;
 use crate::sync::{Fence, SyncFdSemaphore};
 use crate::{
-    Commands, Device, Error, GpuTimer, Semaphore, SpanTime, Status, Submission, Submitted,
-    SyncFdSignal,
+    Commands, Device, Error, GpuTimer, ImageState, ResidentImage, Semaphore, SpanTime, Status,
+    Submission, Submitted, SyncFdSignal,
 };
 use ash::vk;
+use lavashell_ids::UniqueId;
 use retirement::{
-    Cleanup, CloseOutcome, RetirementReceiver, RetirementWork, Retiring, wait_fences,
+    Cleanup, CloseOutcome, QueueUpdate, RetirementReceiver, RetirementWork, Retiring,
+    UpdateReceiver, wait_fences,
 };
 use std::any::Any;
-use std::collections::VecDeque;
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
 
@@ -28,10 +32,15 @@ pub struct DeviceQueue {
     lost: bool,
     retired: bool,
     retirements_rx: RetirementReceiver,
+    updates_rx: UpdateReceiver,
     pending: VecDeque<Retiring>,
     unsubmitted_semaphores: VecDeque<PendingSemaphore>,
     until_idle: Vec<Box<dyn Any + Send>>,
     rejected_present_fences: Vec<Fence>,
+    held_buffers: HashMap<UniqueId, usize>,
+    residents: HashMap<UniqueId, ImageState>,
+    claims: HashMap<UniqueId, usize>,
+    retired_swapchains: HashSet<UniqueId>,
 }
 
 impl DeviceQueue {
@@ -39,6 +48,7 @@ impl DeviceQueue {
         device: Arc<Device>,
         raw: vk::Queue,
         retirements_rx: RetirementReceiver,
+        updates_rx: UpdateReceiver,
     ) -> Self {
         Self {
             device,
@@ -46,10 +56,15 @@ impl DeviceQueue {
             lost: false,
             retired: false,
             retirements_rx,
+            updates_rx,
             pending: VecDeque::new(),
             unsubmitted_semaphores: VecDeque::new(),
             until_idle: Vec::new(),
             rejected_present_fences: Vec::new(),
+            held_buffers: HashMap::new(),
+            residents: HashMap::new(),
+            claims: HashMap::new(),
+            retired_swapchains: HashSet::new(),
         }
     }
 
@@ -190,6 +205,7 @@ impl DeviceQueue {
     }
 
     pub fn poll_retired(&mut self) {
+        self.apply_updates();
         self.intake_retirements();
         if self.lost {
             self.discard_all_on_device_loss();
@@ -241,10 +257,12 @@ impl DeviceQueue {
             drop(entry.payload);
             drop(entry.fences);
         }
+        self.apply_updates();
         self.poll_rejected_present_fences();
     }
 
     pub fn wait_until_idle(&mut self) -> Result<(), Error> {
+        self.apply_updates();
         self.intake_retirements();
         if self.lost {
             self.discard_all_on_device_loss();
@@ -263,6 +281,7 @@ impl DeviceQueue {
         }
         self.until_idle.clear();
         self.drain_pending_waiting()?;
+        self.apply_updates();
         self.poll_rejected_present_fences();
         match semaphore_error {
             Some(error) => Err(error),
@@ -271,6 +290,7 @@ impl DeviceQueue {
     }
 
     pub fn drain_retired(&mut self) -> Result<(), Error> {
+        self.apply_updates();
         self.intake_retirements();
         if self.lost {
             self.discard_all_on_device_loss();
@@ -292,6 +312,7 @@ impl DeviceQueue {
             self.until_idle.clear();
         }
         self.drain_pending_waiting()?;
+        self.apply_updates();
         self.poll_rejected_present_fences();
         match semaphore_error {
             Some(error) => Err(error),
@@ -343,6 +364,111 @@ impl DeviceQueue {
         } else {
             self.rejected_present_fences.push(fence);
         }
+    }
+
+    pub(crate) fn apply_updates(&mut self) {
+        let mut arrived = Vec::new();
+        self.updates_rx.drain(&mut arrived);
+        for update in arrived {
+            self.apply_update(update);
+        }
+    }
+
+    fn apply_update(&mut self, update: QueueUpdate) {
+        match update {
+            QueueUpdate::ReleaseBuffers(buffers) => self.release_buffers(&buffers),
+            QueueUpdate::ClaimRenderTarget(image) => {
+                *self.claims.entry(image).or_insert(0) += 1;
+            }
+            QueueUpdate::ReleaseRenderTargetClaim(image) => {
+                if let Entry::Occupied(mut entry) = self.claims.entry(image) {
+                    if *entry.get() <= 1 {
+                        drop(entry.remove_entry());
+                    } else {
+                        *entry.get_mut() -= 1;
+                    }
+                }
+            }
+            QueueUpdate::DropResident(resident) => {
+                drop(self.residents.remove_entry(&resident));
+            }
+            QueueUpdate::RetireSwapchain(swapchain) => {
+                self.retired_swapchains.extend([swapchain]);
+            }
+            QueueUpdate::ForgetSwapchain(swapchain) => {
+                drop(self.retired_swapchains.take(&swapchain));
+            }
+        }
+    }
+
+    pub(crate) fn retire_swapchain(&mut self, swapchain: &UniqueId) -> bool {
+        self.apply_updates();
+        self.retired_swapchains.insert(swapchain.clone())
+    }
+
+    pub(crate) fn is_swapchain_retired(&mut self, swapchain: &UniqueId) -> bool {
+        self.apply_updates();
+        self.retired_swapchains.contains(swapchain)
+    }
+
+    pub(crate) fn hold_buffers(&mut self, buffers: &[UniqueId]) {
+        for buffer in buffers {
+            *self.held_buffers.entry(buffer.clone()).or_insert(0) += 1;
+        }
+    }
+
+    pub(crate) fn release_buffers(&mut self, buffers: &[UniqueId]) {
+        for buffer in buffers {
+            if let Entry::Occupied(mut entry) = self.held_buffers.entry(buffer.clone()) {
+                if *entry.get() <= 1 {
+                    drop(entry.remove_entry());
+                } else {
+                    *entry.get_mut() -= 1;
+                }
+            }
+        }
+    }
+
+    pub(crate) fn holds_buffer(&self, buffer: &UniqueId) -> bool {
+        self.held_buffers
+            .get(buffer)
+            .is_some_and(|&holds| holds > 0)
+    }
+
+    pub(crate) fn resident_state(&self, resident: &ResidentImage) -> ImageState {
+        self.residents
+            .get(resident.id())
+            .copied()
+            .unwrap_or_else(|| resident.initial_state())
+    }
+
+    pub(crate) fn validate_residents(&self, settles: &[Settled]) -> Result<(), Error> {
+        for settled in settles {
+            let found = self
+                .residents
+                .get(settled.id())
+                .copied()
+                .unwrap_or_else(|| settled.initial_state());
+            if found != settled.assumed() {
+                return Err(Error::ResidentMoved {
+                    assumed: settled.assumed(),
+                    found,
+                });
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn apply_residents(&mut self, settles: &[Settled]) {
+        self.residents.extend(
+            settles
+                .iter()
+                .map(|settled| (settled.id().clone(), settled.state())),
+        );
+    }
+
+    pub(crate) fn render_target_claims(&self, image: &UniqueId) -> usize {
+        self.claims.get(image).copied().unwrap_or(0)
     }
 
     fn intake_retirements(&mut self) {
@@ -534,6 +660,7 @@ impl DeviceQueue {
     }
 
     fn discard_all_on_device_loss(&mut self) {
+        self.held_buffers.clear();
         self.until_idle.clear();
         for pending in self.unsubmitted_semaphores.drain(..) {
             drop(pending.on_complete);
@@ -682,6 +809,7 @@ impl DeviceQueue {
         } else {
             self.leak_uncompleted();
         }
+        self.updates_rx.close();
     }
 }
 

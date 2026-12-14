@@ -234,7 +234,8 @@ impl ForeignImporter {
         let mut recording =
             (commands.and_then(Commands::record)).map_err(Error::HandBackForeign)?;
         for import in imports {
-            (recording.hand_back_to_foreign(&import.resident)).map_err(Error::HandBackForeign)?;
+            (recording.hand_back_to_foreign(queue, &import.resident))
+                .map_err(Error::HandBackForeign)?;
         }
         let (submitted, fence) = (recording.finish())
             .and_then(|recorded| recorded.submit_signaling_sync_fd(queue))

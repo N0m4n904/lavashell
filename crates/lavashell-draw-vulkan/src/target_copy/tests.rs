@@ -21,7 +21,7 @@ use lavashell_test_vulkan_readback::{
 };
 use lavashell_vulkan::{
     Commands, CopyExtent, CopyRegion, Device, DeviceQueue, Features, HeldImage, PipelineCache,
-    Recording,
+    Recording, Sampler,
 };
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -97,24 +97,41 @@ fn expected(copied: &PixelRange) -> Result<Vec<[u16; 4]>, DeviceTestFailure> {
 
 fn copy_pipelines(device: &Arc<Device>) -> Result<Pipelines, DeviceTestFailure> {
     let mut pipelines =
-        Pipelines::new(&PipelineCache::new(device, None)?, &ProgramLayer::default())?;
+        Pipelines::new(PipelineCache::new(device, None)?, &ProgramLayer::default())?;
     pipelines.prepare([PipelineKey::Copy(TargetFormat::Rgba16F)])?;
     Ok(pipelines)
 }
 
-fn one_copy_source_set(pipelines: &Pipelines) -> Result<FrameTextureSets, DeviceTestFailure> {
-    let sets = &pipelines.shapes().sets;
-    let reserved = ReservedTextureSets {
-        textures: SetPool::new(Arc::clone(&sets.textures)).reserve(0)?,
-        single_image: SetPool::new(Arc::clone(&sets.single_image)).reserve(1)?,
-        external: HashMap::new(),
-    };
-    let blank = BlankTexture::new(pipelines.device())?;
-    Ok(FrameTextureSets::new(
-        Arc::clone(blank.view()),
-        Arc::clone(&pipelines.shapes().linear_sampler),
-        reserved,
-    ))
+struct CopyPools {
+    textures: SetPool,
+    single_image: SetPool,
+    blank: BlankTexture,
+    linear_sampler: Arc<Sampler>,
+}
+
+impl CopyPools {
+    fn new(pipelines: &Pipelines) -> Result<Self, DeviceTestFailure> {
+        let sets = &pipelines.shapes().sets;
+        Ok(Self {
+            textures: SetPool::new(Arc::clone(&sets.textures)),
+            single_image: SetPool::new(Arc::clone(&sets.single_image)),
+            blank: BlankTexture::new(pipelines.device())?,
+            linear_sampler: Arc::clone(&pipelines.shapes().linear_sampler),
+        })
+    }
+
+    fn one_copy_source_set(&mut self) -> Result<FrameTextureSets<'_>, DeviceTestFailure> {
+        let reserved = ReservedTextureSets {
+            textures: self.textures.reserve(0)?,
+            single_image: self.single_image.reserve(1)?,
+            external: HashMap::new(),
+        };
+        Ok(FrameTextureSets::new(
+            Arc::clone(self.blank.view()),
+            Arc::clone(&self.linear_sampler),
+            reserved,
+        ))
+    }
 }
 
 const READABLE_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
@@ -148,6 +165,7 @@ struct HeldTarget {
 
 fn held_target(
     device: &Arc<Device>,
+    queue: &mut DeviceQueue,
     reader: &mut Reader,
     recording: &mut Recording,
     pipelines: &Pipelines,
@@ -161,7 +179,7 @@ fn held_target(
         usage: READABLE_USAGE,
         contents: ImageContents::Discarded,
     };
-    let (readable, held) = reader.held_image(device, recording, &request, RESTING)?;
+    let (readable, held) = reader.held_image(device, queue, recording, &request, RESTING)?;
     let target = TargetImage::of(&pipelines.shapes().working, held.resident().image())?;
     Ok((readable, HeldTarget { held, target }))
 }
@@ -175,17 +193,22 @@ fn copied_texels(
     let mut reader = Reader::new(device)?;
     let mut recording = Commands::new(device)?.record()?;
     let (_source_never_read, source) =
-        held_target(device, &mut reader, &mut recording, &pipelines)?;
-    let (mut readable, destination) = held_target(device, &mut reader, &mut recording, &pipelines)?;
+        held_target(device, queue, &mut reader, &mut recording, &pipelines)?;
+    let (mut readable, destination) =
+        held_target(device, queue, &mut reader, &mut recording, &pipelines)?;
     for (target, filled) in [
         (&source, Filled::Source),
         (&destination, Filled::Destination),
     ] {
-        let (staged, _growth) =
-            GrowingBuffer::staging().upload(device, bytemuck::cast_slice(&texels(filled)?))?;
+        let (staged, _growth) = GrowingBuffer::staging().upload(
+            device,
+            queue,
+            bytemuck::cast_slice(&texels(filled)?),
+        )?;
         recording.copy_buffer_to_image(&staged, &target.held, whole_region()?)?;
     }
-    let mut sets = one_copy_source_set(&pipelines)?;
+    let mut pools = CopyPools::new(&pipelines)?;
+    let mut sets = pools.one_copy_source_set()?;
     let mut copy = CopyPass {
         pipeline: pipelines.pipeline(PipelineKey::Copy(TargetFormat::Rgba16F))?,
         sets: &mut sets,
@@ -244,15 +267,16 @@ fn a_copy_from_a_source_smaller_than_its_rectangle_fails_and_leaves_the_recordin
     let pipelines = copy_pipelines(&device)?;
     let source = target(&device, &pipelines, 32, 32)?;
     let destination = target(&device, &pipelines, WIDTH, HEIGHT)?;
-    let mut sets = one_copy_source_set(&pipelines)?;
+    let mut pools = CopyPools::new(&pipelines)?;
+    let mut sets = pools.one_copy_source_set()?;
     let mut copy = CopyPass {
         pipeline: pipelines.pipeline(PipelineKey::Copy(TargetFormat::Rgba16F))?,
         sets: &mut sets,
     };
     let area = rect_of(&copied())?;
     let mut recording = Commands::new(&device)?.record()?;
-    recording.track_resident(source.resident())?;
-    recording.track_resident(destination.resident())?;
+    recording.track_resident(&queue, source.resident())?;
+    recording.track_resident(&queue, destination.resident())?;
     let copied = copy.record(
         &mut recording,
         DrawTarget::Image(source.target()),

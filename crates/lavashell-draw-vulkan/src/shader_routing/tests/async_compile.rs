@@ -111,7 +111,7 @@ fn unbuilt_specialized_pipeline_builds_directly_without_superset_and_falls_back_
 -> Result<(), DeviceTestFailure> {
     let (device, mut queue) = open_test_device_and_queue()?;
     let mut reference = VulkanDrawBackend::probing(Pipelines::new(
-        &PipelineCache::new(&device, None)?,
+        PipelineCache::new(&device, None)?,
         &ProgramLayer::default(),
     )?)?;
     reference.route_by(Arc::new(Partition::full()));
@@ -121,7 +121,6 @@ fn unbuilt_specialized_pipeline_builds_directly_without_superset_and_falls_back_
     let expected_clipped = working(&mut reference, &mut queue, &clipped_plan)?;
 
     let mut backend = without_a_stored_calibration(&device, ShaderProbes::Allowed)?;
-    let renderer_cache = Arc::clone(backend.resources.pipelines.cache());
     let full_key = shape_key(ShaderGroup::full(), TargetFormat::Rgba16F);
     let rects_key = shape_key(MenuGroup::Rects.group(), TargetFormat::Rgba16F);
     let clipped_key = shape_key(MenuGroup::Clipped.group(), TargetFormat::Rgba16F);
@@ -141,7 +140,7 @@ fn unbuilt_specialized_pipeline_builds_directly_without_superset_and_falls_back_
             .as_ref()
             .is_some_and(|compiler| !compiler.has_in_flight())
     );
-    let built_before_rects = renderer_cache.pipelines_built();
+    let built_before_rects = backend.resources.pipelines.pipelines_built();
 
     assert_eq!(
         working(&mut backend, &mut queue, &rect_plan)?,
@@ -163,7 +162,10 @@ fn unbuilt_specialized_pipeline_builds_directly_without_superset_and_falls_back_
     })?;
     assert!(backend.resources.pipelines.is_built(rects_key));
     assert!(!backend.resources.pipelines.is_built(full_key));
-    assert_eq!(renderer_cache.pipelines_built(), built_before_rects + 1);
+    assert_eq!(
+        backend.resources.pipelines.pipelines_built(),
+        built_before_rects + 1
+    );
     assert!(
         backend
             .resources
@@ -189,7 +191,7 @@ fn srgb_direct_target_builds_specialized_directly_and_falls_back_to_built_supers
     let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
     let mut backend =
-        VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
+        VulkanDrawBackend::with_stores(cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_srgb_render_target(&device, &mut queue)?;
     let rect_plan = rect_scene()?;
     let clipped_plan = clipped_scene()?;
@@ -209,7 +211,7 @@ fn srgb_direct_target_builds_specialized_directly_and_falls_back_to_built_supers
             .as_ref()
             .is_some_and(|compiler| !compiler.has_in_flight())
     );
-    let built_before_rects = cache.pipelines_built();
+    let built_before_rects = backend.resources.pipelines.pipelines_built();
 
     awaited(&mut backend, &mut queue, &mut target, &rect_plan)?;
     assert!(!backend.resources.pipelines.is_built(rects_srgb));
@@ -229,7 +231,10 @@ fn srgb_direct_target_builds_specialized_directly_and_falls_back_to_built_supers
     backend.retire_surface(target.key());
     assert!(backend.resources.pipelines.is_built(rects_srgb));
     assert!(!backend.resources.pipelines.is_built(full_srgb));
-    assert_eq!(cache.pipelines_built(), built_before_rects + 1);
+    assert_eq!(
+        backend.resources.pipelines.pipelines_built(),
+        built_before_rects + 1
+    );
     assert!(
         backend
             .resources
@@ -254,7 +259,7 @@ fn forbidden_probes_and_new_backend_compile_asynchronously_without_probing()
     let backends = [
         without_a_stored_calibration(&device, ShaderProbes::Forbidden)?,
         VulkanDrawBackend::with_stores(
-            &PipelineCache::new(&device, None)?,
+            PipelineCache::new(&device, None)?,
             &ProgramLayer::default(),
             BackendStores::default(),
         )?,
@@ -262,7 +267,6 @@ fn forbidden_probes_and_new_backend_compile_asynchronously_without_probing()
     for mut backend in backends {
         assert!(backend.resources.routing.compiles_asynchronously());
         assert!(calibration_of(&mut backend).is_none());
-        let renderer_cache = Arc::clone(backend.resources.pipelines.cache());
 
         let clipped_frame = working(&mut backend, &mut queue, &clipped_plan)?;
         assert!(backend.resources.pipelines.is_built(clipped_key));
@@ -278,7 +282,7 @@ fn forbidden_probes_and_new_backend_compile_asynchronously_without_probing()
         );
         assert!(calibration_of(&mut backend).is_none());
 
-        let built_before_rects = renderer_cache.pipelines_built();
+        let built_before_rects = backend.resources.pipelines.pipelines_built();
         let rect_fallback = working(&mut backend, &mut queue, &rect_plan)?;
         assert!(!backend.resources.pipelines.is_built(rects_key));
         assert!(!backend.resources.pipelines.is_built(full_key));
@@ -296,7 +300,10 @@ fn forbidden_probes_and_new_backend_compile_asynchronously_without_probing()
         );
         assert!(backend.resources.pipelines.is_built(rects_key));
         assert!(!backend.resources.pipelines.is_built(full_key));
-        assert_eq!(renderer_cache.pipelines_built(), built_before_rects + 1);
+        assert_eq!(
+            backend.resources.pipelines.pipelines_built(),
+            built_before_rects + 1
+        );
         assert!(calibration_of(&mut backend).is_none());
     }
     Ok(())
@@ -307,8 +314,7 @@ fn probing_backend_uses_fixed_routing_and_builds_specialized_pipelines_synchrono
 -> Result<(), DeviceTestFailure> {
     let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
-    let mut backend =
-        VulkanDrawBackend::probing(Pipelines::new(&cache, &ProgramLayer::default())?)?;
+    let mut backend = VulkanDrawBackend::probing(Pipelines::new(cache, &ProgramLayer::default())?)?;
     assert!(!backend.resources.routing.compiles_asynchronously());
     assert!(backend.resources.routing.compiler.is_none());
 

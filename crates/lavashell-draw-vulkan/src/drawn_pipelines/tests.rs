@@ -355,7 +355,7 @@ fn store_filters_stale_partition_keys_skips_built_prebuilds_and_publishes_on_cha
 -> Result<(), ManifestTestFailure> {
     let device = open_test_device()?;
     let cache = PipelineCache::new(&device, None)?;
-    let mut pipelines = Pipelines::new(&cache, &ProgramLayer::default())?;
+    let mut pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
     let identity = DeviceRecordKey::of(&device.physical_device().properties());
     let rects = PersistablePipelineKey::Draw(
         Brushing::Shape,

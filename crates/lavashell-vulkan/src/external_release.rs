@@ -113,7 +113,7 @@ impl HeldImage {
         queue: &mut DeviceQueue,
         mut recording: Recording,
     ) -> Result<Submitted, Error> {
-        self.leave_released(&mut recording)?;
+        self.leave_released(queue, &mut recording)?;
         recording.finish()?.submit(queue)
     }
 
@@ -123,17 +123,17 @@ impl HeldImage {
         mut recording: Recording,
         color_space: vk::ColorSpaceKHR,
     ) -> Result<(Submitted, RenderTarget), Error> {
-        self.leave_released(&mut recording)?;
+        self.leave_released(queue, &mut recording)?;
         let recorded = recording.finish()?;
         let image = self.resident.image();
         recorded.submit_as_new_render_target(queue, image, RELEASED, color_space, Some(self.lent))
     }
 
-    fn leave_released(&self, recording: &mut Recording) -> Result<(), Error> {
+    fn leave_released(&self, queue: &DeviceQueue, recording: &mut Recording) -> Result<(), Error> {
         if Arc::strong_count(&self.resident) > 1 {
             return Err(Error::HeldImageBound);
         }
-        recording.leave_resident_in(&self.resident, RELEASED)
+        recording.leave_resident_in(queue, &self.resident, RELEASED)
     }
 }
 
@@ -149,7 +149,7 @@ impl Recording {
         }
         let resting = ImageState::new(resting, QueueFamily::Device);
         let resident = ResidentImage::found_in(Arc::clone(&image.image), resting, RELEASED);
-        self.track_resident(&resident)?;
+        self.track_new_resident(&resident)?;
         self.transition(&image.image, resting)?;
         Ok(HeldImage {
             lent,

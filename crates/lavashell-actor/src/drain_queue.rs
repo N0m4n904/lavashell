@@ -67,11 +67,21 @@ impl<T, C: Copy> DrainReceiver<T, C> {
         state.closed = Some(closed);
         remaining.extend(state.items.drain(..));
     }
+
+    pub fn close_and_clear(&self, closed: C) {
+        let dropped = {
+            let mut state = lock_ignoring_poison(&self.state);
+            state.closed = Some(closed);
+            std::mem::take(&mut state.items)
+        };
+        drop(dropped);
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::{DrainReceiver, DrainSender, drain_queue};
+    use std::cell::Cell;
 
     fn require_send_sync<T: Send + Sync>() {}
     fn require_send<T: Send>() {}
@@ -98,5 +108,43 @@ mod tests {
         receiver.close(true, &mut remaining);
         assert_eq!(remaining, vec![3]);
         assert_eq!(cloned.send(4), Err((4, true)));
+
+        let (sender, receiver) = drain_queue::<u32, bool>();
+        assert_eq!(sender.send(5), Ok(()));
+        receiver.close_and_clear(true);
+        assert_eq!(sender.send(6), Err((6, true)));
+    }
+
+    #[test]
+    fn close_and_clear_drops_items_after_releasing_its_lock() {
+        struct SendOnDrop<'a> {
+            sender: Option<DrainSender<Self, bool>>,
+            observed_closed: &'a Cell<Option<bool>>,
+        }
+
+        impl Drop for SendOnDrop<'_> {
+            fn drop(&mut self) {
+                if let Some(sender) = self.sender.take() {
+                    let follow_up = Self {
+                        sender: None,
+                        observed_closed: self.observed_closed,
+                    };
+                    if let Err((unsent, closed)) = sender.send(follow_up) {
+                        drop(unsent);
+                        self.observed_closed.set(Some(closed));
+                    }
+                }
+            }
+        }
+
+        let observed_closed = Cell::new(None);
+        let (sender, receiver) = drain_queue::<SendOnDrop<'_>, bool>();
+        let sent = sender.send(SendOnDrop {
+            sender: Some(sender.clone()),
+            observed_closed: &observed_closed,
+        });
+        assert!(sent.is_ok());
+        receiver.close_and_clear(true);
+        assert_eq!(observed_closed.get(), Some(true));
     }
 }

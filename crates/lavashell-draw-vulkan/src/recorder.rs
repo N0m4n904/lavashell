@@ -46,7 +46,7 @@ pub(crate) enum SampledView<'frame> {
 pub(crate) struct Recorder<'frame> {
     pub(crate) recording: &'frame mut Recording,
     pub(crate) pipelines: &'frame Pipelines,
-    pub(crate) bindings: FrameBindings,
+    pub(crate) bindings: FrameBindings<'frame>,
     pub(crate) images: &'frame SurfaceImages,
     pub(crate) uploaded: &'frame FrameImages,
     pub(crate) externals: &'frame FrameExternals,

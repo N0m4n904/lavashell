@@ -25,7 +25,7 @@ fn a_fade_inside_a_discarded_scope_reads_through_to_the_scratch_target_the_scope
 -> Result<(), DeviceTestFailure> {
     let (device, mut queue) = open_test_device_and_queue()?;
     let mut backend = VulkanDrawBackend::with_stores(
-        &PipelineCache::new(&device, None)?,
+        PipelineCache::new(&device, None)?,
         &ProgramLayer::default(),
         BackendStores::default(),
     )?;

@@ -1,36 +1,48 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::Recording;
-use crate::{Device, Error, Image, ImageDescription, ImageState, QueueFamily};
+use crate::device_queue::retirement::QueueUpdate;
+use crate::{Device, DeviceQueue, Error, Image, ImageDescription, ImageState, QueueFamily};
 use ash::vk;
-use lavashell_actor::lock_ignoring_poison;
-use std::sync::{Arc, Mutex, MutexGuard};
+use lavashell_ids::UniqueId;
+use std::sync::Arc;
 
 pub(crate) const FOREIGN: ImageState =
     ImageState::new(vk::ImageLayout::GENERAL, QueueFamily::Foreign);
 const UNWRITTEN: ImageState = ImageState::new(vk::ImageLayout::UNDEFINED, QueueFamily::Device);
 
+struct ResidentToken {
+    id: UniqueId,
+    device: Arc<Device>,
+}
+
+impl Drop for ResidentToken {
+    fn drop(&mut self) {
+        self.device
+            .send_update(QueueUpdate::DropResident(self.id.clone()));
+    }
+}
+
 pub struct ResidentImage {
+    token: Arc<ResidentToken>,
     image: Arc<Image>,
     resting: ImageState,
-    found_in: Arc<Mutex<ImageState>>,
+    initial: ImageState,
     cleared_to: Option<vk::ClearColorValue>,
 }
 
 pub(super) struct TrackedResident {
     image: Arc<Image>,
-    found_in: Arc<Mutex<ImageState>>,
+    token: Arc<ResidentToken>,
+    initial: ImageState,
     assumed: ImageState,
     leaves_in: ImageState,
 }
 
-pub(super) struct Settled {
-    found_in: Arc<Mutex<ImageState>>,
+pub(crate) struct Settled {
+    token: Arc<ResidentToken>,
+    initial: ImageState,
     assumed: ImageState,
     state: ImageState,
-}
-
-pub(super) struct LockedSettles<'settles> {
-    found: Vec<(MutexGuard<'settles, ImageState>, ImageState)>,
 }
 
 impl ResidentImage {
@@ -66,87 +78,111 @@ impl ResidentImage {
     }
 
     pub(crate) fn found_in(image: Arc<Image>, resting: ImageState, found: ImageState) -> Self {
+        let device = Arc::clone(image.device());
         Self {
+            token: Arc::new(ResidentToken {
+                id: UniqueId::new(),
+                device,
+            }),
             image,
             resting,
-            found_in: Arc::new(Mutex::new(found)),
+            initial: found,
             cleared_to: None,
         }
+    }
+
+    pub(crate) fn id(&self) -> &UniqueId {
+        &self.token.id
+    }
+
+    pub(crate) const fn initial_state(&self) -> ImageState {
+        self.initial
     }
 
     #[must_use]
     pub fn image(&self) -> &Arc<Image> {
         &self.image
     }
-
-    fn found_state(&self) -> ImageState {
-        *lock_ignoring_poison(&self.found_in)
-    }
 }
 
 impl Settled {
-    pub(super) fn lock_all(settles: &[Self]) -> Result<LockedSettles<'_>, Error> {
-        let mut ordered: Vec<&Self> = settles.iter().collect();
-        ordered.sort_by_key(|settled| Arc::as_ptr(&settled.found_in));
-        let found = (ordered.into_iter())
-            .map(|settled| {
-                let found = lock_ignoring_poison(&settled.found_in);
-                if *found == settled.assumed {
-                    Ok((found, settled.state))
-                } else {
-                    Err(Error::ResidentMoved {
-                        assumed: settled.assumed,
-                        found: *found,
-                    })
-                }
-            })
-            .collect::<Result<_, _>>()?;
-        Ok(LockedSettles { found })
+    pub(crate) fn id(&self) -> &UniqueId {
+        &self.token.id
     }
-}
 
-impl LockedSettles<'_> {
-    pub(super) fn apply(self) {
-        for (mut found, state) in self.found {
-            *found = state;
-        }
+    pub(crate) const fn initial_state(&self) -> ImageState {
+        self.initial
+    }
+
+    pub(crate) const fn assumed(&self) -> ImageState {
+        self.assumed
+    }
+
+    pub(crate) const fn state(&self) -> ImageState {
+        self.state
     }
 }
 
 impl Recording {
-    pub fn track_resident(&mut self, resident: &ResidentImage) -> Result<(), Error> {
+    pub fn track_resident(
+        &mut self,
+        queue: &DeviceQueue,
+        resident: &ResidentImage,
+    ) -> Result<(), Error> {
+        self.commands.device().require_same_device(queue.device())?;
         let key = resident.image.handle();
         if !self.residents.contains_key(&key) {
-            let tracked = self.start_tracking(resident)?;
-            let _first_tracking = self.residents.insert(key, tracked);
+            let assumed = queue.resident_state(resident);
+            let tracked = self.start_tracking(resident, assumed)?;
+            drop(self.residents.insert(key, tracked));
         }
         Ok(())
     }
 
-    pub fn hand_back_to_foreign(&mut self, resident: &ResidentImage) -> Result<(), Error> {
-        self.leave_resident_in(resident, FOREIGN)
+    pub(crate) fn track_new_resident(&mut self, resident: &ResidentImage) -> Result<(), Error> {
+        let key = resident.image.handle();
+        if !self.residents.contains_key(&key) {
+            let tracked = self.start_tracking(resident, resident.initial)?;
+            drop(self.residents.insert(key, tracked));
+        }
+        Ok(())
+    }
+
+    pub fn hand_back_to_foreign(
+        &mut self,
+        queue: &DeviceQueue,
+        resident: &ResidentImage,
+    ) -> Result<(), Error> {
+        self.leave_resident_in(queue, resident, FOREIGN)
     }
 
     pub(crate) fn leave_resident_in(
         &mut self,
+        queue: &DeviceQueue,
         resident: &ResidentImage,
         state: ImageState,
     ) -> Result<(), Error> {
+        self.commands.device().require_same_device(queue.device())?;
         let key = resident.image.handle();
-        let tracked = match self.residents.remove(&key) {
-            Some(known) => known,
-            None => self.start_tracking(resident)?,
+        let tracked = if let Some(known) = self.residents.remove(&key) {
+            known
+        } else {
+            let assumed = queue.resident_state(resident);
+            self.start_tracking(resident, assumed)?
         };
         let leaving = TrackedResident {
             leaves_in: state,
             ..tracked
         };
-        let _untracked = self.residents.insert(key, leaving);
+        drop(self.residents.insert(key, leaving));
         self.transition(&resident.image, state)
     }
 
-    fn start_tracking(&mut self, resident: &ResidentImage) -> Result<TrackedResident, Error> {
-        let assumed = resident.found_state();
+    fn start_tracking(
+        &mut self,
+        resident: &ResidentImage,
+        assumed: ImageState,
+    ) -> Result<TrackedResident, Error> {
         if self.images.state(&resident.image).is_err() {
             self.track(&resident.image, assumed)?;
             if let Some(color) = resident.cleared_to.filter(|_| assumed == UNWRITTEN) {
@@ -155,7 +191,8 @@ impl Recording {
         }
         Ok(TrackedResident {
             image: Arc::clone(&resident.image),
-            found_in: Arc::clone(&resident.found_in),
+            token: Arc::clone(&resident.token),
+            initial: resident.initial,
             assumed,
             leaves_in: resident.resting,
         })
@@ -166,7 +203,8 @@ impl Recording {
             .map(|tracked| {
                 self.transition(&tracked.image, tracked.leaves_in)?;
                 Ok(Settled {
-                    found_in: tracked.found_in,
+                    token: tracked.token,
+                    initial: tracked.initial,
                     assumed: tracked.assumed,
                     state: tracked.leaves_in,
                 })

@@ -51,6 +51,7 @@ pub(crate) fn level_copy_region(place: LevelPlace) -> Option<CopyRegion> {
 impl UploadedImage {
     fn stage(
         device: &Arc<Device>,
+        queue: &mut DeviceQueue,
         pipelines: &Pipelines,
         image_use: &ImageUse,
         staged: &mut StagedBytes,
@@ -70,7 +71,7 @@ impl UploadedImage {
         };
         let image = created(ResidentImage::new(device, &description, SAMPLED.layout))?;
         let view = created(ImageView::new(image.image()))?;
-        let generation = LevelGeneration::new(device, pipelines, &view, &places, base)?;
+        let generation = LevelGeneration::new(device, queue, pipelines, &view, &places, base)?;
         if generation.is_none() {
             let staging = texel_staging(device.buffer_offset_alignment(), WORKING_FORMAT)?;
             let size = [base.extent().width(), base.extent().height()];
@@ -96,6 +97,7 @@ impl UploadedImages {
     pub(crate) fn prepare(
         &mut self,
         device: &Arc<Device>,
+        queue: &mut DeviceQueue,
         pipelines: &Pipelines,
         held: &HeldImages<UploadedImage>,
         uses: &[ImageUse],
@@ -103,7 +105,7 @@ impl UploadedImages {
     ) -> Result<(FrameImages, Vec<StagedCopy>), DrawError> {
         let mut copies = Vec::new();
         let planned = self.planned.prepare(held, uses, |image_use| {
-            UploadedImage::stage(device, pipelines, image_use, staged, &mut copies)
+            UploadedImage::stage(device, queue, pipelines, image_use, staged, &mut copies)
         })?;
         Ok((FrameImages { planned }, copies))
     }
@@ -125,9 +127,13 @@ impl FrameImages {
             .flatten()
     }
 
-    pub(crate) fn track(&self, recording: &mut Recording) -> Result<(), VulkanDrawError> {
+    pub(crate) fn track(
+        &self,
+        recording: &mut Recording,
+        queue: &DeviceQueue,
+    ) -> Result<(), VulkanDrawError> {
         for (_, uploaded) in self.planned.images() {
-            (recording.track_resident(&uploaded.image))
+            (recording.track_resident(queue, &uploaded.image))
                 .map_err(VulkanDrawError::at(BackendStep::RecordFrame))?;
         }
         Ok(())

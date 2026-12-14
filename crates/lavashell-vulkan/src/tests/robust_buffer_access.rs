@@ -80,7 +80,14 @@ fn a_draw_reading_sixteen_mib_past_the_end_of_a_storage_buffer_completes_and_kee
         "color_at_pushed_index",
     )?;
     let mut set = DescriptorPool::new(&layout, NonZeroU32::MIN)?.allocate()?;
-    set.write_storage_buffer(3, &color_buffer(&fixture.device, &BUFFER_COLORS)?)?;
+    set.write_storage_buffer(
+        3,
+        &color_buffer(
+            &fixture.device.device,
+            &mut fixture.device.queue,
+            &BUFFER_COLORS,
+        )?,
+    )?;
     let set = Arc::new(set);
     let mut recording = Commands::new(&fixture.device)?.record()?;
     recording.discard(&fixture.image, vk::ImageLayout::GENERAL)?;

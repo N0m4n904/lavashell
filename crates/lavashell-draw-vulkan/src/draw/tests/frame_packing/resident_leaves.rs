@@ -51,7 +51,7 @@ fn resident_leaves_upload_only_their_instance_order_and_a_leaf_moved_by_whole_pi
     let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
     let mut backend =
-        VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
+        VulkanDrawBackend::with_stores(cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_render_target(
         &device,
         &mut queue,
@@ -100,7 +100,7 @@ fn a_frame_that_fails_before_its_submission_leaves_the_resident_leaves_as_the_la
     let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
     let mut backend =
-        VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
+        VulkanDrawBackend::with_stores(cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_render_target(
         &device,
         &mut queue,
@@ -165,7 +165,7 @@ fn a_resident_leaf_is_packed_again_when_the_external_image_it_draws_is_bound_at_
     let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
     let mut backend =
-        VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
+        VulkanDrawBackend::with_stores(cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_render_target(
         &device,
         &mut queue,

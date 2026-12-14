@@ -17,6 +17,7 @@ impl ReadableHeldImage {
         reader: &Arc<Device>,
         reader_queue: &mut DeviceQueue,
         consumer: &Arc<Device>,
+        consumer_queue: &mut DeviceQueue,
         recording: &mut Recording,
         request: &ReadableImageRequest,
         resting: vk::ImageLayout,
@@ -25,7 +26,7 @@ impl ReadableHeldImage {
         let lent = LentRelease::new(release, Arc::new(DroppedOnReturn));
         let held =
             (recording.acquire(image.imported(), lent, resting)).map_err(ReadbackError::Fill)?;
-        image.record_contents(recording, &held, &request.contents)?;
+        image.record_contents(consumer_queue, recording, &held, &request.contents)?;
         let readable = Self {
             image,
             handed_back: false,

@@ -29,7 +29,7 @@ fn every_frame_draws_in_the_least_recently_used_slot_even_when_the_device_finish
     for _ in 0..2 * FRAMES_IN_FLIGHT {
         slots.reclaim_finished(&mut queue)?;
         let (commands, mut slot) = slots.take(&device, &mut queue, &sets)?;
-        staged.push(slot.stage(&device, &[0; 4])?);
+        staged.push(slot.stage(&device, &mut queue, &[0; 4])?);
         let submitted = commands.record()?.finish()?.submit(&mut queue)?;
         slots.submitted(submitted, slot);
         queue.wait_until_idle()?;

@@ -101,14 +101,12 @@ impl<C: SurfaceControl, S: StreamBackend<Gpu = VulkanRenderer, Import = ForeignI
         if let Some(drawn_manifest) = &drawn_manifest {
             offered.layer(|layer: &mut OfferedDrawnPipelines| drawn_manifest.offer(layer));
         }
-        let stored = cache_store
-            .map(|store| StoredPipelineCache::read(store.slot(CacheEntry::PipelineCache)));
-        if let Some(stored) = &stored {
-            stored.offer(&mut offered);
-        }
+        let pipeline_cache = cache_store.and_then(|store| {
+            StoredPipelineCache::read(store.slot(CacheEntry::PipelineCache))
+                .offer_and_open(&mut offered)
+        });
         let selected = select_backend::<PresentingBackend>(registered, &offered)
             .map_err(StateError::SelectDrawBackend)?;
-        let pipeline_cache = stored.and_then(|stored| stored.open(&offered, gpu.device()));
         let shader_calibration = (calibration.zip(offered.get::<OfferedShaderCalibration>()))
             .and_then(|(calibration, offered)| calibration.open(offered));
         let drawn_pipelines = (drawn_manifest.zip(offered.get::<OfferedDrawnPipelines>()))
@@ -309,8 +307,8 @@ impl<C: SurfaceControl, S: RendererStreams> SurfaceRenderer<C, VulkanWindow, S>
         let (drawn, streams) = streams.draw(gpu, painter, shown, |device| {
             attached.present(device, backend.as_mut(), inputs)
         });
-        if let Some(cache) = pipeline_cache {
-            cache.flush(gpu.is_lost());
+        if gpu.is_lost() {
+            drop(pipeline_cache.take());
         }
         if let Some(calibration) = shader_calibration {
             calibration.flush();
@@ -347,8 +345,8 @@ impl<C: SurfaceControl, S: RendererStreams> SurfaceRenderer<C, VulkanWindow, S>
 
 impl<C: SurfaceControl, S> Drop for RendererState<C, S> {
     fn drop(&mut self) {
-        if let Some(cache) = self.pipeline_cache.take() {
-            cache.finish(self.gpu.is_lost());
+        if self.gpu.is_lost() {
+            drop(self.pipeline_cache.take());
         }
         self.painter.retire_gpu_resources();
     }

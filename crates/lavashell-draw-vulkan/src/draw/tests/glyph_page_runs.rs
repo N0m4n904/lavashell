@@ -107,7 +107,7 @@ fn resident_glyphs_on_three_pages_drawn_in_turn_without_sharing_a_pixel_take_one
     let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
     let mut backend =
-        VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
+        VulkanDrawBackend::with_stores(cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_render_target(
         &device,
         &mut queue,
@@ -178,7 +178,7 @@ fn fragmented_glyph_pages_consolidate_to_one_run_on_the_next_frame() -> Result<(
     let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
     let mut backend =
-        VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
+        VulkanDrawBackend::with_stores(cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_render_target(
         &device,
         &mut queue,

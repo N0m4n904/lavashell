@@ -15,7 +15,6 @@ use ash::vk;
 use lavashell_enum_values::FlagSet;
 use lavashell_test_ash::create_headless_surface;
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
 
 struct HeadlessWindow;
 
@@ -239,12 +238,15 @@ fn a_non_queued_presentation_consumes_its_semaphore_and_releases_the_acquired_im
 #[test]
 fn recreating_a_swapchain_marks_the_old_swapchain_retired() -> Result<(), TestError> {
     let (mut validated, old) = open_headless_swapchain()?;
-    assert!(!old.owner.retired.load(Ordering::Acquire));
+    let old_id = old.owner.id.clone();
+    assert!(!validated.queue.is_swapchain_retired(&old_id));
     let surface = Arc::clone(&old.owner.surface);
     let request = *old.request();
     let replacement = Swapchain::new(&mut validated.queue, &surface, request, Some(&old))?;
-    assert!(old.owner.retired.load(Ordering::Acquire));
-    assert!(!replacement.owner.retired.load(Ordering::Acquire));
-    drop((replacement, old));
+    assert!(validated.queue.is_swapchain_retired(&old_id));
+    assert!(!validated.queue.is_swapchain_retired(&replacement.owner.id));
+    drop(old);
+    assert!(!validated.queue.is_swapchain_retired(&old_id));
+    drop(replacement);
     Ok(())
 }

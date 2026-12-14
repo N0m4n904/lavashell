@@ -3,6 +3,7 @@ use crate::DeviceQueue;
 use crate::sync::Fence;
 use crate::{Error, Semaphore};
 use lavashell_actor::{DrainReceiver, DrainSender, drain_queue};
+use lavashell_ids::UniqueId;
 use std::any::Any;
 use std::sync::Arc;
 
@@ -39,6 +40,47 @@ pub(crate) struct RetirementSender {
 
 pub(crate) struct RetirementReceiver {
     receiver: DrainReceiver<RetirementWork, CloseOutcome>,
+}
+
+pub(crate) enum QueueUpdate {
+    ReleaseBuffers(Vec<UniqueId>),
+    ClaimRenderTarget(UniqueId),
+    ReleaseRenderTargetClaim(UniqueId),
+    DropResident(UniqueId),
+    RetireSwapchain(UniqueId),
+    ForgetSwapchain(UniqueId),
+}
+
+#[derive(Clone)]
+pub(crate) struct UpdateSender {
+    sender: DrainSender<QueueUpdate, ()>,
+}
+
+pub(crate) struct UpdateReceiver {
+    receiver: DrainReceiver<QueueUpdate, ()>,
+}
+
+pub(crate) fn update_channel() -> (UpdateSender, UpdateReceiver) {
+    let (sender, receiver) = drain_queue();
+    (UpdateSender { sender }, UpdateReceiver { receiver })
+}
+
+impl UpdateSender {
+    pub(crate) fn send(&self, update: QueueUpdate) {
+        if let Err((dropped, ())) = self.sender.send(update) {
+            drop(dropped);
+        }
+    }
+}
+
+impl UpdateReceiver {
+    pub(crate) fn drain(&self, into: &mut Vec<QueueUpdate>) {
+        self.receiver.drain(into);
+    }
+
+    pub(crate) fn close(&self) {
+        self.receiver.close_and_clear(());
+    }
 }
 
 pub(crate) fn retirement_channel() -> (RetirementSender, RetirementReceiver) {

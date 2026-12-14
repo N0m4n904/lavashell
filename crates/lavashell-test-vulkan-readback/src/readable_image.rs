@@ -131,6 +131,7 @@ impl ReadableImage {
 
     pub(crate) fn record_contents(
         &self,
+        consumer_queue: &mut DeviceQueue,
         recording: &mut Recording,
         image: &impl RecordableImage,
         contents: &ImageContents,
@@ -141,14 +142,18 @@ impl ReadableImage {
                 .clear(image, vk::ClearColorValue { float32: *color })
                 .map_err(ReadbackError::Fill),
             ImageContents::Uploaded(bytes) => {
-                let staged = self.staged(bytes)?;
+                let staged = self.staged(consumer_queue, bytes)?;
                 (recording.copy_buffer_to_image(&staged, image, self.region))
                     .map_err(ReadbackError::Fill)
             }
         }
     }
 
-    fn staged(&self, bytes: &[u8]) -> Result<Arc<Buffer>, ReadbackError> {
+    fn staged(
+        &self,
+        consumer_queue: &mut DeviceQueue,
+        bytes: &[u8],
+    ) -> Result<Arc<Buffer>, ReadbackError> {
         let expected = self.byte_size();
         let length = NonZeroU64::new(expected)
             .filter(|size| u64::try_from(bytes.len()).is_ok_and(|found| found == size.get()))
@@ -162,7 +167,7 @@ impl ReadableImage {
             memory: BufferMemoryKind::HostUpload,
         };
         let staged = Buffer::new(self.consumer(), description)
-            .and_then(|staged| staged.write(0, bytes).map(|()| staged))
+            .and_then(|staged| staged.write(consumer_queue, 0, bytes).map(|()| staged))
             .map_err(|failure| ReadbackError::Fill(Error::from(failure)))?;
         Ok(staged)
     }

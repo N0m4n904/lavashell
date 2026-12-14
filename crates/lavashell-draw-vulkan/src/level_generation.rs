@@ -100,6 +100,7 @@ const fn level_extent(place: LevelPlace) -> vk::Extent2D {
 impl LevelGeneration {
     pub(crate) fn new(
         device: &Arc<Device>,
+        queue: &mut DeviceQueue,
         pipelines: &Pipelines,
         atlas: &Arc<ImageView>,
         places: &[LevelPlace],
@@ -118,7 +119,7 @@ impl LevelGeneration {
         let mut texels = vec![[0; 4]; pixels.pixels().len()];
         pixels.write_f16_texels(&mut texels)?;
         let bytes: &[u8] = bytemuck::cast_slice(&texels);
-        let staging = staging_of(device, bytes)?;
+        let staging = staging_of(device, queue, bytes)?;
         Ok(Some(Self {
             atlas: created(Framebuffer::new(&pipelines.shapes().working.loading, atlas))?,
             staged_base: StagedCopy {
@@ -152,7 +153,8 @@ impl LevelGeneration {
         let count = NonZeroU32::new(count)
             .ok_or(VulkanDrawError::too_large(CountedValue::DescriptorSets))?;
         let layout = &pipelines.shapes().sets.single_image;
-        let pool = DescriptorPool::new(layout, count).map_err(|failure| bind(failure.into()))?;
+        let mut pool =
+            DescriptorPool::new(layout, count).map_err(|failure| bind(failure.into()))?;
         views
             .map(|view| {
                 let mut set = (pool.allocate()).map_err(|failure| bind(failure.into()))?;
@@ -239,7 +241,7 @@ impl GeneratedLevels {
             .map_err(&generate)?;
         let mut recorded = RecordedPasses::default();
         for &(resident, generation) in generations {
-            (recording.track_resident(resident)).map_err(&generate)?;
+            (recording.track_resident(queue, resident)).map_err(&generate)?;
             recorded = recorded + generation.record(&mut recording, pipelines)?;
         }
         let submitted = (recording.finish())
@@ -254,7 +256,11 @@ impl GeneratedLevels {
     }
 }
 
-fn staging_of(device: &Arc<Device>, bytes: &[u8]) -> Result<Arc<Buffer>, VulkanDrawError> {
+fn staging_of(
+    device: &Arc<Device>,
+    queue: &mut DeviceQueue,
+    bytes: &[u8],
+) -> Result<Arc<Buffer>, VulkanDrawError> {
     let upload = VulkanDrawError::at(BackendStep::UploadFrameData);
     let size = (u64::try_from(bytes.len()).ok())
         .and_then(NonZeroU64::new)
@@ -265,6 +271,6 @@ fn staging_of(device: &Arc<Device>, bytes: &[u8]) -> Result<Arc<Buffer>, VulkanD
         memory: BufferMemoryKind::HostUpload,
     };
     let staging = Buffer::new(device, description).map_err(&upload)?;
-    staging.write(0, bytes).map_err(upload)?;
+    staging.write(queue, 0, bytes).map_err(upload)?;
     Ok(staging)
 }

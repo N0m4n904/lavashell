@@ -59,7 +59,7 @@ fn pipelines_for(
         DeviceFeature::RobustBufferAccess,
     ]))?;
     let cache = PipelineCache::new(&device, None)?;
-    Ok(Pipelines::new(&cache, &programs))
+    Ok(Pipelines::new(cache, &programs))
 }
 
 #[test]

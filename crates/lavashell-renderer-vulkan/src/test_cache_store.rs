@@ -15,8 +15,9 @@ pub(crate) enum MemoryStoreError {
 #[derive(Default)]
 struct MemoryStoreState {
     entries: HashMap<CacheEntry, Vec<u8>>,
-    blocked: bool,
-    write_count: usize,
+    remaining_write_failures: HashMap<CacheEntry, usize>,
+    writes: HashMap<CacheEntry, usize>,
+    failed_writes: HashMap<CacheEntry, usize>,
 }
 
 #[derive(Default)]
@@ -42,13 +43,35 @@ impl MemoryCacheStore {
         Ok(())
     }
 
-    pub(crate) fn set_blocked(&self, blocked: bool) -> Result<(), MemoryStoreError> {
-        lock_unpoisoned(&self.state)?.blocked = blocked;
+    pub(crate) fn fail_next_writes(
+        &self,
+        entry: CacheEntry,
+        count: usize,
+    ) -> Result<(), MemoryStoreError> {
+        *lock_unpoisoned(&self.state)?
+            .remaining_write_failures
+            .entry(entry)
+            .or_insert(0) = count;
         Ok(())
     }
 
-    pub(crate) fn write_count(&self) -> Result<usize, MemoryStoreError> {
-        Ok(lock_unpoisoned(&self.state)?.write_count)
+    pub(crate) fn write_count_of(&self, entry: CacheEntry) -> Result<usize, MemoryStoreError> {
+        Ok(lock_unpoisoned(&self.state)?
+            .writes
+            .get(&entry)
+            .copied()
+            .unwrap_or(0))
+    }
+
+    pub(crate) fn failed_write_count_of(
+        &self,
+        entry: CacheEntry,
+    ) -> Result<usize, MemoryStoreError> {
+        Ok(lock_unpoisoned(&self.state)?
+            .failed_writes
+            .get(&entry)
+            .copied()
+            .unwrap_or(0))
     }
 }
 
@@ -57,19 +80,20 @@ impl CacheStore for MemoryCacheStore {
 
     fn read(&self, entry: CacheEntry) -> Result<Option<Vec<u8>>, Self::Error> {
         let state = lock_unpoisoned(&self.state)?;
-        if state.blocked {
-            return Err(MemoryStoreError::Unavailable);
-        }
         Ok(state.entries.get(&entry).cloned())
     }
 
     fn write(&self, entry: CacheEntry, bytes: &[u8]) -> Result<(), Self::Error> {
         let mut state = lock_unpoisoned(&self.state)?;
-        if state.blocked {
+        if let Some(remaining) = state.remaining_write_failures.get_mut(&entry)
+            && *remaining > 0
+        {
+            *remaining -= 1;
+            *state.failed_writes.entry(entry).or_insert(0) += 1;
             return Err(MemoryStoreError::Unavailable);
         }
         drop(state.entries.insert(entry, bytes.to_vec()));
-        state.write_count += 1;
+        *state.writes.entry(entry).or_insert(0) += 1;
         Ok(())
     }
 }

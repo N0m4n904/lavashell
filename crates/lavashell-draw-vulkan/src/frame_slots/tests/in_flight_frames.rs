@@ -68,7 +68,7 @@ fn on_validated_device<Tested>(
         DeviceFeature::RobustBufferAccess,
     ]))?;
     let backend = VulkanDrawBackend::with_stores(
-        &PipelineCache::new(&device, None)?,
+        PipelineCache::new(&device, None)?,
         &ProgramLayer::default(),
         BackendStores::default(),
     )?;

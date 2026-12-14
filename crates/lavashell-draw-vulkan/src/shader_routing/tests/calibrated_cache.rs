@@ -16,10 +16,10 @@ fn calibrated_reply_merges_probe_pipelines_into_the_renderer_cache() -> Result<(
 {
     let device = open_test_device()?;
     let renderer_cache = PipelineCache::new(&device, None)?;
-    let mut pipelines = Pipelines::new(&renderer_cache, &ProgramLayer::default())?;
+    let mut pipelines = Pipelines::new(renderer_cache, &ProgramLayer::default())?;
     let (sibling_device, sibling_queue) = device.create_sibling()?;
     let sibling_cache = PipelineCache::new(&sibling_device, None)?;
-    let mut probe_pipelines = Pipelines::new(&sibling_cache, &ProgramLayer::default())?;
+    let mut probe_pipelines = Pipelines::new(sibling_cache, &ProgramLayer::default())?;
     let key = PipelineKey::Draw(
         Brushing::Shape,
         BlendRoute::SingleSource(BlendMode::SrcOver),
@@ -27,12 +27,12 @@ fn calibrated_reply_merges_probe_pipelines_into_the_renderer_cache() -> Result<(
         TargetFormat::Rgba8Srgb,
     );
     probe_pipelines.prepare([key])?;
-    let built_by_worker = sibling_cache.pipelines_built();
-    let pipeline_bytes = sibling_cache.bytes()?;
-    drop((probe_pipelines, sibling_cache, sibling_device));
+    let built_by_worker = probe_pipelines.pipelines_built();
+    let pipeline_bytes = probe_pipelines.cache_bytes()?;
+    drop((probe_pipelines, sibling_device));
     sibling_queue.retire_device();
     assert_ne!(built_by_worker, 0);
-    assert_eq!(renderer_cache.pipelines_built(), 0);
+    assert_eq!(pipelines.pipelines_built(), 0);
 
     let key = CalibrationKey::of(&device.physical_device().properties());
     let measured = MeasuredShaderCalibration::default();
@@ -61,7 +61,7 @@ fn calibrated_reply_merges_probe_pipelines_into_the_renderer_cache() -> Result<(
 
     routing.start_frame(&mut pipelines);
 
-    assert_eq!(renderer_cache.pipelines_built(), built_by_worker);
+    assert_eq!(pipelines.pipelines_built(), built_by_worker);
     assert!(matches!(
         routing
             .calibration

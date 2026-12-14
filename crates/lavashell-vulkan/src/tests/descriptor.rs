@@ -33,11 +33,14 @@ fn a_set_write_fails_for_a_kind_that_the_binding_does_not_declare() -> Result<()
 }
 
 #[test]
-fn a_pool_of_one_set_allocates_again_after_each_set_drops() -> Result<(), TestError> {
+fn a_pool_of_one_set_allocates_again_after_resetting_once_its_set_drops() -> Result<(), TestError> {
     let fixture = fixture()?;
-    let pool = DescriptorPool::new(&fixture.storage_layout()?, NonZeroU32::MIN)?;
+    let mut pool = DescriptorPool::new(&fixture.storage_layout()?, NonZeroU32::MIN)?;
     for _ in 0..3 {
-        drop(pool.allocate()?);
+        let set = pool.allocate()?;
+        assert!(matches!(pool.reset(), Err(DescriptorError::PoolInUse)));
+        drop(set);
+        pool.reset()?;
     }
     Ok(())
 }
@@ -58,7 +61,7 @@ fn a_storage_write_binds_the_whole_buffer_so_its_runtime_array_ends_at_the_last_
     let uses = BufferUses::new([BufferUse::Storage]);
     let size = u64::try_from(colors.len()).map_err(TestError::ContentsLength)?;
     let stored = host_buffer(&fixture.device, size, uses, BufferMemoryKind::HostUpload)?;
-    stored.write(0, &colors)?;
+    stored.write(&mut fixture.device.queue, 0, &colors)?;
     let mut set = DescriptorPool::new(&layout, NonZeroU32::MIN)?.allocate()?;
     set.write_storage_buffer(3, &stored)?;
     let set = Arc::new(set);
@@ -79,6 +82,7 @@ fn a_storage_write_binds_the_whole_buffer_so_its_runtime_array_ends_at_the_last_
 
 pub(super) fn color_buffer(
     device: &Arc<Device>,
+    queue: &mut DeviceQueue,
     colors: &[[u8; 4]],
 ) -> Result<Arc<Buffer>, TestError> {
     let bytes: Vec<u8> = (colors.iter())
@@ -87,7 +91,7 @@ pub(super) fn color_buffer(
     let size = u64::try_from(bytes.len()).map_err(TestError::ContentsLength)?;
     let uses = BufferUses::new([BufferUse::Storage]);
     let stored = host_buffer(device, size, uses, BufferMemoryKind::HostUpload)?;
-    stored.write(0, &bytes)?;
+    stored.write(queue, 0, &bytes)?;
     Ok(stored)
 }
 
@@ -109,7 +113,10 @@ fn a_set_layout_declared_out_of_binding_order_samples_the_image_written_to_its_b
     let picture = image(&fixture.device, vk::Format::R8G8B8A8_UNORM, usage)?;
     let mut set = DescriptorPool::new(&layout, NonZeroU32::MIN)?.allocate()?;
     set.write_sampler(2, &Sampler::linear_clamp(&fixture.device)?)?;
-    set.write_storage_buffer(0, &color_buffer(&fixture.device, &[RED])?)?;
+    set.write_storage_buffer(
+        0,
+        &color_buffer(&fixture.device.device, &mut fixture.device.queue, &[RED])?,
+    )?;
     set.write_sampled_image(1, &ImageView::new(&picture)?, SampledLayout::ShaderReadOnly)?;
     let set = Arc::new(set);
     let mut recording = Commands::new(&fixture.device)?.record()?;
@@ -149,12 +156,22 @@ fn a_pool_allocates_every_set_it_holds_when_several_bindings_share_a_descriptor_
         "last_color",
     )?;
     let columns = [RED, BLUE, RED, BLUE];
-    let pool = DescriptorPool::new(&layout, pool_capacity(columns.len())?)?;
+    let mut pool = DescriptorPool::new(&layout, pool_capacity(columns.len())?)?;
     let sets = (columns.iter())
         .map(|&color| {
             let mut set = pool.allocate()?;
-            set.write_storage_buffer(0, &color_buffer(&fixture.device, &[GREEN])?)?;
-            set.write_storage_buffer(3, &color_buffer(&fixture.device, &[GREEN, color])?)?;
+            set.write_storage_buffer(
+                0,
+                &color_buffer(&fixture.device.device, &mut fixture.device.queue, &[GREEN])?,
+            )?;
+            set.write_storage_buffer(
+                3,
+                &color_buffer(
+                    &fixture.device.device,
+                    &mut fixture.device.queue,
+                    &[GREEN, color],
+                )?,
+            )?;
             Ok(Arc::new(set))
         })
         .collect::<Result<Vec<_>, TestError>>()?;
@@ -192,7 +209,7 @@ fn a_pool_allocates_every_set_it_holds_of_a_layout_sampling_four_images() -> Res
     )?;
     let view = ImageView::new(&picture)?;
     let capacity = 5;
-    let pool = DescriptorPool::new(&layout, pool_capacity(capacity)?)?;
+    let mut pool = DescriptorPool::new(&layout, pool_capacity(capacity)?)?;
     let sets = std::iter::repeat_with(|| {
         let mut set = pool.allocate()?;
         for binding in bindings {

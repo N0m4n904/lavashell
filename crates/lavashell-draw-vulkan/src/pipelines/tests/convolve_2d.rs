@@ -96,6 +96,7 @@ fn source_bytes(format: TargetFormat) -> Result<Vec<u8>, DeviceTestFailure> {
 
 fn uploaded_buffer(
     device: &Arc<Device>,
+    queue: &mut DeviceQueue,
     bytes: &[u8],
     usage: BufferUse,
 ) -> Result<Arc<Buffer>, DeviceTestFailure> {
@@ -110,7 +111,7 @@ fn uploaded_buffer(
     )
     .map_err(lavashell_vulkan::Error::from)?;
     buffer
-        .write(0, bytes)
+        .write(queue, 0, bytes)
         .map_err(lavashell_vulkan::Error::from)?;
     Ok(buffer)
 }
@@ -251,6 +252,7 @@ fn verify_convolve_case(
     let kernel_words = gaussian_half_kernel(radius, sigma)?;
     let words = uploaded_buffer(
         device,
+        queue,
         bytemuck::cast_slice(&kernel_words),
         BufferUse::Storage,
     )?;
@@ -266,7 +268,7 @@ fn verify_convolve_case(
         },
     )?;
     recording.discard(&source_image, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
-    let staged = uploaded_buffer(device, input_bytes, BufferUse::TransferSource)?;
+    let staged = uploaded_buffer(device, queue, input_bytes, BufferUse::TransferSource)?;
     recording.copy_buffer_to_image(&staged, &source_image, whole_region()?)?;
     let source_view = ImageView::new(&source_image).map_err(lavashell_vulkan::Error::from)?;
 
@@ -292,18 +294,19 @@ fn verify_convolve_case(
         contents: ImageContents::Discarded,
     };
     let (mut readable_separable, separable_held) =
-        reader.held_image(device, &mut recording, &out_request, resting)?;
+        reader.held_image(device, queue, &mut recording, &out_request, resting)?;
     let separable_view =
         ImageView::new(separable_held.resident().image()).map_err(lavashell_vulkan::Error::from)?;
     let separable_framebuffer = Framebuffer::new(pass, &separable_view)?;
 
     let (mut readable_combined, combined_held) =
-        reader.held_image(device, &mut recording, &out_request, resting)?;
+        reader.held_image(device, queue, &mut recording, &out_request, resting)?;
     let combined_view =
         ImageView::new(combined_held.resident().image()).map_err(lavashell_vulkan::Error::from)?;
     let combined_framebuffer = Framebuffer::new(pass, &combined_view)?;
 
-    let mut sets = SetPool::new(Arc::clone(&pipelines.shapes().sets.blur)).reserve(3)?;
+    let mut blur_pool = SetPool::new(Arc::clone(&pipelines.shapes().sets.blur));
+    let mut sets = blur_pool.reserve(3)?;
     let context = BlurPassContext {
         pipelines,
         words: &words,
@@ -352,10 +355,8 @@ fn convolve_2d_matches_separable_rows_and_columns_on_interior_and_edges()
         DeviceFeature::DualSourceBlending,
         DeviceFeature::RobustBufferAccess,
     ]))?;
-    let mut pipelines = Pipelines::new(
-        &PipelineCache::new(&device, None)?,
-        &ProgramLayer::default(),
-    )?;
+    let mut pipelines =
+        Pipelines::new(PipelineCache::new(&device, None)?, &ProgramLayer::default())?;
     let formats = [TargetFormat::Rgba16F, TargetFormat::Rgba8Srgb];
     let steps = [
         BlurStep::ConvolveRows,

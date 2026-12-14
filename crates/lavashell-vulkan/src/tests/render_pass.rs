@@ -40,7 +40,7 @@ const FORMAT: vk::Format = vk::Format::R8G8B8A8_UNORM;
 pub(super) struct Fixture {
     pub(super) image: Arc<Image>,
     pub(super) pass: Arc<RenderPass>,
-    pub(super) cache: Arc<PipelineCache>,
+    pub(super) cache: PipelineCache,
     pub(super) framebuffer: Arc<Framebuffer>,
     module: naga::Module,
     pub(super) device: ValidatedDevice,
@@ -129,12 +129,18 @@ impl Fixture {
         push_constants: Vec<PushConstantRange>,
         fragment: &str,
     ) -> Result<Arc<GraphicsPipeline>, TestError> {
-        self.pipeline_into(&self.cache, pass, set_layouts, push_constants, fragment)
+        self.pipeline_into(
+            self.cache.cache_ref(),
+            pass,
+            set_layouts,
+            push_constants,
+            fragment,
+        )
     }
 
     fn pipeline_into(
         &self,
-        cache: &PipelineCache,
+        cache: PipelineCacheRef<'_>,
         pass: &Arc<RenderPass>,
         set_layouts: Vec<Arc<DescriptorSetLayout>>,
         push_constants: Vec<PushConstantRange>,
@@ -165,7 +171,7 @@ impl Fixture {
 
     pub(super) fn masked_into(
         &self,
-        cache: &PipelineCache,
+        cache: PipelineCacheRef<'_>,
     ) -> Result<Arc<GraphicsPipeline>, TestError> {
         let layout = self.storage_layout()?;
         self.pipeline_into(
@@ -194,20 +200,20 @@ impl Fixture {
     }
 
     pub(super) fn yellow_set(
-        &self,
+        &mut self,
         layout: &Arc<DescriptorSetLayout>,
     ) -> Result<Arc<DescriptorSet>, TestError> {
         self.color_set(layout, [1.0, 1.0, 0.0, 1.0])
     }
 
     fn color_set(
-        &self,
+        &mut self,
         layout: &Arc<DescriptorSetLayout>,
         color: [f32; 4],
     ) -> Result<Arc<DescriptorSet>, TestError> {
         let uses = BufferUses::new([BufferUse::Storage]);
         let stored = host_buffer(&self.device, 16, uses, BufferMemoryKind::HostUpload)?;
-        stored.write(0, &bytes_of(color))?;
+        stored.write(&mut self.device.queue, 0, &bytes_of(color))?;
         let mut set = DescriptorPool::new(layout, NonZeroU32::MIN)?.allocate()?;
         set.write_storage_buffer(0, &stored)?;
         Ok(Arc::new(set))
@@ -701,7 +707,7 @@ fn a_draw_that_changes_only_a_later_set_keeps_the_earlier_sets_and_sees_each_cha
 
 #[test]
 fn a_draw_fails_before_the_render_pass_pushes_every_push_constant_range() -> Result<(), TestError> {
-    let fixture = fixture()?;
+    let mut fixture = fixture()?;
     let (pipeline, layout) = fixture.masked()?;
     let set = fixture.yellow_set(&layout)?;
     let refused = fixture.refusal(
@@ -807,7 +813,7 @@ fn a_set_binding_fails_without_a_set_for_every_set_layout() -> Result<(), TestEr
 
 #[test]
 fn a_set_binding_fails_for_a_set_of_another_set_layout() -> Result<(), TestError> {
-    let fixture = fixture()?;
+    let mut fixture = fixture()?;
     let pipeline = fixture.masked_pipeline()?;
     let set = fixture.yellow_set(&fixture.storage_layout()?)?;
     let refused = fixture.refusal(

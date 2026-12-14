@@ -7,11 +7,11 @@ use crate::ownership::KeepAlive;
 use crate::swapchain::SwapchainHandle;
 use crate::{Device, Error, ExtensionSet, OpaqueFdExport};
 use ash::vk;
+use lavashell_ids::UniqueId;
 use std::ffi::CStr;
 use std::num::NonZeroU64;
 use std::os::fd::{AsRawFd, IntoRawFd};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ImageDescription {
@@ -33,13 +33,13 @@ struct DevicePreferred;
 struct Exported;
 
 pub struct Image {
+    id: UniqueId,
     raw: vk::Image,
     device: Arc<Device>,
     _owner: Owner,
     format: ImageFormat,
     extent: vk::Extent2D,
     usage: vk::ImageUsageFlags,
-    render_target_claims: AtomicUsize,
 }
 
 enum Owner {
@@ -128,6 +128,7 @@ impl Image {
         usage: vk::ImageUsageFlags,
     ) -> Self {
         Self {
+            id: UniqueId::new(),
             raw,
             device: owner.device().clone(),
             _owner: Owner::Swapchain {
@@ -136,7 +137,6 @@ impl Image {
             format: ImageFormat::Known(format),
             extent,
             usage,
-            render_target_claims: AtomicUsize::new(0),
         }
     }
 
@@ -147,6 +147,7 @@ impl Image {
         keep_alive: KeepAlive,
     ) -> Self {
         Self {
+            id: UniqueId::new(),
             raw,
             device: device.clone(),
             _owner: Owner::Host {
@@ -155,7 +156,6 @@ impl Image {
             format: ImageFormat::Known(description.format),
             extent: description.extent,
             usage: description.usage,
-            render_target_claims: AtomicUsize::new(0),
         }
     }
 
@@ -205,6 +205,7 @@ impl Image {
             .map_err(Error::BindMemory)?;
         let (memory_handle, allocation) = (memory.handle, memory.allocation);
         let image = Self {
+            id: UniqueId::new(),
             raw: handle,
             device: device.clone(),
             _owner: Owner::Allocation {
@@ -214,26 +215,17 @@ impl Image {
             format,
             extent,
             usage,
-            render_target_claims: AtomicUsize::new(0),
         };
         Ok((image, memory_handle, allocation))
+    }
+
+    pub(crate) const fn id(&self) -> &UniqueId {
+        &self.id
     }
 
     #[must_use]
     pub fn handle(&self) -> vk::Image {
         self.raw
-    }
-
-    pub(crate) fn claim_for_render_target(&self) {
-        let _earlier_claims = self.render_target_claims.fetch_add(1, Ordering::AcqRel);
-    }
-
-    pub(crate) fn release_render_target_claim(&self) {
-        let _earlier_claims = self.render_target_claims.fetch_sub(1, Ordering::AcqRel);
-    }
-
-    pub(crate) fn render_target_claims(&self) -> usize {
-        self.render_target_claims.load(Ordering::Acquire)
     }
 
     #[must_use]

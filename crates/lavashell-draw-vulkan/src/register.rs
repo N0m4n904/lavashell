@@ -57,11 +57,13 @@ fn start_backend(
     }
     let programs =
         ProgramLayer::registered_in(registered).map_err(VulkanDrawError::ReadPrograms)?;
-    let cache = match offered.get::<OfferedPipelineCache>() {
-        Some(offered_cache) => offered_cache.cache(device),
-        None => PipelineCache::new(device, None),
-    };
-    let cache = cache.map_err(VulkanDrawError::at(BackendStep::CreatePipelines))?;
+    let offered_cache = offered.get::<OfferedPipelineCache>();
+    let initial = offered_cache.and_then(OfferedPipelineCache::initial);
+    let cache = PipelineCache::new(device, initial)
+        .map_err(VulkanDrawError::at(BackendStep::CreatePipelines))?;
+    let pipeline_cache = offered_cache
+        .and_then(OfferedPipelineCache::writer)
+        .cloned();
     let properties = device.physical_device().properties();
     let calibration = offered
         .get::<OfferedShaderCalibration>()
@@ -75,9 +77,10 @@ fn start_backend(
         DrawnPipelinesStore::restore(key, offered.stored(), offered.recorded().clone())
     });
     VulkanDrawBackend::with_stores(
-        &cache,
+        cache,
         &programs,
         BackendStores {
+            pipeline_cache,
             calibration,
             drawn_pipelines,
         },

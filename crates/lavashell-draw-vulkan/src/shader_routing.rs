@@ -254,19 +254,24 @@ impl ShaderRouting {
         }
     }
 
-    pub(crate) fn record_drawn(&mut self, pipelines: &Pipelines, keys: &[PipelineKey]) {
-        self.compiler = (self.compiler.take()).and_then(|compiler| compiler.mark_built(keys));
+    pub(crate) fn record_drawn(&mut self, pipelines: &mut Pipelines, keys: &[PipelineKey]) {
+        self.compiler =
+            (self.compiler.take()).and_then(|compiler| compiler.mark_built(pipelines, keys));
         if let Some(store) = &mut self.drawn_pipelines {
             store.record(keys, &self.partition, pipelines);
         }
     }
 
-    pub(crate) fn request_compile(&mut self, pipelines: &Pipelines, keys: Vec<PipelineKey>) {
+    pub(crate) fn request_compile(&mut self, pipelines: &mut Pipelines, keys: Vec<PipelineKey>) {
         self.compiler =
             (self.compiler.take()).and_then(|compiler| compiler.request(pipelines, keys));
     }
 
-    pub(crate) fn frame_submitted(&mut self, pipelines: &Pipelines, submitted: SubmittedFrame<'_>) {
+    pub(crate) fn frame_submitted(
+        &mut self,
+        pipelines: &mut Pipelines,
+        submitted: SubmittedFrame<'_>,
+    ) {
         if let Some(keys) = self
             .drawn_pipelines
             .as_mut()
@@ -280,6 +285,12 @@ impl ShaderRouting {
         self.calibration = (self.calibration.take()).and_then(|calibration| {
             calibration.request(pipelines, &self.partition, compiler, submitted)
         });
+    }
+
+    pub(crate) fn stop_and_merge(&mut self, pipelines: &mut Pipelines) {
+        if let Some(compiler) = self.compiler.take() {
+            compiler.stop_and_merge(pipelines);
+        }
     }
 }
 
@@ -302,7 +313,7 @@ impl Calibration {
 
     fn request(
         mut self,
-        pipelines: &Pipelines,
+        pipelines: &mut Pipelines,
         partition: &Partition,
         compiler: &mut Option<AsyncCompiler>,
         submitted: SubmittedFrame<'_>,
@@ -429,7 +440,7 @@ impl CalibrationState {
 
     fn request(
         self,
-        pipelines: &Pipelines,
+        pipelines: &mut Pipelines,
         partition: &Partition,
         workloads: &HashMap<TargetFormat, WorkloadTracker>,
         compiler: &mut Option<AsyncCompiler>,

@@ -262,8 +262,9 @@ impl SurfaceOutput {
         root: &ResidentTarget,
     ) -> Result<Self, VulkanDrawError> {
         let layout = &pipelines.shapes().sets.single_image;
-        let mut working =
-            created(DescriptorPool::new(layout, NonZeroU32::MIN).and_then(|pool| pool.allocate()))?;
+        let mut working = created(
+            DescriptorPool::new(layout, NonZeroU32::MIN).and_then(|mut pool| pool.allocate()),
+        )?;
         let view = root.target().view();
         created(working.write_sampled_image(
             SINGLE_IMAGE_BINDING,
@@ -401,7 +402,7 @@ fn sampled_target(
 ) -> Result<Arc<DescriptorSet>, VulkanDrawError> {
     let layout = &pipelines.shapes().sets.single_image;
     let mut set =
-        created(DescriptorPool::new(layout, NonZeroU32::MIN).and_then(|pool| pool.allocate()))?;
+        created(DescriptorPool::new(layout, NonZeroU32::MIN).and_then(|mut pool| pool.allocate()))?;
     created(set.write_render_target(SINGLE_IMAGE_BINDING, target, SampledLayout::ShaderReadOnly))?;
     Ok(Arc::new(set))
 }

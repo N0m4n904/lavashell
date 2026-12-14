@@ -8,7 +8,7 @@ use ash::vk;
 use lavashell_draw::{AtlasFormat, AtlasSlot, FramesInFlight, GlyphAtlas, MaskPrecision};
 use lavashell_draw_gpu::{AtlasPage, GlyphPages, MaskStaging, MaskUpload, ShadowMaskRender};
 use lavashell_vulkan::{
-    BufferOffsetAlignment, ColorFormat, CopyExtent, CopyRegion, Device, Framebuffer,
+    BufferOffsetAlignment, ColorFormat, CopyExtent, CopyRegion, Device, DeviceQueue, Framebuffer,
     ImageDescription, ImageView, Recording, ResidentImage,
 };
 use std::num::NonZeroU32;
@@ -131,11 +131,12 @@ impl SurfaceGlyphs {
     pub(crate) fn track_pages(
         &self,
         recording: &mut Recording,
+        queue: &DeviceQueue,
         used: impl IntoIterator<Item = AtlasPage>,
     ) -> Result<(), VulkanDrawError> {
         for page in used {
             let image = self.pages.page(page)?;
-            (recording.track_resident(&image.image))
+            (recording.track_resident(queue, &image.image))
                 .map_err(VulkanDrawError::at(BackendStep::RecordFrame))?;
         }
         Ok(())

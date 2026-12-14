@@ -18,8 +18,7 @@ fn outside_drop_shadow_and_exact_containment_match_under_full_and_specialized_pa
 -> Result<(), DeviceTestFailure> {
     let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
-    let mut backend =
-        VulkanDrawBackend::probing(Pipelines::new(&cache, &ProgramLayer::default())?)?;
+    let mut backend = VulkanDrawBackend::probing(Pipelines::new(cache, &ProgramLayer::default())?)?;
     let mut session = FrameSession::default();
     let mut draft = session.begin(PixelExtent::new(SIDE, SIDE)?);
     draft.clear(WorkingColor::from_srgb_u8(20, 24, 32, 255));

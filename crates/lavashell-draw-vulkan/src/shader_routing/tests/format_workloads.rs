@@ -24,7 +24,7 @@ fn workloads_stay_partitioned_by_target_format_and_prebuild_per_format()
 -> Result<(), DeviceTestFailure> {
     let device = open_test_device()?;
     let cache = PipelineCache::new(&device, None)?;
-    let pipelines = Pipelines::new(&cache, &ProgramLayer::default())?;
+    let mut pipelines = Pipelines::new(cache, &ProgramLayer::default())?;
     let key = CalibrationKey::of(&device.physical_device().properties());
     let costs = smaller_groups_much_faster()?;
     let record = StoredCalibration::encode(&costs, MenuGroups::new(MenuGroup::ALL), &key)?;
@@ -74,7 +74,7 @@ fn workloads_stay_partitioned_by_target_format_and_prebuild_per_format()
         vec![rec2020_piece]
     );
 
-    routing.frame_submitted(&pipelines, FINISHED_FRAME);
+    routing.frame_submitted(&mut pipelines, FINISHED_FRAME);
 
     let calibration = (routing.calibration.as_ref())
         .ok_or(DeviceTestFailure::Missing("calibrating shader routing"))?;

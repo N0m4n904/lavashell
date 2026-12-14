@@ -11,17 +11,22 @@ use lavashell_vulkan::{
     Buffer, Commands, DescriptorSet, Device, DeviceQueue, ExternalSampling, GpuTimer, ImageView,
     SpanTime, Submitted, TimestampClock,
 };
-use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 use std::time::Duration;
 
-pub(crate) struct FrameBindings {
+pub(crate) struct PreparedBindings {
+    frame_set: Arc<DescriptorSet>,
+    words: Arc<Buffer>,
+    counts: SetCounts,
+}
+
+pub(crate) struct FrameBindings<'pool> {
     pub(crate) frame_set: Arc<DescriptorSet>,
     pub(crate) words: Arc<Buffer>,
-    pub(crate) textures: FrameTextureSets,
-    pub(crate) blur: ReservedSets,
+    pub(crate) textures: FrameTextureSets<'pool>,
+    pub(crate) blur: ReservedSets<'pool>,
 }
 
 #[derive(Default)]
@@ -123,6 +128,17 @@ impl SetCounts {
             TextureLayout::Textures => self.textures += 1,
             TextureLayout::External(sampling) => *self.external.entry(sampling).or_default() += 1,
         }
+    }
+}
+
+impl SetPools {
+    fn reset_per_frame(&mut self) -> Result<(), VulkanDrawError> {
+        self.textures.reset()?;
+        self.single_image.reset()?;
+        for pool in self.external.values_mut() {
+            pool.reset()?;
+        }
+        self.blur.reset()
     }
 }
 
@@ -236,21 +252,26 @@ impl FrameSlot {
             timer,
         }) = self.times.take()
         else {
+            let commands = waited(queue.wait_for(submitted))?;
+            self.pools.reset_per_frame()?;
             return Ok(ReclaimedSlot {
-                commands: waited(queue.wait_for(submitted))?,
+                commands,
                 timings: None,
                 whole_frame_gpu: None,
             });
         };
         let Some(timer) = timer else {
+            let commands = waited(queue.wait_for(submitted))?;
+            self.pools.reset_per_frame()?;
             let passes = Vec::new();
             return Ok(ReclaimedSlot {
-                commands: waited(queue.wait_for(submitted))?,
+                commands,
                 timings: Some(FrameTimings { frame, passes }),
                 whole_frame_gpu: None,
             });
         };
         let (commands, span_times) = waited(queue.wait_for_timed(submitted, &timer))?;
+        self.pools.reset_per_frame()?;
         let (timings, whole_frame_gpu) =
             Self::finish_timed(frame, labels, whole_frame_span, span_times)?;
         Ok(ReclaimedSlot {
@@ -277,6 +298,7 @@ impl FrameSlot {
         let Some((commands, span_times)) = reclaimed else {
             return Ok(None);
         };
+        self.pools.reset_per_frame()?;
         let Some(SlotTimes {
             frame,
             labels,
@@ -307,17 +329,19 @@ impl FrameSlot {
         }))
     }
 
-    pub(crate) fn bind(
+    pub(crate) fn prepare_bindings(
         &mut self,
         device: &Arc<Device>,
-        pipelines: &Pipelines,
+        queue: &mut DeviceQueue,
         frame: &FrameData,
         space: &Arc<Buffer>,
-        blank: &Arc<ImageView>,
-    ) -> Result<FrameBindings, VulkanDrawError> {
+    ) -> Result<PreparedBindings, VulkanDrawError> {
         let buffers = &mut self.buffers;
-        let (order, growth) =
-            (buffers.instance_order).upload(device, bytemuck::cast_slice(&frame.instance_order))?;
+        let (order, growth) = (buffers.instance_order).upload(
+            device,
+            queue,
+            bytemuck::cast_slice(&frame.instance_order),
+        )?;
         let frame_set = match &buffers.frame_set {
             Some(bound) if growth == BufferGrowth::Kept && Arc::ptr_eq(&bound.space, space) => {
                 Arc::clone(&bound.set)
@@ -325,6 +349,7 @@ impl FrameSlot {
             Some(_) | None => {
                 buffers.frame_set = None;
                 let bind = VulkanDrawError::at(BackendStep::BindFrameData);
+                self.pools.frame.reset()?;
                 let mut set = self.pools.frame.reserve(1)?.allocate()?;
                 let tables = [
                     (ShaderResource::FrameWords, space),
@@ -342,16 +367,36 @@ impl FrameSlot {
                 set
             }
         };
-        let counts = SetCounts::of(&frame.steps);
-        let external = (counts.external.into_iter())
-            .map(|(sampling, sets)| {
-                let pool = match self.pools.external.entry(sampling) {
-                    Entry::Occupied(known) => known.into_mut(),
-                    Entry::Vacant(missing) => missing.insert(SetPool::new(Arc::clone(
-                        pipelines.external().set_layout(sampling)?,
-                    ))),
-                };
-                Ok((sampling, pool.reserve(sets)?))
+        Ok(PreparedBindings {
+            frame_set,
+            words: Arc::clone(space),
+            counts: SetCounts::of(&frame.steps),
+        })
+    }
+
+    pub(crate) fn bind_pools(
+        &mut self,
+        prepared: PreparedBindings,
+        pipelines: &Pipelines,
+        blank: &Arc<ImageView>,
+    ) -> Result<FrameBindings<'_>, VulkanDrawError> {
+        let PreparedBindings {
+            frame_set,
+            words,
+            counts,
+        } = prepared;
+        let missing: Vec<_> = (counts.external.keys())
+            .filter(|sampling| !self.pools.external.contains_key(sampling))
+            .map(|&sampling| {
+                let layout = Arc::clone(pipelines.external().set_layout(sampling)?);
+                Ok((sampling, SetPool::new(layout)))
+            })
+            .collect::<Result<_, VulkanDrawError>>()?;
+        self.pools.external.extend(missing);
+        let external = (self.pools.external.iter_mut())
+            .filter_map(|(&sampling, pool)| {
+                let sets = *counts.external.get(&sampling)?;
+                Some(pool.reserve(sets).map(|reserved| (sampling, reserved)))
             })
             .collect::<Result<_, VulkanDrawError>>()?;
         let reserved = ReservedTextureSets {
@@ -361,7 +406,7 @@ impl FrameSlot {
         };
         Ok(FrameBindings {
             frame_set,
-            words: Arc::clone(space),
+            words,
             textures: FrameTextureSets::new(
                 Arc::clone(blank),
                 Arc::clone(&pipelines.shapes().linear_sampler),
@@ -374,9 +419,11 @@ impl FrameSlot {
     pub(crate) fn stage(
         &mut self,
         device: &Arc<Device>,
+        queue: &mut DeviceQueue,
         bytes: &[u8],
     ) -> Result<Arc<Buffer>, VulkanDrawError> {
-        let (buffer, _growth_needs_no_rebinding) = self.buffers.staged.upload(device, bytes)?;
+        let (buffer, _growth_needs_no_rebinding) =
+            self.buffers.staged.upload(device, queue, bytes)?;
         Ok(buffer)
     }
 }

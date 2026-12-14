@@ -19,7 +19,7 @@ impl ProbeLink {
     pub(super) fn start(pipelines: &Pipelines) -> Option<Self> {
         let (requests, inbox) = mailbox();
         let (replies_to, replies) = mailbox();
-        let cache_bytes = match pipelines.cache().bytes() {
+        let cache_bytes = match pipelines.cache_bytes() {
             Ok(bytes) => bytes,
             Err(failure) => {
                 if !failure.is_device_lost() {
@@ -96,14 +96,11 @@ impl ProbeLink {
 }
 
 pub(super) fn merge_probe_cache(
-    pipelines: &Pipelines,
+    pipelines: &mut Pipelines,
     pipeline_bytes: &[u8],
     built_pipelines: u64,
 ) {
-    match pipelines
-        .cache()
-        .merge_bytes(pipeline_bytes, built_pipelines)
-    {
+    match pipelines.merge_probe_bytes(pipeline_bytes, built_pipelines) {
         Ok(PipelineCacheMerge::IncompatibleDevice) => {
             log::warn!(
                 "the draw backend skipped merging shader calibration pipelines because their \

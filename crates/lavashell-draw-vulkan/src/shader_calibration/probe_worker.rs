@@ -256,7 +256,7 @@ impl ProbeWorker {
             .map_err(VulkanDrawError::at(BackendStep::CreatePipelines))
             .map_err(DrawError::from)?;
         let sibling_pipelines =
-            Pipelines::new(&sibling_cache, &ProgramLayer::default()).map_err(DrawError::from)?;
+            Pipelines::new(sibling_cache, &ProgramLayer::default()).map_err(DrawError::from)?;
         let backend = VulkanDrawBackend::probing(sibling_pipelines).map_err(DrawError::from)?;
         let session = ProbeSession::new(&sibling_device, &mut sibling_queue)?;
         self.session = ProbeSessionState::Active(Box::new(OpenedProbe {
@@ -316,9 +316,8 @@ impl ProbeWorker {
             queue,
         } = *finished;
         backend.retire_surface(session.target.key());
-        let cache = backend.pipelines().cache();
-        let built_pipelines = cache.pipelines_built();
-        let pipeline_bytes = match cache.bytes() {
+        let built_pipelines = backend.pipelines().pipelines_built();
+        let pipeline_bytes = match backend.pipelines().cache_bytes() {
             Ok(bytes) => bytes,
             Err(failure) => {
                 if !failure.is_device_lost() {

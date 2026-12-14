@@ -44,6 +44,7 @@ pub use error::{BackendStep, VulkanDrawError};
 
 use draw::DrawResources;
 use drawn_pipelines::DrawnPipelinesStore;
+use lavashell_actor::Outlet;
 use lavashell_draw::ProgramLayer;
 use lavashell_draw_shaders::Partition;
 use lavashell_ids::SurfaceKey;
@@ -59,6 +60,7 @@ pub const BACKEND_NAME: &str = "vulkan";
 
 #[derive(Default)]
 pub(crate) struct BackendStores<'a> {
+    pub(crate) pipeline_cache: Option<Outlet<Vec<u8>>>,
     pub(crate) calibration: Option<(CalibrationStore, Option<&'a [u8]>, ShaderProbes)>,
     pub(crate) drawn_pipelines: Option<DrawnPipelinesStore>,
 }
@@ -70,7 +72,7 @@ pub struct VulkanDrawBackend {
 
 impl VulkanDrawBackend {
     pub(crate) fn with_stores(
-        cache: &Arc<PipelineCache>,
+        cache: PipelineCache,
         programs: &ProgramLayer,
         stores: BackendStores<'_>,
     ) -> Result<Self, VulkanDrawError> {
@@ -83,19 +85,24 @@ impl VulkanDrawBackend {
             Some(drawn_pipelines) => routing.with_drawn_pipelines(drawn_pipelines, &pipelines),
             None => routing,
         };
-        Self::routed(pipelines, routing)
+        Self::routed(pipelines, routing, stores.pipeline_cache)
     }
 
     pub(crate) fn probing(pipelines: Pipelines) -> Result<Self, VulkanDrawError> {
         Self::routed(
             pipelines,
             ShaderRouting::fixed(Arc::new(Partition::specialized())),
+            None,
         )
     }
 
-    fn routed(pipelines: Pipelines, routing: ShaderRouting) -> Result<Self, VulkanDrawError> {
+    fn routed(
+        pipelines: Pipelines,
+        routing: ShaderRouting,
+        pipeline_cache: Option<Outlet<Vec<u8>>>,
+    ) -> Result<Self, VulkanDrawError> {
         Ok(Self {
-            resources: DrawResources::new(pipelines, routing)?,
+            resources: DrawResources::new(pipelines, routing, pipeline_cache)?,
             renders: HashMap::new(),
         })
     }

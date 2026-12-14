@@ -200,7 +200,7 @@ fn a_mask_uploads_once_and_its_page_goes_once_every_frame_that_read_it_finished(
     )?;
     let mut surface = Surface {
         backend: VulkanDrawBackend::with_stores(
-            &PipelineCache::new(&device, None)?,
+            PipelineCache::new(&device, None)?,
             &ProgramLayer::default(),
             BackendStores::default(),
         )?,
@@ -238,7 +238,7 @@ fn the_pages_of_a_surface_grow_to_hold_a_larger_working_set_of_masks()
     )?;
     let mut surface = Surface {
         backend: VulkanDrawBackend::with_stores(
-            &PipelineCache::new(&device, None)?,
+            PipelineCache::new(&device, None)?,
             &ProgramLayer::default(),
             BackendStores::default(),
         )?,
