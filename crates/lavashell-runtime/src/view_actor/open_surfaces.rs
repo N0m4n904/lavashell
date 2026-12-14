@@ -163,6 +163,12 @@ impl OpenSurfaces {
         }
     }
 
+    pub(super) fn lose_contents(&mut self, id: SurfaceId) {
+        if let Some(surface) = self.view_surfaces.get_mut(&id) {
+            surface.lose_contents();
+        }
+    }
+
     pub(super) fn focus_grab_requests(&mut self) -> Vec<FocusGrabRequest> {
         self.focus_grabs.update(&self.panels, &self.records)
     }

@@ -882,7 +882,7 @@ fn host_gpu_device_replacement_reports_surface_lost_without_detaching_and_allows
                     .unwrap_or_else(PoisonError::into_inner)
                     .take()
                 {
-                    assert_eq!(tx.push(TriggerDeviceLoss), Ok(()));
+                    assert_eq!(tx.deliver(TriggerDeviceLoss), Ok(()));
                 }
                 true
             } else {

@@ -30,7 +30,7 @@ impl Default for HostInput {
 
 impl HostInput {
     pub fn report(&self, event: impl Into<PlatformEvent>) {
-        let _open_while_the_input_has_a_sender = self.events.push(event.into());
+        let _open_while_the_input_has_a_sender = self.events.deliver(event.into());
     }
 
     pub fn press(&self, surface: SurfaceId, keys: &[Key]) -> Result<(), Error> {

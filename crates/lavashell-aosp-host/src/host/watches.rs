@@ -43,7 +43,7 @@ impl HostWatches {
                 Arc::clone(&self.poller_ended),
             )?),
         };
-        match poller.requests.push(request) {
+        match poller.requests.deliver(request) {
             Ok(()) => Ok(()),
             Err(Closed) => self.join_ended_poller(),
         }

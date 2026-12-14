@@ -22,6 +22,7 @@ pub(crate) fn mailbox_followed_by<T: Merge>(
             waiting: Pending::new(Fence::EveryKey),
             held: Pending::new(Fence::EveryKey),
             holding: Vec::new(),
+            reopen_wakes: Vec::new(),
             senders: 1,
             receiving: true,
             closed_intake: false,
@@ -29,7 +30,6 @@ pub(crate) fn mailbox_followed_by<T: Merge>(
             activity,
         }),
         arrived: Condvar::new(),
-        opened: Condvar::new(),
     });
     let sender = Sender {
         shared: Arc::clone(&shared),
@@ -74,13 +74,15 @@ impl From<LockPoisoned> for Closed {
 struct Shared<T: Merge> {
     state: Mutex<State<T>>,
     arrived: Condvar,
-    opened: Condvar,
 }
+
+type ReopenWake = Box<dyn FnOnce() + Send>;
 
 struct State<T: Merge> {
     waiting: Pending<T>,
     held: Pending<T>,
     holding: Vec<UniqueId>,
+    reopen_wakes: Vec<ReopenWake>,
     senders: usize,
     receiving: bool,
     closed_intake: bool,
@@ -147,6 +149,19 @@ impl<T: Merge> Sender<T> {
         match self.offer(item)? {
             Offered::Arrived | Offered::Held => Ok(()),
         }
+    }
+
+    pub fn wake_when_intake_opens(&self, wake: impl FnOnce() + Send + 'static) {
+        let Ok(mut state) = self.shared.lock() else {
+            wake();
+            return;
+        };
+        if !state.receiving || (!state.closed_intake && !state.holds(&self.id)) {
+            drop(state);
+            wake();
+            return;
+        }
+        state.reopen_wakes.push(Box::new(wake));
     }
 }
 
@@ -229,10 +244,20 @@ impl<T: Merge> Drop for Receiver<T> {
             state.receiving = false;
             state.holding.clear();
             let items = (state.waiting.take(), state.held.take());
-            (items, state.activity.take(), state.wake.take())
+            let reopen_wakes = mem::take(&mut state.reopen_wakes);
+            (
+                items,
+                state.activity.take(),
+                state.wake.take(),
+                reopen_wakes,
+            )
         });
-        self.shared.opened.notify_all();
-        drop(abandoned);
+        if let Ok((items, activity, wake, reopen_wakes)) = abandoned {
+            drop((items, activity, wake));
+            for wake in reopen_wakes {
+                wake();
+            }
+        }
     }
 }
 
@@ -259,13 +284,20 @@ impl<T: Merge> Intake<T> {
         let Ok(mut state) = self.shared.lock() else {
             return;
         };
-        if !mem::replace(&mut state.closed_intake, false) || state.held.is_empty() {
+        if !mem::replace(&mut state.closed_intake, false) {
             return;
         }
-        let was_empty = state.waiting.is_empty();
-        state.release_held();
-        self.shared.announce_arrival(state, was_empty);
-        self.shared.opened.notify_all();
+        let reopen_wakes = mem::take(&mut state.reopen_wakes);
+        if state.held.is_empty() {
+            drop(state);
+        } else {
+            let was_empty = state.waiting.is_empty();
+            state.release_held();
+            self.shared.announce_arrival(state, was_empty);
+        }
+        for wake in reopen_wakes {
+            wake();
+        }
     }
 }
 

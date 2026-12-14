@@ -61,6 +61,12 @@ enum TestError {
     SurfaceIds(#[from] IdsExhausted),
 }
 
+impl<C, S> From<Box<AttachError<HostRendererError<PixelsRefused>, C, S>>> for TestError {
+    fn from(failed: Box<AttachError<HostRendererError<PixelsRefused>, C, S>>) -> Self {
+        Self::Renderer(failed.error)
+    }
+}
+
 fn viewport() -> Viewport {
     Viewport::new(Size::new(Dp::new(40.0), Dp::new(30.0)), Density::ONE)
 }

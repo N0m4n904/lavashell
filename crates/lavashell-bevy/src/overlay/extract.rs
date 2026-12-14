@@ -3,7 +3,7 @@
 use super::frame::{OverlayFrame, SentFrame};
 use bevy::{prelude::*, render::MainWorld, render::extract_component::ExtractComponent};
 use lavashell_core::surface::SurfaceId;
-use lavashell_runtime::surface_slots::BuiltSurface;
+use lavashell_runtime::scene_pipeline::BuiltSurface;
 use std::sync::Arc;
 
 const OVERLAY_TARGET_USAGE: wgpu::TextureUsages = wgpu::TextureUsages::RENDER_ATTACHMENT
@@ -21,8 +21,8 @@ pub(super) struct ExtractedOverlay {
     pub(super) built: Arc<BuiltSurface>,
 }
 
-pub(super) fn extract_overlay(main: Res<MainWorld>, mut commands: Commands) {
-    let Some(frame) = main.into_inner().get_resource::<OverlayFrame>() else {
+pub(super) fn extract_overlay(mut main: ResMut<MainWorld>, mut commands: Commands) {
+    let Some(mut frame) = main.get_resource_mut::<OverlayFrame>() else {
         return;
     };
     commands.insert_resource(frame.extracted());

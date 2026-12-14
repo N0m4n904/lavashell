@@ -18,7 +18,10 @@ pub trait SurfaceRenderer<C: SurfaceControl, Surface, Streams> {
     type CommitError: std::error::Error + Send + 'static;
     type CarriedStreams;
 
-    fn attach(&mut self, attach: Attach<C, Surface>) -> Result<(), Self::Error>;
+    fn attach(
+        &mut self,
+        attach: Attach<C, Surface>,
+    ) -> Result<(), Box<AttachError<Self::Error, C, Surface>>>;
 
     fn into_reattachments(self) -> Vec<Reattach<C, Surface>>
     where
@@ -71,7 +74,19 @@ pub trait SurfaceRenderer<C: SurfaceControl, Surface, Streams> {
         state: &SurfaceState,
     ) -> Result<CommitOutcome, Self::CommitError>;
 
-    fn device_lost_after_a_finished_frame(&mut self) -> bool;
+    fn device_lost(&self) -> bool;
+}
+
+pub struct AttachError<E, C, S> {
+    pub error: E,
+    pub attach: Attach<C, S>,
+}
+
+impl<E, C, S> AttachError<E, C, S> {
+    #[must_use]
+    pub fn boxed(error: E, attach: Attach<C, S>) -> Box<Self> {
+        Box::new(Self { error, attach })
+    }
 }
 
 pub struct Reattach<C, W> {

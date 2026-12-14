@@ -13,12 +13,24 @@ use lavashell_platform::{CommitOutcome, PlatformRequest, RenderedPlatform, Surfa
 impl<P: RenderedPlatform> ViewActor<P> {
     pub(super) fn scene_report(&mut self, report: BuilderReport) {
         match report {
-            BuilderReport::Built { surface, sequence } => {
+            BuilderReport::Built {
+                surface,
+                sequence,
+                built,
+            } => {
+                if !self.surfaces.records().is_open(surface) {
+                    return;
+                }
+                drop(self.built.insert(surface, built));
                 self.surfaces
                     .finish_compose(surface, sequence, self.clock.now());
                 self.schedule(SchedulerInput::Built { surface, sequence });
             }
-            BuilderReport::StateChanged { surface } => {
+            BuilderReport::StateChanged { surface, built } => {
+                if !self.surfaces.records().is_open(surface) {
+                    return;
+                }
+                drop(self.built.insert(surface, built));
                 self.schedule(SchedulerInput::StateChanged(surface));
             }
             BuilderReport::Restart { surface, error } => {
@@ -34,6 +46,10 @@ impl<P: RenderedPlatform> ViewActor<P> {
             RendererOutput::Rendered(rendered) => self.rendered(*rendered),
             RendererOutput::Committed(id, outcome) => self.committed(id, outcome),
             RendererOutput::Retired(id) => self.retired(id)?,
+            RendererOutput::ContentsLost(id) => {
+                self.surfaces.lose_contents(id);
+                self.schedule(SchedulerInput::ContentsLost(id));
+            }
             RendererOutput::SceneWake(deadline) => self.pacing.set_scene_deadline(deadline),
         }
         Ok(())
@@ -55,7 +71,7 @@ impl<P: RenderedPlatform> ViewActor<P> {
                 time,
             } => self.pacing.start_frame(surface, kind, time),
             SchedulerOutput::CommitState(surface) => {
-                let built = self.actors.scene.built(surface);
+                let built = self.built_surface(surface);
                 self.pacing.commit_state(surface, built);
             }
             SchedulerOutput::Report(report) => {

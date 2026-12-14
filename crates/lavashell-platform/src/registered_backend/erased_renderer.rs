@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::{
-    Attach, CommitOutcome, Drawn, ExportedSurfaceService, PresentFrame, Reattach, RendererBackend,
-    StreamTask, SurfaceContents, SurfaceControl, SurfaceRenderer,
+    Attach, AttachError, CommitOutcome, Drawn, ExportedSurfaceService, PresentFrame, Reattach,
+    RendererBackend, StreamTask, SurfaceContents, SurfaceControl, SurfaceRenderer,
 };
 use lavashell_core::geometry::ScaledViewport;
 use lavashell_core::scene::tree::SceneSnapshot;
@@ -49,11 +49,17 @@ where
     type CommitError = RendererFailure;
     type CarriedStreams = ();
 
-    fn attach(&mut self, attach: Attach<C, S>) -> Result<(), RendererFailure> {
+    fn attach(
+        &mut self,
+        attach: Attach<C, S>,
+    ) -> Result<(), Box<AttachError<RendererFailure, C, S>>> {
         let (surface, window) = (attach.surface, attach.window.clone());
-        self.renderer
-            .attach(attach.map_window(&self.window))
-            .map_err(RendererFailure::of)?;
+        if let Err(failed) = self.renderer.attach(attach.map_window(&self.window)) {
+            return Err(AttachError::boxed(
+                RendererFailure::of(failed.error),
+                failed.attach.map_window(|_| window),
+            ));
+        }
         drop(self.surfaces.insert(surface, window));
         Ok(())
     }
@@ -150,7 +156,7 @@ where
             .map_err(RendererFailure::of)
     }
 
-    fn device_lost_after_a_finished_frame(&mut self) -> bool {
-        self.renderer.device_lost_after_a_finished_frame()
+    fn device_lost(&self) -> bool {
+        self.renderer.device_lost()
     }
 }

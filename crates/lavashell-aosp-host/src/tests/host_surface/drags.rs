@@ -86,11 +86,15 @@ impl Dragging<'_> {
     }
 
     fn request_from_target(&self, request: DragTargetRequest) -> Result<(), TestError> {
-        Ok(self.requests.push(PlatformRequest::DragTarget(request))?)
+        Ok(self
+            .requests
+            .deliver(PlatformRequest::DragTarget(request))?)
     }
 
     fn request_from_source(&self, request: DragSourceRequest) -> Result<(), TestError> {
-        Ok(self.requests.push(PlatformRequest::DragSource(request))?)
+        Ok(self
+            .requests
+            .deliver(PlatformRequest::DragSource(request))?)
     }
 
     fn wait_for_host(&self) -> Result<(), TestError> {
@@ -163,7 +167,7 @@ fn serve_drags<R>(
         screen.surface_created(window(&surface));
     }
     let (requests, received) = mailbox();
-    requests.push(PlatformRequest::Surface(create(first_surface()?)))?;
+    requests.deliver(PlatformRequest::Surface(create(first_surface()?)))?;
     let (sender, reported) = mailbox();
     let reports = drag_reports(&sender);
     drop(sender);

@@ -125,8 +125,8 @@ fn only_the_window_on_the_main_screen_requests_display_frames_and_only_as_it_pre
         let created = HostMessage::Screen(output, ScreenMessage::SurfaceCreated(window));
         let _requests_open = state.handle(created, &received, &reports)?;
     }
-    pushed.push(PlatformRequest::Surface(create(first_surface()?)))?;
-    pushed.push(PlatformRequest::Surface(create_on(second_surface()?, car)))?;
+    pushed.deliver(PlatformRequest::Surface(create(first_surface()?)))?;
+    pushed.deliver(PlatformRequest::Surface(create_on(second_surface()?, car)))?;
     let _requests_open = state.handle(HostMessage::Requests, &received, &reports)?;
     let mut controls: Vec<(SurfaceId, NativeWindow)> = (attachments.take_arrived()?.into_iter())
         .filter_map(|attachment| match attachment {
@@ -223,7 +223,7 @@ fn display_timed_windows_track_and_forward_presentation_feedback_to_the_schedule
     let window = HostWindow::display_timed(window(&DisplaySurface::new(SIDE, SIDE)));
     let created = HostMessage::Screen(MAIN_SCREEN, ScreenMessage::SurfaceCreated(window));
     assert!(state.handle(created, &received, &reports)?.is_continue());
-    pushed.push(PlatformRequest::Surface(create(first_surface()?)))?;
+    pushed.deliver(PlatformRequest::Surface(create(first_surface()?)))?;
     assert!(
         state
             .handle(HostMessage::Requests, &received, &reports)?

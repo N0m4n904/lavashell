@@ -112,7 +112,8 @@ fn app_frame_pace_gates_probe_ticks_and_clears_once_calibrated() -> Result<(), D
         ticks.as_slice(),
         [ProbeRequest::Tick { gpu_headroom }] if *gpu_headroom == Some(Duration::from_millis(6))
     ));
-    let Ok(()) = probe_replies.push(ProbeReply::Calibrated(smaller_groups_much_faster()?)) else {
+    let Ok(()) = probe_replies.deliver(ProbeReply::Calibrated(smaller_groups_much_faster()?))
+    else {
         return Err(DeviceTestFailure::Missing("open probe reply mailbox"));
     };
     routing.start_frame(&mut pipelines);

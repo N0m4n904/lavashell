@@ -62,20 +62,14 @@ fn frames_in_flight(target: &SurfaceTarget) -> usize {
 }
 
 #[test]
-fn a_device_finishes_its_first_drawn_frame_before_the_draw_returns_and_pipelines_later_frames()
--> Result<(), TestError> {
+fn drawn_frames_pipeline_without_waiting_on_the_first_frame() -> Result<(), TestError> {
     let mut gpu = drawing_renderer(&HeadlessPresentation::with_surfaces())?;
     let mut target = gpu.surface_target(Arc::new(HeadlessWindow), SurfaceAlpha::Opaque)?;
     let mut backend = presenting_backend(&gpu)?;
-    assert!(!gpu.finished_a_frame);
     let first = draw_empty_frame(&mut gpu, &mut target, backend.as_mut())?;
     assert_eq!(first, FrameOutcome::Shown);
-    assert!(gpu.finished_a_frame);
-    assert_eq!(frames_in_flight(&target), 0);
-    let second = draw_empty_frame(&mut gpu, &mut target, backend.as_mut())?;
-    assert_eq!(second, FrameOutcome::Shown);
     assert_eq!(frames_in_flight(&target), 1);
-    assert!(!gpu.lost_after_a_finished_frame());
+    assert!(!gpu.device().is_lost());
     Ok(())
 }
 
@@ -84,10 +78,6 @@ fn checking_for_a_frame_slot_drains_completed_frames_without_blocking() -> Resul
     let mut gpu = drawing_renderer(&HeadlessPresentation::with_surfaces())?;
     let mut target = gpu.surface_target(Arc::new(HeadlessWindow), SurfaceAlpha::Opaque)?;
     let mut backend = presenting_backend(&gpu)?;
-    assert_eq!(
-        draw_empty_frame(&mut gpu, &mut target, backend.as_mut())?,
-        FrameOutcome::Shown
-    );
     assert_eq!(
         draw_empty_frame(&mut gpu, &mut target, backend.as_mut())?,
         FrameOutcome::Shown
@@ -109,8 +99,7 @@ fn checking_for_a_frame_slot_drains_completed_frames_without_blocking() -> Resul
 }
 
 #[test]
-fn a_device_whose_first_frame_failed_before_it_was_submitted_has_not_finished_a_frame()
--> Result<(), TestError> {
+fn a_frame_that_fails_before_submission_leaves_no_frame_in_flight() -> Result<(), TestError> {
     let mut gpu = drawing_renderer(&HeadlessPresentation::with_surfaces())?;
     let mut target = gpu.surface_target(Arc::new(HeadlessWindow), SurfaceAlpha::Opaque)?;
     let mut backend = presenting_backend(&gpu)?;
@@ -125,12 +114,11 @@ fn a_device_whose_first_frame_failed_before_it_was_submitted_has_not_finished_a_
         failed,
         Err(Error::DrawFrame(DrawError::TransformOverflow))
     ));
-    assert!(!gpu.finished_a_frame);
     assert_eq!(frames_in_flight(&target), 0);
-    assert!(!gpu.lost_after_a_finished_frame());
+    assert!(!gpu.device().is_lost());
     let next = draw_empty_frame(&mut gpu, &mut target, backend.as_mut())?;
     assert_eq!(next, FrameOutcome::Shown);
-    assert!(gpu.finished_a_frame);
+    assert_eq!(frames_in_flight(&target), 1);
     Ok(())
 }
 

@@ -43,7 +43,7 @@ fn the_clock_returns_a_deadline_once_the_busy_receiver_rests() {
 fn a_receiver_is_idle_once_it_rests_with_no_item_waiting() -> Result<(), Closed> {
     let clock = VirtualClock::default();
     let (sender, receiver) = mailbox_on(&clock);
-    sender.push(Number(1))?;
+    sender.deliver(Number(1))?;
     receiver.rest_if_empty();
     assert_eq!(receiver.take_arrived()?, [Number(1)]);
     receiver.rest_if_empty();
@@ -57,7 +57,7 @@ fn a_receiver_that_waits_in_take_is_idle_until_an_item_arrives() -> Result<(), C
     let (sender, receiver) = mailbox_on(&clock);
     let taking = thread::spawn(move || receiver.take());
     assert_eq!(clock.next_deadline_when_idle(), None);
-    sender.push(Number(1))?;
+    sender.deliver(Number(1))?;
     assert!(matches!(taking.join(), Ok(Ok(items)) if items == [Number(1)]));
     Ok(())
 }
@@ -66,7 +66,7 @@ fn a_receiver_that_waits_in_take_is_idle_until_an_item_arrives() -> Result<(), C
 fn a_dropped_receiver_stops_counting_also_with_items_waiting() -> Result<(), Closed> {
     let clock = VirtualClock::default();
     let (sender, receiver) = mailbox_on(&clock);
-    sender.push(Number(1))?;
+    sender.deliver(Number(1))?;
     drop(receiver);
     assert_eq!(clock.next_deadline_when_idle(), None);
     Ok(())

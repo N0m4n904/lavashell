@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod recovery;
 mod work_duration;
 use super::*;
 use crate::controls_actor::ControlsError;
@@ -7,19 +8,17 @@ use crate::test_host::{
     MeasuringRenderCpu, PresentingAtFrameTime, ReceivedState, ReceivingState, attachment,
     renderer_setup,
 };
-use crate::test_renderer::{DeviceLoss, TestBackend, TestRendererError};
+use crate::test_renderer::{DeviceLoss, TestBackend};
 use lavashell_actor::{SystemClock, mailbox};
 use lavashell_core::effects::Backdrop;
 use lavashell_core::geometry::{PixelScale, PixelSize, Rect, Size, Viewport};
 use lavashell_core::scene::DrawCommand;
-use lavashell_core::scene::tree::SceneTree;
 use lavashell_core::surface::{SurfaceChange, SurfaceState};
 use lavashell_core::units::{Density, DpExt};
 use lavashell_ids::IdsExhausted;
 use lavashell_renderer::Painter;
 use lavashell_test_fixtures::{issued_surface_id, tree_with_leaf};
 use lavashell_test_platform_stand_ins::NoControl;
-use std::iter;
 use std::sync::mpsc;
 
 type TestInput = RendererInput<NoControl, TestBackend>;
@@ -50,11 +49,7 @@ where
 }
 
 fn empty_scene() -> Arc<BuiltSurface> {
-    Arc::new(BuiltSurface {
-        sequence: None,
-        scene: SceneTree::default().snapshot(),
-        state: SurfaceState::default(),
-    })
+    BuiltSurface::empty()
 }
 
 fn viewport() -> Viewport {
@@ -123,12 +118,30 @@ fn detach<C: SurfaceControl>(surface: u64) -> Result<RendererInput<C, TestBacken
 fn drawn_outcome(
     outputs: &mpsc::Receiver<RendererOutput>,
 ) -> Result<Option<FrameOutcome>, mpsc::RecvError> {
-    Ok(match outputs.recv()? {
-        RendererOutput::Rendered(frame) => Some(frame.drawn.outcome),
-        RendererOutput::Committed(..)
-        | RendererOutput::Retired(_)
-        | RendererOutput::SceneWake(_) => None,
-    })
+    loop {
+        match outputs.recv()? {
+            RendererOutput::Rendered(frame) => return Ok(Some(frame.drawn.outcome)),
+            RendererOutput::ContentsLost(_) => {}
+            RendererOutput::Committed(..)
+            | RendererOutput::Retired(_)
+            | RendererOutput::SceneWake(_) => return Ok(None),
+        }
+    }
+}
+
+fn drawn_with_lost_contents(
+    outputs: &mpsc::Receiver<RendererOutput>,
+) -> Result<(Option<FrameOutcome>, Vec<SurfaceId>), mpsc::RecvError> {
+    let mut lost = Vec::new();
+    loop {
+        match outputs.recv()? {
+            RendererOutput::Rendered(frame) => return Ok((Some(frame.drawn.outcome), lost)),
+            RendererOutput::ContentsLost(surface) => lost.push(surface),
+            RendererOutput::Committed(..)
+            | RendererOutput::Retired(_)
+            | RendererOutput::SceneWake(_) => return Ok((None, lost)),
+        }
+    }
 }
 
 fn stream_task(task: impl FnOnce(&mut (), &Painter) + Send + 'static) -> TestInput {
@@ -177,7 +190,7 @@ impl Taken {
 fn taken(inputs: impl IntoIterator<Item = TestInput>) -> Result<Vec<Taken>, Closed> {
     let (sender, receiver) = mailbox();
     for input in inputs {
-        sender.push(input)?;
+        sender.deliver(input)?;
     }
     Ok(receiver.take()?.iter().map(Taken::of).collect())
 }
@@ -431,6 +444,7 @@ fn rendered_cpu_time(
         RendererOutput::Rendered(frame) => Ok(frame.cpu_time),
         RendererOutput::Committed(..)
         | RendererOutput::Retired(_)
+        | RendererOutput::ContentsLost(_)
         | RendererOutput::SceneWake(_) => Err(TestError::Missing("rendered frame")),
     }
 }
@@ -477,182 +491,6 @@ fn a_surface_control_that_measures_gets_the_render_cpu_of_its_frame() -> TestRes
         renderer.stop_and_wait(),
         JoinAttempt::Ended(Ok(()))
     ));
-    Ok(())
-}
-
-fn drawn_outcomes(
-    renderer: &Renderer<NoControl, TestBackend>,
-    outputs: &mpsc::Receiver<RendererOutput>,
-    frames: impl IntoIterator<Item = (u64, u64)>,
-) -> Result<Vec<Option<FrameOutcome>>, TestError> {
-    (frames.into_iter())
-        .map(|(surface, sequence)| {
-            renderer.send(render(surface, sequence)?)?;
-            Ok(drawn_outcome(outputs)?)
-        })
-        .collect()
-}
-
-fn starts_replacing(lost_devices: usize) -> Vec<RendererStart> {
-    iter::once(RendererStart::Initial)
-        .chain(iter::repeat_n(
-            RendererStart::ReplacingALostDevice,
-            lost_devices,
-        ))
-        .collect()
-}
-
-#[test]
-fn a_renderer_replaces_a_device_lost_after_a_finished_frame_and_attaches_the_surfaces_again()
--> TestResult {
-    let (starts, started) = mpsc::channel();
-    let backend = TestBackend::losing_devices([DeviceLoss::WhileDrawing(2)], starts);
-    let (mut renderer, outputs) = start_on(backend)?;
-    renderer.send(attach(1)?)?;
-    let outcomes = drawn_outcomes(&renderer, &outputs, [(1, 1), (1, 2), (1, 3)])?;
-    let expected = [
-        FrameOutcome::Shown,
-        FrameOutcome::Stale,
-        FrameOutcome::Shown,
-    ];
-    assert_eq!(outcomes, expected.map(Some));
-    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
-    assert!(matches!(
-        renderer.stop_and_wait(),
-        JoinAttempt::Ended(Ok(()))
-    ));
-    Ok(())
-}
-
-#[test]
-fn a_renderer_replaces_a_device_lost_while_nothing_drew_before_it_attaches_a_surface() -> TestResult
-{
-    let (starts, started) = mpsc::channel();
-    let backend = TestBackend::losing_devices([DeviceLoss::AfterFinishing(1)], starts);
-    let (mut renderer, outputs) = start_on(backend)?;
-    renderer.send(attach(1)?)?;
-    let shown_before = drawn_outcomes(&renderer, &outputs, [(1, 1)])?;
-    renderer.send(attach(2)?)?;
-    let shown_after = drawn_outcomes(&renderer, &outputs, [(2, 2), (1, 3)])?;
-    assert_eq!(shown_before, [Some(FrameOutcome::Shown)]);
-    assert_eq!(shown_after, [Some(FrameOutcome::Shown); 2]);
-    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
-    assert!(matches!(
-        renderer.stop_and_wait(),
-        JoinAttempt::Ended(Ok(()))
-    ));
-    Ok(())
-}
-
-#[test]
-fn a_renderer_replaces_a_device_lost_after_a_finished_frame_when_the_scene_advances() -> TestResult
-{
-    let (starts, started) = mpsc::channel();
-    let backend = TestBackend::losing_devices([DeviceLoss::AfterFinishing(1)], starts);
-    let (mut renderer, outputs) = start_on(backend)?;
-    renderer.send(attach(1)?)?;
-    let shown_before = drawn_outcomes(&renderer, &outputs, [(1, 1)])?;
-    renderer.send(RendererInput::AdvanceScene(scaled(PixelScale::SQUARE)))?;
-    let shown_after = drawn_outcomes(&renderer, &outputs, [(1, 2)])?;
-    assert_eq!(
-        [shown_before, shown_after],
-        [[Some(FrameOutcome::Shown)]; 2]
-    );
-    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
-    assert!(matches!(
-        renderer.stop_and_wait(),
-        JoinAttempt::Ended(Ok(()))
-    ));
-    Ok(())
-}
-
-#[test]
-fn a_device_lost_before_any_finished_frame_ends_the_renderer() -> TestResult {
-    let (starts, _started) = mpsc::channel();
-    let backend = TestBackend::losing_devices([DeviceLoss::WhileDrawing(1)], starts);
-    let (mut renderer, _outputs) = start_on(backend)?;
-    renderer.send(attach(1)?)?;
-    renderer.send(render(1, 1)?)?;
-    assert!(matches!(
-        renderer.stop_and_wait(),
-        JoinAttempt::Ended(Err(JoinError::Failed(RendererError::Draw(
-            TestRendererError::DeviceLost
-        ))))
-    ));
-    Ok(())
-}
-
-#[test]
-fn a_replacing_device_lost_before_it_finished_a_frame_is_not_replaced_again() -> TestResult {
-    let (starts, started) = mpsc::channel();
-    let losses = [DeviceLoss::AfterFinishing(1), DeviceLoss::WhileDrawing(1)];
-    let (mut renderer, outputs) = start_on(TestBackend::losing_devices(losses, starts))?;
-    renderer.send(attach(1)?)?;
-    let outcomes = drawn_outcomes(&renderer, &outputs, [(1, 1), (1, 2)])?;
-    renderer.send(render(1, 3)?)?;
-    assert_eq!(
-        outcomes,
-        [Some(FrameOutcome::Shown), Some(FrameOutcome::Stale)]
-    );
-    assert!(matches!(
-        renderer.stop_and_wait(),
-        JoinAttempt::Ended(Err(JoinError::Failed(RendererError::Draw(
-            TestRendererError::DeviceLost
-        ))))
-    ));
-    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
-    Ok(())
-}
-
-#[test]
-fn a_replacing_device_lost_before_it_showed_more_frames_than_the_device_it_replaced_ends_the_renderer()
--> TestResult {
-    for loss in [DeviceLoss::AfterFinishing(1), DeviceLoss::WhileDrawing(2)] {
-        let (starts, started) = mpsc::channel();
-        let (mut renderer, outputs) = start_on(TestBackend::losing_devices([loss; 3], starts))?;
-        renderer.send(attach(1)?)?;
-        let outcomes = drawn_outcomes(&renderer, &outputs, [(1, 1), (1, 2), (1, 3)])?;
-        renderer.send(render(1, 4)?)?;
-        let expected = [
-            FrameOutcome::Shown,
-            FrameOutcome::Stale,
-            FrameOutcome::Shown,
-        ];
-        assert_eq!(outcomes, expected.map(Some));
-        assert!(matches!(
-            renderer.stop_and_wait(),
-            JoinAttempt::Ended(Err(JoinError::Failed(RendererError::Draw(
-                TestRendererError::DeviceLost
-            ))))
-        ));
-        assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
-    }
-    Ok(())
-}
-
-#[test]
-fn a_replacing_device_that_showed_more_frames_than_the_device_it_replaced_is_replaced_when_lost()
--> TestResult {
-    let (starts, started) = mpsc::channel();
-    let losses = [DeviceLoss::AfterFinishing(1), DeviceLoss::AfterFinishing(2)];
-    let (mut renderer, outputs) = start_on(TestBackend::losing_devices(losses, starts))?;
-    renderer.send(attach(1)?)?;
-    let frames = (1..=6).map(|sequence| (1, sequence));
-    let outcomes = drawn_outcomes(&renderer, &outputs, frames)?;
-    let expected = [
-        FrameOutcome::Shown,
-        FrameOutcome::Stale,
-        FrameOutcome::Shown,
-        FrameOutcome::Shown,
-        FrameOutcome::Stale,
-        FrameOutcome::Shown,
-    ];
-    assert_eq!(outcomes, expected.map(Some));
-    assert!(matches!(
-        renderer.stop_and_wait(),
-        JoinAttempt::Ended(Ok(()))
-    ));
-    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(2));
     Ok(())
 }
 

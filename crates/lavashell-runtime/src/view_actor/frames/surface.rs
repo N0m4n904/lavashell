@@ -103,6 +103,10 @@ impl ViewSurface {
         self.shape.forget_key();
     }
 
+    pub(in crate::view_actor) fn lose_contents(&mut self) {
+        self.last_frame = None;
+    }
+
     pub(in crate::view_actor) fn needs_visual_frame(&self, view_needs_frame: bool) -> bool {
         view_needs_frame || self.shape.needs_frame()
     }

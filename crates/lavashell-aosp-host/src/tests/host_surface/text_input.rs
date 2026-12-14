@@ -539,7 +539,7 @@ fn a_served_host_screen_applies_edits_and_answers_questions_about_the_edited_fie
     let (host, screen) = host_with(configuration(ColorScheme::Light))?;
     screen.surface_created(window(&DisplaySurface::new(SIDE, SIDE)));
     let (requests, received) = mailbox();
-    requests.push(PlatformRequest::Surface(create(first_surface()?)))?;
+    requests.deliver(PlatformRequest::Surface(create(first_surface()?)))?;
     let (sender, sent) = mailbox();
     let reports = reports_sent_to(&sender, &KeptReports::default());
     drop(sender);
@@ -559,7 +559,7 @@ fn a_served_host_screen_applies_edits_and_answers_questions_about_the_edited_fie
             surface: first_surface()?,
             session: Some(session(1, 0, surrounding("a", 1, 1)?)),
         };
-        requests.push(PlatformRequest::TextInput(request))?;
+        requests.deliver(PlatformRequest::TextInput(request))?;
         let started = take_calls_until(&calls, &ControlCall::Show)?;
         let connection = screen
             .editor_settings()?

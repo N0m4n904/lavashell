@@ -71,6 +71,7 @@ fn renderer_actor_measures_render_work_duration_excluding_idle_wait_before_rende
         RendererOutput::Rendered(frame) => frame.work_duration,
         RendererOutput::Committed(..)
         | RendererOutput::Retired(_)
+        | RendererOutput::ContentsLost(_)
         | RendererOutput::SceneWake(_) => return Err(WorkDurationError::Missing("rendered frame")),
     };
     assert_eq!(work_duration, render_step);

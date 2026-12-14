@@ -33,7 +33,7 @@ mod turn_table;
 
 pub use actor::{Actor, Flow};
 pub use actor_end::JoinAttempt;
-pub use actor_home::{ActorHome, DeliveringSender, Spawned};
+pub use actor_home::{ActorHome, Spawned};
 pub use actor_turns::spawn_on;
 pub use clock::{Activity, Clock, Timeout, Waiter, mailbox_on};
 pub use event_loop::{EventLoop, TimedEventLoop, TimedFlow};

@@ -31,7 +31,7 @@ fn take_after_pushing<Item: Merge>(
 ) -> Result<Vec<Item>, Closed> {
     let (sender, receiver) = mailbox();
     for item in items {
-        sender.push(item)?;
+        sender.deliver(item)?;
     }
     receiver.take_arrived()
 }

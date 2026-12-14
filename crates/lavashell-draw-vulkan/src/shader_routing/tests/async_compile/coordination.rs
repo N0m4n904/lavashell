@@ -162,7 +162,7 @@ fn prebuilt_adoption_keeps_compiler_in_flight_until_compiler_reply_arrives()
     let mut prebuild_pipelines = pipelines.sharing_shapes(&cache);
     prebuild_pipelines.prepare([rects_key])?;
     let prebuilt = prebuild_pipelines.built([rects_key]);
-    let Ok(()) = probe_replies.push(ProbeReply::Prebuilt {
+    let Ok(()) = probe_replies.deliver(ProbeReply::Prebuilt {
         partition: Arc::new(Partition::specialized()),
         pipelines: prebuilt,
     }) else {

@@ -199,12 +199,12 @@ fn facts_in(color_scheme: ColorScheme) -> HostMessage {
 #[test]
 fn queued_viewport_and_facts_coalesce_while_input_appends() -> Result<(), TestError> {
     let (sender, receiver) = mailbox::<OutgoingHostMessage>();
-    sender.push(OutgoingHostMessage::Plain(viewport_of_width(100.0)?))?;
-    sender.push(OutgoingHostMessage::Plain(viewport_of_width(200.0)?))?;
-    sender.push(OutgoingHostMessage::Plain(facts_in(ColorScheme::Light)))?;
-    sender.push(OutgoingHostMessage::Plain(facts_in(ColorScheme::Dark)))?;
-    sender.push(OutgoingHostMessage::Plain(forwarded_move(1)))?;
-    sender.push(OutgoingHostMessage::Plain(forwarded_move(2)))?;
+    sender.deliver(OutgoingHostMessage::Plain(viewport_of_width(100.0)?))?;
+    sender.deliver(OutgoingHostMessage::Plain(viewport_of_width(200.0)?))?;
+    sender.deliver(OutgoingHostMessage::Plain(facts_in(ColorScheme::Light)))?;
+    sender.deliver(OutgoingHostMessage::Plain(facts_in(ColorScheme::Dark)))?;
+    sender.deliver(OutgoingHostMessage::Plain(forwarded_move(1)))?;
+    sender.deliver(OutgoingHostMessage::Plain(forwarded_move(2)))?;
 
     let arrived: Vec<HostMessage> = receiver
         .take_arrived()?

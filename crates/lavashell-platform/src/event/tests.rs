@@ -173,7 +173,7 @@ fn configure_token(event: &PlatformEvent) -> Option<(SurfaceId, ConfigureToken)>
 fn pointer_motions_merge_until_a_press_and_the_press_keeps_its_place() -> Result<(), Closed> {
     let (sender, receiver) = mailbox();
     for event in [motion(1.0), motion(2.0), press(), motion(3.0), motion(4.0)] {
-        sender.push(event)?;
+        sender.deliver(event)?;
     }
     let taken: Vec<_> = receiver.take()?.iter().map(motion_x).collect();
     assert_eq!(taken, [Some(2.dp()), None, Some(4.dp())]);

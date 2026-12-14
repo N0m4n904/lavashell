@@ -4,9 +4,9 @@ use lavashell_core::scene::tree::SceneSnapshot;
 use lavashell_core::surface::{SurfaceId, SurfaceState};
 use lavashell_draw::PathData;
 use lavashell_platform::{
-    Attach, Backend, CommitOutcome, Drawn, HeadlessRendererBackend, PresentFrame, Reattach,
-    RendererBackend, RendererSetup, RendererStart, StreamTask, SurfaceContents, SurfaceControl,
-    SurfaceRenderer,
+    Attach, AttachError, Backend, CommitOutcome, Drawn, HeadlessRendererBackend, PresentFrame,
+    Reattach, RendererBackend, RendererSetup, RendererStart, StreamTask, SurfaceContents,
+    SurfaceControl, SurfaceRenderer,
 };
 use lavashell_store::Store;
 use std::convert::Infallible;
@@ -54,7 +54,10 @@ impl<C: SurfaceControl, Surface, Streams> SurfaceRenderer<C, Surface, Streams>
     type CommitError = Infallible;
     type CarriedStreams = ();
 
-    fn attach(&mut self, _: Attach<C, Surface>) -> Result<(), Infallible> {
+    fn attach(
+        &mut self,
+        _: Attach<C, Surface>,
+    ) -> Result<(), Box<AttachError<Infallible, C, Surface>>> {
         match self.never {}
     }
 
@@ -115,7 +118,7 @@ impl<C: SurfaceControl, Surface, Streams> SurfaceRenderer<C, Surface, Streams>
         match self.never {}
     }
 
-    fn device_lost_after_a_finished_frame(&mut self) -> bool {
+    fn device_lost(&self) -> bool {
         match self.never {}
     }
 }

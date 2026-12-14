@@ -36,7 +36,7 @@ enum TestError {
 #[test]
 fn closing_the_panes_after_the_last_presented_frame_ends_the_run() -> Result<(), TestError> {
     let (requested, panes) = mailbox();
-    requested.push(Shade(0x0030_6090))?;
+    requested.deliver(Shade(0x0030_6090))?;
     let held = Cell::new(Some(requested));
     let shown = State::new(Shade(0));
     let colored = shown.clone();

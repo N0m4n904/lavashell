@@ -48,7 +48,7 @@ fn calibrated_reply_merges_probe_pipelines_into_the_renderer_cache() -> Result<(
     calibration.state = CalibrationState::Probing(probe_link);
 
     let costs = smaller_groups_much_faster()?;
-    let Ok(()) = replies_tx.push(ProbeReply::Calibrated(costs)) else {
+    let Ok(()) = replies_tx.deliver(ProbeReply::Calibrated(costs)) else {
         return Err(DeviceTestFailure::Missing("open reply mailbox"));
     };
 

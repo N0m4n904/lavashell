@@ -2,11 +2,10 @@
 use super::*;
 use crate::scene_item::SceneChange;
 use crate::test_error::TestResult;
-use lavashell_actor::{Receiver, mailbox};
+use lavashell_actor::{Offered, Receiver, mailbox};
 use lavashell_core::scene::tree::{Change, SceneNodeId};
 use lavashell_ids::IdsExhausted;
 use lavashell_test_fixtures::issued_surface_id;
-use std::thread;
 
 fn surface() -> Result<SurfaceId, IdsExhausted> {
     issued_surface_id(0)
@@ -96,8 +95,11 @@ fn the_views_wait_while_a_surface_has_more_waiting_items_than_nodes_until_the_bu
     handle(&mut actor, [remove(3)?, remove(4)?, end(3)?]);
     let surface = surface()?;
     let waiting = views.clone();
-    let view = thread::spawn(move || waiting.push(ChoreographerInput::Retire(surface)));
-    views.push(ChoreographerInput::Ask(Vec::new()))?;
+    assert_eq!(
+        waiting.offer(ChoreographerInput::Retire(surface))?,
+        Offered::Held
+    );
+    views.deliver(ChoreographerInput::Ask(Vec::new()))?;
     let passed = inbox.take()?;
     assert!(matches!(passed.as_slice(), [ChoreographerInput::Ask(_)]));
     handle(&mut actor, passed);
@@ -106,7 +108,6 @@ fn the_views_wait_while_a_surface_has_more_waiting_items_than_nodes_until_the_bu
         inbox.take()?.as_slice(),
         [ChoreographerInput::Retire(retired)] if *retired == surface
     ));
-    assert!(matches!(view.join(), Ok(Ok(()))));
     Ok(())
 }
 
@@ -122,7 +123,7 @@ fn a_node_count_from_before_a_restart_leaves_the_views_free_to_send() -> TestRes
     handle(&mut actor, [remove(1)?, remove(2)?, end(2)?]);
     assert_eq!(sent(&builder_inbox)?.len(), 1);
     handle(&mut actor, [remove(3)?, remove(4)?, end(3)?]);
-    views.push(remove(5)?)?;
+    views.deliver(remove(5)?)?;
     assert!(matches!(
         inbox.take()?.as_slice(),
         [ChoreographerInput::Change(..)]

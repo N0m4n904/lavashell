@@ -61,7 +61,7 @@ fn an_actor_takes_its_inputs_in_order_until_it_stops() -> TestResult {
     let (seen, values) = mpsc::channel();
     let actor = spawn("echo", inbox, move || Ok(Echo { seen }))?;
     for input in [Input::Value(1), Input::Value(2), Input::Stop] {
-        sender.push(input)?;
+        sender.deliver(input)?;
     }
     actor.join()?;
     assert_eq!(values.iter().collect::<Vec<_>>(), [1, 2]);
@@ -99,7 +99,7 @@ fn join_returns_the_failure_of_the_actor() -> TestResult {
     let (sender, inbox) = mailbox();
     let (seen, _values) = mpsc::channel();
     let actor = spawn("echo", inbox, move || Ok(Echo { seen }))?;
-    sender.push(Input::Fail)?;
+    sender.deliver(Input::Fail)?;
     assert!(matches!(actor.join(), Err(JoinError::Failed(Failed))));
     Ok(())
 }
@@ -109,11 +109,11 @@ fn join_returns_the_panic_of_an_actor_that_panics_while_it_handles() -> TestResu
     let (sender, inbox) = mailbox();
     let (seen, values) = mpsc::channel();
     let actor = spawn("echo", inbox, move || Ok(Echo { seen }))?;
-    sender.push(Input::Panic)?;
-    sender.push(Input::Value(1))?;
+    sender.deliver(Input::Panic)?;
+    sender.deliver(Input::Value(1))?;
     assert!(matches!(actor.join(), Err(JoinError::Panicked)));
     assert_eq!(values.iter().collect::<Vec<_>>(), []);
-    assert_eq!(sender.push(Input::Value(2)), Err(Closed));
+    assert_eq!(sender.deliver(Input::Value(2)), Err(Closed));
     Ok(())
 }
 
@@ -132,7 +132,7 @@ fn spawn_background_runs_an_actor_to_completion_at_lowest_normal_priority() -> T
         Ok(Echo { seen })
     })?;
     for input in [Input::Value(7), Input::Stop] {
-        sender.push(input)?;
+        sender.deliver(input)?;
     }
     actor.join()?;
     assert_eq!(values.iter().collect::<Vec<_>>(), [7]);

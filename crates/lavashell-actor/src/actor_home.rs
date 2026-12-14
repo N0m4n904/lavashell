@@ -2,7 +2,7 @@
 use crate::actor_end::{ActorEnd, JoinAttempt};
 #[cfg(unix)]
 use crate::spawn::{ThreadPriority, spawn_reporting};
-use crate::{Actor, Closed, EventLoop, JoinError, Merge, Receiver, Sender, SpawnError, spawn_on};
+use crate::{Actor, EventLoop, JoinError, Merge, Receiver, SpawnError, spawn_on};
 #[cfg(unix)]
 use std::panic;
 use std::rc::Rc;
@@ -15,18 +15,6 @@ pub enum ActorHome {
     #[cfg(unix)]
     Threads,
     EventLoop(Rc<dyn EventLoop>),
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Delivery {
-    #[cfg(unix)]
-    WaitForOpenIntake,
-    OfferWithoutWaiting,
-}
-
-pub struct DeliveringSender<T: Merge> {
-    sender: Sender<T>,
-    delivery: Delivery,
 }
 
 pub struct Spawned<A: Actor> {
@@ -102,41 +90,6 @@ impl ActorHome {
                     output,
                 ))
             }
-        }
-    }
-
-    #[must_use]
-    pub fn delivering<T: Merge>(&self, sender: Sender<T>) -> DeliveringSender<T> {
-        DeliveringSender {
-            sender,
-            delivery: self.delivery(),
-        }
-    }
-
-    pub(crate) fn delivery(&self) -> Delivery {
-        match self {
-            #[cfg(unix)]
-            Self::Threads => Delivery::WaitForOpenIntake,
-            Self::EventLoop(_) => Delivery::OfferWithoutWaiting,
-        }
-    }
-}
-
-impl<T: Merge> DeliveringSender<T> {
-    pub fn send(&self, item: T) -> Result<(), Closed> {
-        match self.delivery {
-            #[cfg(unix)]
-            Delivery::WaitForOpenIntake => self.sender.push(item),
-            Delivery::OfferWithoutWaiting => self.sender.deliver(item),
-        }
-    }
-}
-
-impl<T: Merge> Clone for DeliveringSender<T> {
-    fn clone(&self) -> Self {
-        Self {
-            sender: self.sender.clone(),
-            delivery: self.delivery,
         }
     }
 }

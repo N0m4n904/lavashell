@@ -243,7 +243,7 @@ impl Host {
         };
         let mut state = HostState::new(timing, added.clone(), Arc::default(), move |message| {
             if matches!(message, HostMessage::WatchesEnded)
-                && sender.push(Sent::WatchesEnded).is_err()
+                && sender.deliver(Sent::WatchesEnded).is_err()
             {
                 log::debug!("the ended test did not read the end of the watches");
             }
@@ -274,7 +274,7 @@ impl Host {
     }
 
     fn request(&mut self, request: PlatformRequest) -> Result<(), AospError> {
-        let _received_by_this_host = self.requests.push(request);
+        let _received_by_this_host = self.requests.deliver(request);
         self.handle(HostMessage::Requests)
     }
 
@@ -516,7 +516,7 @@ fn served(
 ) -> Result<Served, TestError> {
     let (requests, received) = mailbox();
     for request in requested {
-        requests.push(request)?;
+        requests.deliver(request)?;
     }
     drop(requests);
     let (reports, sent, kept) = reports();
@@ -919,7 +919,7 @@ fn a_run_inside_serve_reports_the_host_and_ends_with_its_requests() -> Result<()
     screen.surface_created(window(&DisplaySurface::new(SIDE, SIDE)));
     timeline.frame(2 * REFRESH);
     let (requests, received) = mailbox();
-    requests.push(PlatformRequest::Surface(create(first_surface()?)))?;
+    requests.deliver(PlatformRequest::Surface(create(first_surface()?)))?;
     drop(requests);
     let (reports, sent, _kept) = reports();
     host.clone().serve(|link| {
@@ -1146,7 +1146,7 @@ fn presentation_of_the_attached_window(presentation: Presentation) -> Result<Vec
     let window = HostWindow::display_timed(window(&DisplaySurface::new(SIDE, SIDE)));
     let created = HostMessage::Screen(MAIN_SCREEN, ScreenMessage::SurfaceCreated(window));
     let _requests_open = state.handle(created, &received, &reports)?;
-    requests.push(PlatformRequest::Surface(create(first_surface()?)))?;
+    requests.deliver(PlatformRequest::Surface(create(first_surface()?)))?;
     let _requests_open = state.handle(HostMessage::Requests, &received, &reports)?;
     Ok(presentations.take_arrived()?)
 }

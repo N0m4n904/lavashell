@@ -129,7 +129,7 @@ impl Views {
         events: impl IntoIterator<Item = PlatformEvent>,
     ) -> Result<Vec<PlatformRequest>, TestError> {
         for event in events {
-            self.inbox.push(ViewInput::Platform(event))?;
+            self.inbox.deliver(ViewInput::Platform(event))?;
         }
         self.actor.run(&self.inputs)?;
         Ok(self.requests.take_arrived()?)
@@ -145,6 +145,37 @@ fn views_of(
 
 fn compose_until_built(views: &mut Views, sequence: u64) -> Result<(), TestError> {
     compose_until_built_on(views, window_surface()?, sequence)
+}
+
+fn wait_until_built(views: &mut Views, surface: SurfaceId, sequence: u64) -> Result<(), TestError> {
+    loop {
+        let Arrival::Received(Received::Items(items)) =
+            views.inputs.take_until(None).map_err(ViewError::from)?
+        else {
+            return Err(TestError::Missing("a built frame of the window"));
+        };
+        for item in items {
+            match item {
+                ViewInput::Builder(
+                    report @ BuilderReport::Built {
+                        surface: built_surface,
+                        sequence: Some(built),
+                        ..
+                    },
+                ) if built_surface == surface && built.0 == sequence => {
+                    views.actor.scene_report(report);
+                    return Ok(());
+                }
+                ViewInput::Builder(
+                    BuilderReport::Built {
+                        sequence: Some(_), ..
+                    }
+                    | BuilderReport::Restart { .. },
+                ) => return Err(TestError::Missing("the built frame of this sequence")),
+                _ => {}
+            }
+        }
+    }
 }
 
 fn compose_until_built_on(
@@ -163,28 +194,7 @@ fn compose_until_built_on(
     };
     views.actor.handle(ViewInput::Scheduler(frame))?;
     views.actor.turn()?;
-    loop {
-        let Arrival::Received(Received::Items(items)) =
-            views.inputs.take_until(None).map_err(ViewError::from)?
-        else {
-            return Err(TestError::Missing("a built frame of the window"));
-        };
-        for item in items {
-            match item {
-                ViewInput::Builder(BuilderReport::Built {
-                    surface: built_surface,
-                    sequence: Some(built),
-                }) if built_surface == surface && built.0 == sequence => return Ok(()),
-                ViewInput::Builder(
-                    BuilderReport::Built {
-                        sequence: Some(_), ..
-                    }
-                    | BuilderReport::Restart { .. },
-                ) => return Err(TestError::Missing("the built frame of this sequence")),
-                _ => {}
-            }
-        }
-    }
+    wait_until_built(views, surface, sequence)
 }
 
 fn wake_at(wake: Duration) -> ViewInput {
@@ -397,7 +407,8 @@ fn the_stop_of_an_actor_ends_the_views_with_the_error_of_that_actor() -> TestRes
 #[test]
 fn a_run_ends_with_the_error_of_an_actor_that_stopped() -> TestResult {
     let mut views = views_of(vec![window("window")], Capability::ALL)?;
-    views.inbox.push(ViewInput::Stopped(Stopped::Scheduler))?;
+    let stopped = ViewInput::Stopped(Stopped::Scheduler);
+    views.inbox.deliver(stopped)?;
     let ended = views.actor.run(&views.inputs);
     assert!(matches!(ended, Err(ViewError::Stopped(Stopped::Scheduler))));
     Ok(())
@@ -412,30 +423,6 @@ fn a_stop_notice_reports_its_actor_when_it_is_dropped() -> TestResult {
     assert!(matches!(
         taken.as_slice(),
         [ViewInput::Stopped(Stopped::Scheduler)]
-    ));
-    Ok(())
-}
-
-#[test]
-fn a_newer_wake_time_replaces_an_earlier_one_and_other_inputs_keep_their_order() -> TestResult {
-    let (inbox, items) = mailbox();
-    inbox.push(wake_at(Duration::from_millis(1)))?;
-    inbox.push(ViewInput::Renderer(RendererOutput::SceneWake(None)))?;
-    inbox.push(wake_at(Duration::from_millis(2)))?;
-    let surface = window_surface()?;
-    inbox.push(ViewInput::Scheduler(SchedulerOutput::CommitState(surface)))?;
-    inbox.push(wake_at(Duration::from_millis(3)))?;
-    let two = Some(Duration::from_millis(2));
-    let three = Some(Duration::from_millis(3));
-    let taken = items.take()?;
-    assert!(matches!(
-        taken.as_slice(),
-        [
-            ViewInput::Renderer(RendererOutput::SceneWake(None)),
-            ViewInput::Scheduler(SchedulerOutput::WakeAt(second)),
-            ViewInput::Scheduler(SchedulerOutput::CommitState(committed)),
-            ViewInput::Scheduler(SchedulerOutput::WakeAt(third)),
-        ] if *second == two && *committed == surface && *third == three
     ));
     Ok(())
 }
@@ -526,6 +513,7 @@ mod frame_work_hints;
 mod frames;
 mod hosted;
 mod input;
+mod intake;
 mod layers;
 mod outputs;
 mod panel_resizes;

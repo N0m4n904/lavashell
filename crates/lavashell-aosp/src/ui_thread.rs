@@ -83,7 +83,7 @@ impl UiThread {
         &self,
         task: impl FnOnce(&mut Env<'_>) + Send + 'static,
     ) -> Result<(), UiThreadError> {
-        (self.posted.push(UiTask(Box::new(task)))).map_err(UiThreadError::Stopped)
+        (self.posted.deliver(UiTask(Box::new(task)))).map_err(UiThreadError::Stopped)
     }
 }
 

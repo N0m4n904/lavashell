@@ -359,7 +359,9 @@ fn a_surface_attaches_once_and_draws_no_more_once_retired() -> Result<(), TestEr
     let mut state = state()?;
     attach_recording(&mut state, &events)?;
     let twice = state.attach(attach(&events)?);
-    assert!(matches!(twice, Err(StateError::AttachedTwice(attached)) if attached == surface()?));
+    assert!(
+        matches!(twice, Err(failed) if matches!(failed.error, StateError::AttachedTwice(attached) if attached == surface()?))
+    );
     assert!(state.retire(surface()?).is_some());
     let drawn = state.draw(surface()?, frame(1, &SurfaceState::default()), &scene()?);
     assert!(matches!(

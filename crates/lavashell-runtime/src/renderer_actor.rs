@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-mod device_replacements;
 mod error;
+mod gpu;
 
 use crate::backdrop_blurs::BackdropBlurs;
+use crate::scene_pipeline::BuiltSurface;
 use crate::stoppable_actor::{StoppableActor, log_ended_before_stop_request};
-use crate::surface_slots::BuiltSurface;
-use device_replacements::{DeviceNotReplaceable, DeviceReplacements};
 pub use error::{PlatformRendererError, RendererError, RendererStopped};
+use gpu::Gpu;
 use lavashell_actor::{
     Actor, ActorHome, Clock, Closed, Flow, JoinAttempt, JoinError, Merge, MergeEffect, Outlet,
     Sender, SpawnError, Spawned, mailbox_on,
@@ -15,12 +15,12 @@ use lavashell_core::frame::{FrameTime, ThreadCpuClockError, ThreadCpuStamp};
 use lavashell_core::geometry::ScaledViewport;
 use lavashell_core::surface::SurfaceId;
 use lavashell_draw::PathData;
+use lavashell_error_chain::message_chain;
 use lavashell_platform::{
-    CommitOutcome, Drawn, ExportedSurfaceService, FrameOutcome, FrameWorkHints, FrameWorkThread,
-    PresentFrame, Reattach, RendererBackend, RendererSetup, RendererStart, StreamTask,
-    SurfaceAttachment, SurfaceContents, SurfaceControl, SurfaceRenderer,
+    CommitOutcome, Drawn, FrameOutcome, FrameWorkHints, FrameWorkThread, PresentFrame,
+    RendererBackend, RendererSetup, RendererStart, StreamTask, SurfaceAttachment, SurfaceContents,
+    SurfaceControl, SurfaceRenderer,
 };
-use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -86,6 +86,7 @@ pub enum RendererOutput {
     Rendered(Box<Rendered>),
     Committed(SurfaceId, CommitOutcome),
     Retired(SurfaceId),
+    ContentsLost(SurfaceId),
     SceneWake(Option<Duration>),
 }
 
@@ -139,8 +140,7 @@ where
                 RendererActor {
                     backend,
                     setup,
-                    state,
-                    replacements: DeviceReplacements::default(),
+                    gpu: Gpu::Ready(state),
                     backdrop_blurs: BackdropBlurs::default(),
                     clock,
                     observer,
@@ -237,8 +237,7 @@ where
 struct RendererActor<C: SurfaceControl, B: RendererBackend<C>> {
     backend: B,
     setup: RendererSetup,
-    state: StartedRenderer<C, B>,
-    replacements: DeviceReplacements,
+    gpu: Gpu<C, B>,
     backdrop_blurs: BackdropBlurs,
     clock: Arc<dyn Clock>,
     observer: RendererObserver,
@@ -261,54 +260,47 @@ where
     type Error = RendererError<C, B>;
 
     fn handle(&mut self, input: RendererInput<C, B>) -> Result<Flow, RendererError<C, B>> {
-        let deadline = self.state.scene_deadline();
-        let output = match input {
-            RendererInput::Surface(attachment) => self.attachment(attachment)?,
-            RendererInput::Streams(task) => {
-                self.state.run_on_streams(task);
-                None
-            }
+        let deadline = self.gpu.scene_deadline();
+        let mut outputs = Vec::new();
+        match input {
+            RendererInput::Surface(attachment) => self.attachment(attachment, &mut outputs)?,
+            RendererInput::Streams(task) => self.gpu.run_on_streams(task),
             RendererInput::ServiceExportedSurfaces => {
-                if self.state.service_exported_surfaces() == ExportedSurfaceService::Unsupported
-                    && let Some(queue) = &self.setup.exported_surfaces
-                {
-                    queue.close();
-                }
-                None
+                self.gpu.service_exported_surfaces(&self.setup);
             }
             RendererInput::Outline { surface, outline } => {
-                (self.state.set_outline(surface, outline)).map_err(RendererError::Outline)?;
-                None
+                (self.gpu.set_outline(surface, outline)).map_err(RendererError::Outline)?;
             }
             RendererInput::BackdropBlur {
                 surface,
                 window_outline,
             } => {
                 self.backdrop_blurs.blur_within(surface, window_outline);
-                None
             }
             RendererInput::Render {
                 surface,
                 time,
                 scaled_viewport,
                 built,
-            } => Some(self.render(surface, time, scaled_viewport, &built)?),
+            } => self.render(surface, time, scaled_viewport, &built, &mut outputs)?,
             RendererInput::CommitState { surface, built } => {
                 let state = self.backdrop_blurs.committed_state(surface, &built.state);
-                let outcome = (self.state.commit_state(surface, &state))
-                    .map_err(RendererError::CommitState)?;
-                Some(RendererOutput::Committed(surface, outcome))
+                let outcome = match &mut self.gpu {
+                    Gpu::Ready(renderer) => (renderer.commit_state(surface, &state))
+                        .map_err(RendererError::CommitState)?,
+                    Gpu::Restoring(_) => CommitOutcome::AwaitsFrame,
+                };
+                outputs.push(RendererOutput::Committed(surface, outcome));
             }
             RendererInput::AdvanceScene(scaled_viewport) => {
-                let advanced = self.state.advance_scene(scaled_viewport, self.clock.now());
-                let _skipped_on_a_replaced_device =
-                    self.recover_lost_device(advanced, RendererError::AdvanceScene)?;
-                None
+                self.advance_scene(scaled_viewport, &mut outputs)?;
             }
             RendererInput::Stop => return Ok(Flow::Stop),
-        };
-        let wake = scene_wake(deadline, self.state.scene_deadline());
-        let sent = (output.into_iter().chain(wake)).try_for_each(&mut self.observer);
+        }
+        if let Some(wake) = scene_wake(deadline, self.gpu.scene_deadline()) {
+            outputs.push(wake);
+        }
+        let sent = outputs.into_iter().try_for_each(&mut self.observer);
         Ok(sent.map_or(Flow::Stop, |()| Flow::Continue))
     }
 }
@@ -321,27 +313,81 @@ where
     fn attachment(
         &mut self,
         attachment: SurfaceAttachment<C, B::Surface>,
-    ) -> Result<Option<RendererOutput>, RendererError<C, B>> {
+        outputs: &mut Vec<RendererOutput>,
+    ) -> Result<(), RendererError<C, B>> {
         match attachment {
             SurfaceAttachment::Attach(attach) => {
-                if self.lost_device_is_replaceable() {
-                    self.replace_device()?;
+                match &self.gpu {
+                    Gpu::Ready(state) if state.device_lost() => {
+                        outputs.extend(self.gpu.replace_lost(&self.backend, &self.setup));
+                    }
+                    Gpu::Ready(_) => {}
+                    Gpu::Restoring(_) => {
+                        outputs.extend(self.gpu.try_restore(&self.backend, &self.setup));
+                    }
                 }
-                (self.state.attach(*attach)).map_err(RendererError::Attach)?;
-                Ok(None)
+                match &mut self.gpu {
+                    Gpu::Ready(state) => {
+                        (state.attach(*attach))
+                            .map_err(|failed| RendererError::Attach(failed.error))?;
+                    }
+                    Gpu::Restoring(restoring) => {
+                        (restoring.attach(*attach)).map_err(RendererError::AttachedTwice)?;
+                    }
+                }
+                Ok(())
             }
             SurfaceAttachment::Control { surface, message } => {
-                let control = (self.state.control_mut(surface))
+                let control = (self.gpu.control_mut(surface))
                     .ok_or(RendererError::UnknownSurface(surface))?;
                 control.receive(message);
-                Ok(None)
+                Ok(())
             }
             SurfaceAttachment::Detach(surface) => {
                 self.backdrop_blurs.forget(surface);
-                drop(self.state.retire(surface));
-                Ok(Some(RendererOutput::Retired(surface)))
+                self.gpu.detach(surface);
+                outputs.push(RendererOutput::Retired(surface));
+                Ok(())
             }
         }
+    }
+
+    fn recover_lost_device<E: std::error::Error>(
+        &mut self,
+        error: E,
+        wrap: fn(E) -> RendererError<C, B>,
+        outputs: &mut Vec<RendererOutput>,
+    ) -> Result<(), RendererError<C, B>> {
+        if !self.gpu.device_lost() {
+            return Err(wrap(error));
+        }
+        log::warn!(
+            "the GPU device was lost during a renderer operation: {}",
+            message_chain(&error)
+        );
+        outputs.extend(self.gpu.replace_lost(&self.backend, &self.setup));
+        Ok(())
+    }
+
+    fn advance_scene(
+        &mut self,
+        scaled_viewport: ScaledViewport,
+        outputs: &mut Vec<RendererOutput>,
+    ) -> Result<(), RendererError<C, B>> {
+        if matches!(self.gpu, Gpu::Restoring(_)) {
+            outputs.extend(self.gpu.try_restore(&self.backend, &self.setup));
+        }
+        let Gpu::Ready(state) = &mut self.gpu else {
+            return Ok(());
+        };
+        if state.device_lost() {
+            outputs.extend(self.gpu.replace_lost(&self.backend, &self.setup));
+            return Ok(());
+        }
+        if let Err(error) = state.advance_scene(scaled_viewport, self.clock.now()) {
+            self.recover_lost_device(error, RendererError::AdvanceScene, outputs)?;
+        }
+        Ok(())
     }
 
     fn render(
@@ -350,35 +396,61 @@ where
         time: FrameTime,
         scaled_viewport: ScaledViewport,
         built: &BuiltSurface,
-    ) -> Result<RendererOutput, RendererError<C, B>> {
+        outputs: &mut Vec<RendererOutput>,
+    ) -> Result<(), RendererError<C, B>> {
         let (started_at, cpu_start) = (self.clock.now(), ThreadCpuStamp::now());
+        if matches!(self.gpu, Gpu::Restoring(_)) {
+            outputs.extend(self.gpu.try_restore(&self.backend, &self.setup));
+        }
         let blur = self.backdrop_blurs.blur_frame(
             surface,
             &built.state,
             built.scene.at(time.presentation),
             scaled_viewport.viewport.size,
         );
-        let frame = PresentFrame {
-            time,
-            scaled_viewport,
-            present_at: (self.state.control_mut(surface))
-                .and_then(|control| control.presentation_time(&time)),
-            state: &blur.state,
+        let drawn = match &mut self.gpu {
+            Gpu::Ready(state) => {
+                let frame = PresentFrame {
+                    time,
+                    scaled_viewport,
+                    present_at: (state.control_mut(surface))
+                        .and_then(|control| control.presentation_time(&time)),
+                    state: &blur.state,
+                };
+                state.draw(surface, frame, &built.scene)
+            }
+            Gpu::Restoring(_) => Ok(Drawn::unmeasured(FrameOutcome::Pending)),
         };
-        let drawn = self.state.draw(surface, frame, &built.scene);
-        let drawn = (self.recover_lost_device(drawn, RendererError::Draw)?)
-            .unwrap_or(Drawn::unmeasured(FrameOutcome::Stale));
+        let drawn = match drawn {
+            Ok(drawn) => drawn,
+            Err(error) => {
+                self.recover_lost_device(error, RendererError::Draw, outputs)?;
+                let outcome = match self.gpu {
+                    Gpu::Ready(_) => FrameOutcome::Stale,
+                    Gpu::Restoring(_) => FrameOutcome::Pending,
+                };
+                Drawn::unmeasured(outcome)
+            }
+        };
         if drawn.outcome == FrameOutcome::Shown {
             self.backdrop_blurs.mark_shown(blur);
-            self.replacements.count_shown_frame();
         }
         let cpu_time = cpu_start.and_then(ThreadCpuStamp::elapsed);
-        if let Some(control) = self.state.control_mut(surface) {
+        if let Some(control) = self.gpu.control_mut(surface) {
             control.measured(cpu_time);
         }
-        let contents =
-            (self.state.contents(surface, scaled_viewport)).map_err(RendererError::ReadContents)?;
-        Ok(RendererOutput::Rendered(Box::new(Rendered {
+        let contents = match &self.gpu {
+            Gpu::Ready(state) => state.contents(surface, scaled_viewport),
+            Gpu::Restoring(_) => Ok(SurfaceContents::Outdated),
+        };
+        let contents = match contents {
+            Ok(contents) => contents,
+            Err(error) => {
+                self.recover_lost_device(error, RendererError::ReadContents, outputs)?;
+                SurfaceContents::Outdated
+            }
+        };
+        outputs.push(RendererOutput::Rendered(Box::new(Rendered {
             surface,
             time,
             scaled_viewport,
@@ -387,55 +459,8 @@ where
             next_change: built.scene.next_change(time.presentation),
             cpu_time,
             work_duration: self.clock.now().saturating_sub(started_at),
-        })))
-    }
-
-    fn recover_lost_device<T, E>(
-        &mut self,
-        result: Result<T, E>,
-        fail: fn(E) -> RendererError<C, B>,
-    ) -> Result<Option<T>, RendererError<C, B>> {
-        match result {
-            Ok(value) => Ok(Some(value)),
-            Err(_failed_on_the_lost_device) if self.lost_device_is_replaceable() => {
-                self.replace_device()?;
-                Ok(None)
-            }
-            Err(error) => Err(fail(error)),
-        }
-    }
-
-    fn lost_device_is_replaceable(&mut self) -> bool {
-        if !self.state.device_lost_after_a_finished_frame() {
-            return false;
-        }
-        (self.replacements.may_replace())
-            .inspect_err(|refusal| {
-                let DeviceNotReplaceable {
-                    shown_on_the_lost_device,
-                    shown_frames_it_had_to_exceed,
-                } = refusal;
-                log::warn!(
-                    "the GPU device that replaced a lost one was lost after \
-                     {shown_on_the_lost_device} shown frames, before it showed more than \
-                     {shown_frames_it_had_to_exceed}, so the renderer does not replace it again"
-                );
-            })
-            .is_ok()
-    }
-
-    fn replace_device(&mut self) -> Result<(), RendererError<C, B>> {
-        log::warn!("the GPU device was lost after it finished a frame, and a new one replaces it");
-        self.replacements.record_replacement();
-        let start = RendererStart::ReplacingALostDevice;
-        let started = (self.backend.start(&self.setup, start)).map_err(RendererError::Start)?;
-        let mut lost = mem::replace(&mut self.state, started);
-        self.state.adopt_streams(lost.take_streams());
-        (lost.into_reattachments().into_iter()).try_for_each(|Reattach { attach, outline }| {
-            let surface = attach.surface;
-            (self.state.attach(attach)).map_err(RendererError::Attach)?;
-            (self.state.set_outline(surface, outline)).map_err(RendererError::Outline)
-        })
+        })));
+        Ok(())
     }
 }
 

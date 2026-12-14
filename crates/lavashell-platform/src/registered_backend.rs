@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::{
-    Attach, Backend, CommitOutcome, Drawn, ExportedSurfaceService, FrameOutcome, PresentFrame,
-    Reattach, RendererBackend, RendererSetup, RendererStart, StreamTask, SurfaceContents,
-    SurfaceControl, SurfaceRenderer,
+    Attach, AttachError, Backend, CommitOutcome, Drawn, ExportedSurfaceService, FrameOutcome,
+    PresentFrame, Reattach, RendererBackend, RendererSetup, RendererStart, StreamTask,
+    SurfaceContents, SurfaceControl, SurfaceRenderer,
 };
 use erased_renderer::ErasedRenderer;
 use lavashell_core::frame::{FrameTime, ThreadCpuClockError};
@@ -127,7 +127,10 @@ impl<C: SurfaceControl, S> SurfaceRenderer<C, S, ()> for RegisteredSurfaceRender
     type CommitError = RendererFailure;
     type CarriedStreams = ();
 
-    fn attach(&mut self, attach: Attach<C, S>) -> Result<(), RendererFailure> {
+    fn attach(
+        &mut self,
+        attach: Attach<C, S>,
+    ) -> Result<(), Box<AttachError<RendererFailure, C, S>>> {
         self.renderer.attach(attach)
     }
 
@@ -204,8 +207,8 @@ impl<C: SurfaceControl, S> SurfaceRenderer<C, S, ()> for RegisteredSurfaceRender
         self.renderer.commit_state(surface, state)
     }
 
-    fn device_lost_after_a_finished_frame(&mut self) -> bool {
-        self.renderer.device_lost_after_a_finished_frame()
+    fn device_lost(&self) -> bool {
+        self.renderer.device_lost()
     }
 }
 

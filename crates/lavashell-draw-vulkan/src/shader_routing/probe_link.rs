@@ -65,7 +65,7 @@ impl ProbeLink {
         sent: impl FnOnce(Self) -> CalibrationState,
     ) -> Option<CalibrationState> {
         let delivered =
-            (self.requests.as_ref()).is_some_and(|requests| requests.push(request).is_ok());
+            (self.requests.as_ref()).is_some_and(|requests| requests.deliver(request).is_ok());
         if delivered {
             Some(sent(self))
         } else {

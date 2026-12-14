@@ -132,7 +132,7 @@ impl CacheWriter {
     pub fn replace(&self, bytes: Vec<u8>) -> Result<(), CacheWriterStopped> {
         Ok(self
             .writes
-            .push(CacheWrite::Replace(CacheBody::Bytes(bytes)))?)
+            .deliver(CacheWrite::Replace(CacheBody::Bytes(bytes)))?)
     }
 
     pub fn replace_from(
@@ -140,7 +140,7 @@ impl CacheWriter {
         produce: impl FnOnce() -> Option<Vec<u8>> + Send + 'static,
     ) -> Result<(), CacheWriterStopped> {
         let body = CacheBody::Deferred(Box::new(produce));
-        Ok(self.writes.push(CacheWrite::Replace(body))?)
+        Ok(self.writes.deliver(CacheWrite::Replace(body))?)
     }
 
     pub fn stop(&mut self) -> Result<(), JoinError<Infallible>> {
@@ -162,7 +162,7 @@ impl CacheWriter {
         let Some(actor) = self.actor.take() else {
             return Ok(());
         };
-        match self.writes.push(CacheWrite::Stop { last }) {
+        match self.writes.deliver(CacheWrite::Stop { last }) {
             Ok(()) | Err(Closed) => {}
         }
         actor.join()

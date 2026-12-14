@@ -252,7 +252,7 @@ impl ProbeWorker {
         {
             self.backend.retire_surface(finished.target.key());
         }
-        self.replies.push(ProbeReply::Calibrated(table))?;
+        self.replies.deliver(ProbeReply::Calibrated(table))?;
         Ok(Flow::Continue)
     }
 
@@ -268,7 +268,7 @@ impl ProbeWorker {
             self.backend.pipelines_mut().prepare([key])?;
         }
         let pipelines = self.backend.pipelines().built(keys);
-        self.replies.push(ProbeReply::Prebuilt {
+        self.replies.deliver(ProbeReply::Prebuilt {
             partition,
             pipelines,
         })?;

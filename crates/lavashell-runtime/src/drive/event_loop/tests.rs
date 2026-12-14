@@ -10,7 +10,7 @@ use crate::session_lock::{self, LockConfiguration, SessionLock};
 use crate::test_error::{TestError, TestResult};
 use crate::test_event_loop::WakeOrder;
 use crate::test_host::{created, host, runtime_setup};
-use crate::test_renderer::{DeviceLoss, TestBackend, TestRendererError};
+use crate::test_renderer::{TestBackend, TestRendererError};
 use crate::view_actor::ViewError;
 use crate::view_messages::MessageSender;
 use crate::window::Window;
@@ -323,7 +323,7 @@ fn a_renderer_that_fails_on_the_event_loop_ends_the_run_with_its_failure() -> Te
     for order in WakeOrder::ALL {
         let (starts, started) = mpsc::channel();
         let platform = LoopPlatform {
-            backend: TestBackend::losing_devices([DeviceLoss::WhileDrawing(1)], starts),
+            backend: TestBackend::failing_draw(starts),
             ..platform_waking(order)
         };
         let run = LoopRun::start_on(runtime_setup(vec![empty_window()]), UPTIME, platform);
@@ -332,7 +332,7 @@ fn a_renderer_that_fails_on_the_event_loop_ends_the_run_with_its_failure() -> Te
             matches!(
                 run.take_outcome(),
                 Some(Err(RunError::RunRenderer(JoinError::Failed(
-                    RendererError::Draw(TestRendererError::DeviceLost)
+                    RendererError::Draw(TestRendererError::DrawFailed)
                 ))))
             ),
             "{order:?}"

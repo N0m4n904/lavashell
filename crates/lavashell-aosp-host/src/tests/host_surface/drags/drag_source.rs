@@ -558,8 +558,8 @@ fn a_removed_screen_cancels_its_running_drag_and_refuses_later_drags_as_closed()
         let car_output = car.output();
         let car_mouse = PointerDevice(car_output.0);
         car.surface_created(window(&car_surface));
-        let created = create_on(second_surface()?, car_output);
-        dragging.requests.push(PlatformRequest::Surface(created))?;
+        let created = PlatformRequest::Surface(create_on(second_surface()?, car_output));
+        dragging.requests.deliver(created)?;
         dragging.wait_for_attach(second_surface()?)?;
         car.attach_drags(RecordedControl(control));
         car.motion(mouse(MouseAction::Button {

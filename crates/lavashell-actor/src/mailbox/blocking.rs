@@ -1,23 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{Closed, Offered, Receiver, Sender, State, take_waiting};
+use super::{Closed, Receiver, State, take_waiting};
 use crate::Merge;
 use crate::lock::wait_unpoisoned;
 
 impl<T: Merge> State<T> {
     fn awaits_items(&self) -> bool {
         self.waiting.is_empty() && !self.senders_gone()
-    }
-}
-
-impl<T: Merge> Sender<T> {
-    pub fn push(&self, item: T) -> Result<(), Closed> {
-        if self.offer(item)? == Offered::Arrived {
-            return Ok(());
-        }
-        let state = wait_unpoisoned(&self.shared.opened, self.shared.lock()?, |state| {
-            state.receiving && state.holds(&self.id)
-        })?;
-        if state.receiving { Ok(()) } else { Err(Closed) }
     }
 }
 

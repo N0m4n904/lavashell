@@ -124,7 +124,7 @@ fn a_served_host_scrolls_by_the_scroll_factors_of_its_start_configuration() -> R
     let changing = host.clone();
     screen.surface_created(window(&DisplaySurface::new(SIDE, SIDE)));
     let (requests, received) = mailbox();
-    requests.push(PlatformRequest::Surface(create(first_surface()?)))?;
+    requests.deliver(PlatformRequest::Surface(create(first_surface()?)))?;
     let (sender, sent) = mailbox();
     let reports = reports_sent_to(&sender, &KeptReports::default());
     drop(sender);

@@ -107,7 +107,7 @@ impl Connection {
     }
 
     pub(super) fn send_outgoing(&self, message: OutgoingHostMessage) -> Result<(), Closed> {
-        (self.outgoing.as_ref()).ok_or(Closed)?.push(message)
+        (self.outgoing.as_ref()).ok_or(Closed)?.deliver(message)
     }
 }
 
@@ -242,7 +242,7 @@ impl Served {
     }
 
     fn arrive(&self, arrival: Arrival) -> Flow {
-        match self.arrivals.push(arrival) {
+        match self.arrivals.deliver(arrival) {
             Ok(()) => Flow::Serving,
             Err(Closed) => Flow::Stopped,
         }
@@ -256,7 +256,7 @@ impl Drop for PanicNotice {
         if thread::panicking()
             && self
                 .0
-                .push(Arrival::Detached(GuestDetached::Panicked))
+                .deliver(Arrival::Detached(GuestDetached::Panicked))
                 .is_err()
         {
             log::debug!("the thread serving the guest panicked after the host ended");

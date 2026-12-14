@@ -4,12 +4,11 @@ use super::{Stopped, ViewError, ViewInput, observer};
 use crate::controls_actor::{PlatformControlsError, SurfaceControls};
 use crate::renderer_actor::{PlatformRendererError, Renderer, RendererInput, RendererStopped};
 use crate::run::RunError;
-use crate::scene_pipeline::{self, ScenePipeline};
+use crate::scene_pipeline::{self, BuiltSurface, ScenePipeline};
 use crate::scheduler::RedrawPolicy;
 use crate::scheduler_actor::{self, SchedulerRun};
 use crate::start_failure::StartFailure;
 use crate::stoppable_actor::{StartedActors, StoppableActor};
-use crate::surface_slots::BuiltSurface;
 use lavashell_actor::{ActorHome, Clock, Closed, JoinAttempt, JoinError, Outlet, Sender};
 use lavashell_core::surface::SurfaceId;
 use lavashell_platform::{FrameWorkHints, RenderedPlatform, RendererSetup, Reports};
@@ -65,11 +64,13 @@ impl<P: RenderedPlatform> Actors<P> {
             frame_work_hints,
         } = setup;
         let builder = observer(inbox, ViewInput::Builder, Stopped::Scene);
+        let intake_opened = inbox.outlet(|()| ViewInput::SceneIntakeOpened);
         let scene = ScenePipeline::start_with_hints(
             home,
             builder,
             clock.as_ref(),
             frame_work_hints.as_ref(),
+            Some(intake_opened),
         )
         .map_err(ViewError::from)?;
         let scheduler_outputs = observer(inbox, ViewInput::Scheduler, Stopped::Scheduler);

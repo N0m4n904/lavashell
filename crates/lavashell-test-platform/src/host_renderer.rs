@@ -8,9 +8,9 @@ use lavashell_draw::{
 };
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use lavashell_platform::{
-    Attach, Backend, CommitOutcome, Drawn, FrameOutcome, HeadlessRendererBackend, PresentFrame,
-    Reattach, RendererBackend, RendererSetup, RendererStart, StreamTask, SurfaceContents,
-    SurfaceControl, SurfaceRenderer,
+    Attach, AttachError, Backend, CommitOutcome, Drawn, FrameOutcome, HeadlessRendererBackend,
+    PresentFrame, Reattach, RendererBackend, RendererSetup, RendererStart, StreamTask,
+    SurfaceContents, SurfaceControl, SurfaceRenderer,
 };
 use lavashell_renderer::{
     DamageMode, FramePlanError, FrameRequest, Painter, StreamFrames, SurfacePaint,
@@ -18,7 +18,6 @@ use lavashell_renderer::{
 use lavashell_store::{SelectionError, Store};
 use lavashell_test_draw_reference::HostTarget;
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use std::convert::Infallible;
 use std::time::Duration;
 
@@ -208,16 +207,26 @@ impl<C: HostFrameControl> SurfaceRenderer<C, (), ()> for HostRenderer<C> {
     type CommitError = HostRendererError<C::Error>;
     type CarriedStreams = ();
 
-    fn attach(&mut self, attach: Attach<C, ()>) -> Result<(), HostRendererError<C::Error>> {
-        let Entry::Vacant(entry) = self.surfaces.entry(attach.surface) else {
-            return Err(HostRendererError::AttachedTwice(attach.surface));
-        };
-        let _attached_surface_is_not_needed = entry.insert(HostSurface {
-            attach,
-            paint: SurfacePaint::new(self.damage, None),
-            target: None,
-            drawn: None,
-        });
+    fn attach(
+        &mut self,
+        attach: Attach<C, ()>,
+    ) -> Result<(), Box<AttachError<HostRendererError<C::Error>, C, ()>>> {
+        if self.surfaces.contains_key(&attach.surface) {
+            let surface = attach.surface;
+            return Err(AttachError::boxed(
+                HostRendererError::AttachedTwice(surface),
+                attach,
+            ));
+        }
+        drop(self.surfaces.insert(
+            attach.surface,
+            HostSurface {
+                attach,
+                paint: SurfacePaint::new(self.damage, None),
+                target: None,
+                drawn: None,
+            },
+        ));
         Ok(())
     }
 
@@ -321,7 +330,7 @@ impl<C: HostFrameControl> SurfaceRenderer<C, (), ()> for HostRenderer<C> {
             .map_err(HostRendererError::CommitState)
     }
 
-    fn device_lost_after_a_finished_frame(&mut self) -> bool {
+    fn device_lost(&self) -> bool {
         false
     }
 }

@@ -93,7 +93,7 @@ impl SurfaceControl for FrameCapture {
 
     fn measured(&mut self, render_cpu: Result<Duration, ThreadCpuClockError>) {
         if let Some(frame) = self.presented.take() {
-            let _script_gone_after_the_run = self.shown.push(ShownFrame {
+            let _script_gone_after_the_run = self.shown.deliver(ShownFrame {
                 surface: self.surface,
                 color_space: self.color_space,
                 time: frame.time,

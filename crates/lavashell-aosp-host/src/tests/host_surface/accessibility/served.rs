@@ -22,7 +22,7 @@ fn a_served_host_screen_reads_the_tree_and_performs_actions_through_its_methods(
     let (host, screen) = host_with(configuration(ColorScheme::Light))?;
     screen.surface_created(window(&DisplaySurface::new(SIDE, SIDE)));
     let (requests, received) = mailbox();
-    requests.push(PlatformRequest::Surface(create(first_surface()?)))?;
+    requests.deliver(PlatformRequest::Surface(create(first_surface()?)))?;
     let (sender, sent) = mailbox();
     let reports = reports_sent_to(&sender, &KeptReports::default());
     drop(sender);
@@ -41,7 +41,7 @@ fn a_served_host_screen_reads_the_tree_and_performs_actions_through_its_methods(
         let mut taken = take_until(&sent, &activated)?;
         let tree = Box::new(Fixture::new().update());
         let surface = first_surface()?;
-        requests.push(PlatformRequest::Accessibility(
+        requests.deliver(PlatformRequest::Accessibility(
             AccessibilityRequest::Publish { surface, tree },
         ))?;
         let published = recorded.changes.recv().map_err(TestError::Unanswered)?;

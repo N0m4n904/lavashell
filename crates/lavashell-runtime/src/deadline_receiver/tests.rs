@@ -19,8 +19,8 @@ impl Merge for Number {
 #[test]
 fn items_that_waited_before_the_receiver_existed_are_returned() -> TestResult {
     let (sender, items) = mailbox();
-    sender.push(Number(1))?;
-    sender.push(Number(2))?;
+    sender.deliver(Number(1))?;
+    sender.deliver(Number(2))?;
     drop(sender);
     let receiver = DeadlineReceiver::new(items, &SystemClock::start())?;
     assert_eq!(
@@ -38,7 +38,7 @@ fn items_that_waited_before_the_receiver_existed_are_returned() -> TestResult {
 fn an_item_that_arrives_during_the_wait_ends_it() -> TestResult {
     let (sender, items) = mailbox();
     let receiver = DeadlineReceiver::new(items, &SystemClock::start())?;
-    let pusher = thread::spawn(move || sender.push(Number(1)));
+    let pusher = thread::spawn(move || sender.deliver(Number(1)));
     assert_eq!(
         receiver.take_until(None)?,
         Arrival::Received(Received::Items(vec![Number(1)]))
@@ -76,7 +76,7 @@ fn a_deadline_that_passed_ends_the_wait_without_an_item() -> TestResult {
 fn an_item_that_waits_is_returned_although_the_deadline_passed() -> TestResult {
     let (sender, items) = mailbox();
     let receiver = DeadlineReceiver::new(items, &SystemClock::start())?;
-    sender.push(Number(1))?;
+    sender.deliver(Number(1))?;
     assert_eq!(
         receiver.take_until(Some(Duration::ZERO))?,
         Arrival::Received(Received::Items(vec![Number(1)]))
@@ -88,7 +88,7 @@ fn an_item_that_waits_is_returned_although_the_deadline_passed() -> TestResult {
 fn a_wait_after_a_taken_item_ends_at_its_deadline() -> TestResult {
     let (sender, items) = mailbox();
     let receiver = DeadlineReceiver::new(items, &SystemClock::start())?;
-    sender.push(Number(1))?;
+    sender.deliver(Number(1))?;
     assert_eq!(
         receiver.take_until(None)?,
         Arrival::Received(Received::Items(vec![Number(1)]))
@@ -119,7 +119,7 @@ fn a_deadline_ahead_ends_the_wait_once_it_passed() -> TestResult {
 fn an_item_that_arrives_before_a_deadline_ahead_ends_the_wait() -> TestResult {
     let (sender, items) = mailbox();
     let receiver = DeadlineReceiver::new(items, &SystemClock::start())?;
-    let pusher = thread::spawn(move || sender.push(Number(1)));
+    let pusher = thread::spawn(move || sender.deliver(Number(1)));
     let deadline = Duration::from_secs(3600);
     assert_eq!(
         receiver.take_until(Some(deadline))?,

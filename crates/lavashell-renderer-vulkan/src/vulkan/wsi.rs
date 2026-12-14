@@ -132,10 +132,6 @@ impl SurfaceTarget {
         self.chain.as_ref().map(|chain| chain.depth)
     }
 
-    pub(super) fn finish_frames(&mut self) -> Result<(), Error> {
-        (self.chain.as_mut()).map_or(Ok(()), Chain::finish_frames)
-    }
-
     pub fn contents(
         &self,
         size: PixelSize,
@@ -266,13 +262,6 @@ impl Chain {
         } else {
             Ok(FrameSlot::Busy)
         }
-    }
-
-    fn finish_frames(&mut self) -> Result<(), Error> {
-        while let Some(oldest) = self.frames.pop_front() {
-            oldest.wait().map_err(Error::WaitFrame)?;
-        }
-        Ok(())
     }
 
     fn refresh_if_changed(&mut self, frame_refresh: Option<Duration>) {

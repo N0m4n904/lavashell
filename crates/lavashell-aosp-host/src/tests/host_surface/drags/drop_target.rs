@@ -88,7 +88,7 @@ impl Dragging<'_> {
             SurfaceRequest::Release(first_surface()?),
             create(second_surface()?),
         ] {
-            self.requests.push(PlatformRequest::Surface(request))?;
+            self.requests.deliver(PlatformRequest::Surface(request))?;
         }
         self.wait_for_attach(second_surface()?)?;
         assert!(self.arrived()?.is_empty());

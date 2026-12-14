@@ -78,7 +78,7 @@ fn compose_frame(
 ) -> Result<(Option<SurfaceChange>, Option<Size>), TestError> {
     compose_until_built(views, sequence)?;
     let surface = window_surface()?;
-    let built = views.actor.actors.scene.built(surface);
+    let built = views.actor.built_surface(surface);
     let records = views.actor.surfaces.records();
     let viewport = (records.open_viewport(surface)).map(|viewport| viewport.size);
     assert_eq!(composed.get(), viewport);

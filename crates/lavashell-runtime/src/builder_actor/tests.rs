@@ -9,7 +9,7 @@ fn observer() -> BuilderObserver {
 #[test]
 fn the_choreographer_stops_once_the_scene_builder_is_gone() {
     let (choreographer, inbox) = mailbox();
-    drop(BuilderActor::new(Arc::default(), choreographer, observer()));
+    drop(BuilderActor::new(choreographer, observer()));
     let stopped = inbox.take();
     assert!(matches!(stopped.as_deref(), Ok([ChoreographerInput::Stop])));
 }
@@ -19,7 +19,7 @@ fn the_scene_builder_keeps_handling_its_inputs_once_the_choreographer_stopped()
 -> Result<(), ApplyError> {
     let (choreographer, inbox) = mailbox();
     drop(inbox);
-    let mut builder = BuilderActor::new(Arc::default(), choreographer, observer());
+    let mut builder = BuilderActor::new(choreographer, observer());
     let flow = builder.handle(BuilderInput::Frames(Vec::new()))?;
     assert!(matches!(flow, Flow::Continue));
     Ok(())

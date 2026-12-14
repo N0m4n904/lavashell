@@ -165,7 +165,7 @@ fn configured_window(surface: SurfaceId) -> PlatformEvent {
 }
 
 fn grafted_fills(views: &Views, surface: SurfaceId, color: Color) -> Vec<Rect> {
-    let built = views.actor.actors.scene.built(surface);
+    let built = views.actor.built_surface(surface);
     let presented = built.scene.at(Duration::ZERO);
     let leaves = presented.paint_order().leaves();
     leaves
@@ -184,7 +184,7 @@ fn grafted_fills(views: &Views, surface: SurfaceId, color: Color) -> Vec<Rect> {
 }
 
 fn grafted_leaves(views: &Views, surface: SurfaceId) -> usize {
-    let built = views.actor.actors.scene.built(surface);
+    let built = views.actor.built_surface(surface);
     let presented = built.scene.at(Duration::ZERO);
     (presented.paint_order().leaves())
         .filter(|leaf| leaf.key.namespace != SceneTree::ROOT)
@@ -625,24 +625,7 @@ fn a_scrolling_hosted_guest_updates_through_slots_without_composing_the_host() -
             ..FrameTime::default()
         },
     )?;
-    loop {
-        let Arrival::Received(Received::Items(items)) =
-            views.inputs.take_until(None).map_err(ViewError::from)?
-        else {
-            return Err(TestError::Missing("the built slot frame of the window"));
-        };
-        if items.into_iter().any(|item| {
-            matches!(
-                item,
-                ViewInput::Builder(BuilderReport::Built {
-                    surface: built_surface,
-                    sequence: Some(built),
-                }) if built_surface == surface && built.0 == 2
-            )
-        }) {
-            break;
-        }
-    }
+    wait_until_built(&mut views, surface, 2)?;
     let after = views
         .actor
         .surfaces

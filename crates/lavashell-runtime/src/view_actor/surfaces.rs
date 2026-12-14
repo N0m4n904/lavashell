@@ -137,6 +137,7 @@ impl<P: RenderedPlatform> ViewActor<P> {
     }
 
     fn forget_surface(&mut self, id: SurfaceId) -> Result<(), ViewError> {
+        drop(self.built.remove(&id));
         self.schedule(SchedulerInput::Closed(id));
         self.forget_window_state(id);
         self.transfers
@@ -167,6 +168,7 @@ impl<P: RenderedPlatform> ViewActor<P> {
     }
 
     pub(super) fn retire_surface(&mut self, id: SurfaceId) -> Result<(), ViewError> {
+        drop(self.built.remove(&id));
         (self.actors.scene.retire(id)).map_err(|Closed| ViewError::Stopped(Stopped::Scene))?;
         self.surfaces.records_mut().retire(id);
         Ok(())

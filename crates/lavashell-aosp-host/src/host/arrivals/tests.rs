@@ -27,7 +27,7 @@ fn items_pushed_before_the_senders_left_arrive_with_the_news_that_they_left()
 -> Result<(), TestError> {
     let (sender, arrivals) = polled_mailbox()?;
     for item in 0..3 {
-        sender.push(Arrival(item))?;
+        sender.deliver(Arrival(item))?;
     }
     drop(sender);
     let Arrived { items, senders } = arrivals.take()?;
@@ -41,7 +41,7 @@ fn an_item_pushed_after_a_take_wakes_the_polling_thread_again() -> Result<(), Te
     let (sender, arrivals) = polled_mailbox()?;
     let Arrived { items, senders } = arrivals.take()?;
     assert!(items.is_empty() && matches!(senders, Senders::Remain));
-    sender.push(Arrival(1))?;
+    sender.deliver(Arrival(1))?;
     assert_eq!(wait_for_ready([((), arrivals.poll_fd())])?, [()]);
     let Arrived { items, senders } = arrivals.take()?;
     assert!(items == [Arrival(1)] && matches!(senders, Senders::Remain));

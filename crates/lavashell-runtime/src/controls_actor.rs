@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::scene_pipeline::BuiltSurface;
 use crate::stoppable_actor::{StoppableActor, log_ended_before_stop_request};
-use crate::surface_slots::BuiltSurface;
 use lavashell_actor::{
     Actor, ActorHome, Clock, Closed, Flow, JoinAttempt, JoinError, Merge, MergeEffect, Outlet,
     Sender, SpawnError, Spawned, mailbox_on,
@@ -9,7 +9,6 @@ use lavashell_core::surface::{SurfaceId, SurfaceState};
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use lavashell_platform::{CommitOutcome, Platform, SurfaceAttachment, SurfaceControl};
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use std::sync::Arc;
 
 pub(crate) enum ControlsInput<C: SurfaceControl> {
@@ -158,11 +157,11 @@ impl<C: SurfaceControl> SurfaceControlTable<C> {
         &mut self,
         surface: SurfaceId,
         control: C,
-    ) -> Result<(), ControlsError<C::Error>> {
-        let Entry::Vacant(entry) = self.controls.entry(surface) else {
-            return Err(ControlsError::AttachedTwice(surface));
-        };
-        let _attached_control_is_not_needed = entry.insert(control);
+    ) -> Result<(), (ControlsError<C::Error>, C)> {
+        if self.controls.contains_key(&surface) {
+            return Err((ControlsError::AttachedTwice(surface), control));
+        }
+        drop(self.controls.insert(surface, control));
         Ok(())
     }
 
@@ -198,7 +197,12 @@ impl<C: SurfaceControl> Actor for ControlsActor<C> {
     fn handle(&mut self, input: ControlsInput<C>) -> Result<Flow, ControlsError<C::Error>> {
         let output = match input {
             ControlsInput::Attach { surface, control } => {
-                self.controls.attach(surface, control)?;
+                self.controls
+                    .attach(surface, control)
+                    .map_err(|(error, control)| {
+                        drop(control);
+                        error
+                    })?;
                 None
             }
             ControlsInput::Control { surface, message } => {

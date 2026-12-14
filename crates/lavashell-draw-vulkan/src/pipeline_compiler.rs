@@ -217,7 +217,7 @@ impl PipelineCompiler {
             merge_built_pipelines(&mut self.built_pipelines);
             self.built_since_merge = false;
         }
-        match self.replies.push(reply) {
+        match self.replies.deliver(reply) {
             Ok(()) if open || !self.live.is_empty() || !self.prebuild.is_empty() => {
                 Ok(StepOutcome::Processed)
             }
@@ -321,7 +321,7 @@ impl AsyncCompiler {
         };
         let delivered = cancelled.into_iter().all(|key| {
             link.commands
-                .push(CompileCommand::AlreadyBuilt(key))
+                .deliver(CompileCommand::AlreadyBuilt(key))
                 .is_ok()
         });
         if delivered {
@@ -365,8 +365,8 @@ impl AsyncCompiler {
                 CompilePriority::Live => CompileCommand::Live(key),
                 CompilePriority::Prebuild => CompileCommand::Prebuild(key),
             };
-            link.commands.push(command).is_ok()
-        }) && link.wakes.push(CompileWake).is_ok();
+            link.commands.deliver(command).is_ok()
+        }) && link.wakes.deliver(CompileWake).is_ok();
         if delivered {
             Some(self)
         } else {

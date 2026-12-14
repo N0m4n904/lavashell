@@ -153,14 +153,14 @@ impl StatusPanel {
             else {
                 return Err(TestError::Missing("the built state of the panel"));
             };
-            if items.iter().any(|item| {
-                matches!(
-                    item,
-                    ViewInput::Builder(BuilderReport::StateChanged { surface })
-                        if *surface == self.surface
-                )
-            }) {
-                return Ok(());
+            for item in items {
+                if let ViewInput::Builder(report @ BuilderReport::StateChanged { surface, .. }) =
+                    item
+                    && surface == self.surface
+                {
+                    self.views.actor.scene_report(report);
+                    return Ok(());
+                }
             }
         }
     }
@@ -194,7 +194,7 @@ impl StatusPanel {
     }
 
     pub(super) fn acknowledges(&self, token: ConfigureToken) -> bool {
-        let built = self.views.actor.actors.scene.built(self.surface);
+        let built = self.views.actor.built_surface(self.surface);
         built.state.contains(&SurfaceChange::Configure(token))
     }
 
@@ -249,7 +249,7 @@ impl StatusPanel {
     fn fate(&mut self, time: FrameTime) -> Result<FrameFate, TestError> {
         let renderer =
             (self.views.actor.actors.renderer()).ok_or(TestError::Missing("the renderer"))?;
-        let built = self.views.actor.actors.scene.built(self.surface);
+        let built = self.views.actor.built_surface(self.surface);
         renderer.send(RendererInput::CommitState {
             surface: self.surface,
             built,

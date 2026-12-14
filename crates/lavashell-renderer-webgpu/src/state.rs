@@ -8,8 +8,8 @@ use lavashell_draw::{OutputColorSpace, PathData, SurfaceBackend, select_backend}
 use lavashell_enum_values::FlagSet;
 use lavashell_ids::SurfaceKey;
 use lavashell_platform::{
-    Attach, CommitOutcome, Drawn, FrameOutcome, PresentFrame, Reattach, RendererSetup, StreamTask,
-    SurfaceAlpha, SurfaceContents, SurfaceControl, SurfaceRenderer,
+    Attach, AttachError, CommitOutcome, Drawn, FrameOutcome, PresentFrame, Reattach, RendererSetup,
+    StreamTask, SurfaceAlpha, SurfaceContents, SurfaceControl, SurfaceRenderer,
 };
 use lavashell_renderer::{DamageMode, FrameRequest, Painter, StreamFrames, SurfacePaint};
 use lavashell_store::Store;
@@ -125,7 +125,6 @@ pub struct WebGpuRendererState {
     device: Arc<WebGpuDevice>,
     surfaces: BTreeMap<SurfaceId, AttachedCanvas>,
     damage: DamageMode,
-    finished_a_frame: bool,
     uncaptured_errors: Arc<Mutex<Vec<UncapturedError>>>,
 }
 
@@ -156,7 +155,6 @@ impl WebGpuRendererState {
             device,
             surfaces: BTreeMap::new(),
             damage: setup.damage,
-            finished_a_frame: false,
             uncaptured_errors,
         })
     }
@@ -174,7 +172,24 @@ impl SurfaceRenderer<WebControl, WebCanvas, ()> for WebGpuRendererState {
     type CommitError = CommitError;
     type CarriedStreams = ();
 
-    fn attach(&mut self, attach: Attach<WebControl, WebCanvas>) -> Result<(), StateError> {
+    fn attach(
+        &mut self,
+        attach: Attach<WebControl, WebCanvas>,
+    ) -> Result<(), Box<AttachError<StateError, WebControl, WebCanvas>>> {
+        if self.surfaces.contains_key(&attach.surface) {
+            let surface = attach.surface;
+            return Err(AttachError::boxed(
+                StateError::AttachedTwice(surface),
+                attach,
+            ));
+        }
+        let canvas_surface =
+            match WebGpuCanvasSurface::new(&self.device, attach.window.element().clone()) {
+                Ok(surface) => surface,
+                Err(error) => {
+                    return Err(AttachError::boxed(StateError::CreateSurface(error), attach));
+                }
+            };
         let Attach {
             surface,
             window,
@@ -183,11 +198,6 @@ impl SurfaceRenderer<WebControl, WebCanvas, ()> for WebGpuRendererState {
             hdr_metadata,
             control,
         } = attach;
-        if self.surfaces.contains_key(&surface) {
-            return Err(StateError::AttachedTwice(surface));
-        }
-        let canvas_surface = WebGpuCanvasSurface::new(&self.device, window.element().clone())
-            .map_err(StateError::CreateSurface)?;
         self.surfaces.extend([(
             surface,
             AttachedCanvas {
@@ -269,7 +279,6 @@ impl SurfaceRenderer<WebControl, WebCanvas, ()> for WebGpuRendererState {
             backend,
             device,
             surfaces,
-            finished_a_frame,
             ..
         } = self;
         let attached = attached_mut(surfaces, surface)?;
@@ -330,7 +339,6 @@ impl SurfaceRenderer<WebControl, WebCanvas, ()> for WebGpuRendererState {
         attached.control.after_present(outcome);
         if outcome == FrameOutcome::Shown {
             attached.shown_size = Some(physical);
-            *finished_a_frame = true;
         } else {
             attached.shown_size = None;
             attached.paint.invalidate();
@@ -379,8 +387,8 @@ impl SurfaceRenderer<WebControl, WebCanvas, ()> for WebGpuRendererState {
             .map_err(CommitError::Control)
     }
 
-    fn device_lost_after_a_finished_frame(&mut self) -> bool {
-        self.finished_a_frame && self.device.lost().is_some()
+    fn device_lost(&self) -> bool {
+        self.device.lost().is_some()
     }
 }
 

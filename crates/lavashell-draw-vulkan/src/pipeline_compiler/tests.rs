@@ -105,8 +105,8 @@ fn compiler_builds_each_key_sends_incremental_replies_and_batches_merge_until_ba
 
     let rects = shape_key(MenuGroup::Rects.group());
     let curves = shape_key(MenuGroup::Curves.group());
-    commands_tx.push(CompileCommand::Live(rects))?;
-    commands_tx.push(CompileCommand::Live(curves))?;
+    commands_tx.deliver(CompileCommand::Live(rects))?;
+    commands_tx.deliver(CompileCommand::Live(curves))?;
 
     assert_eq!(compiler.step()?, StepOutcome::Processed);
     let built_after_first = worker_cache.pipelines_built();
@@ -138,10 +138,10 @@ fn live_frame_requests_preempt_queued_startup_prebuild_keys() -> Result<(), Comp
     let prebuild_a = shape_key(MenuGroup::Rects.group());
     let prebuild_b = shape_key(MenuGroup::Curves.group());
     let live_urgent = shape_key(MenuGroup::Gradients.group());
-    commands_tx.push(CompileCommand::Prebuild(prebuild_a))?;
-    commands_tx.push(CompileCommand::Prebuild(prebuild_b))?;
-    commands_tx.push(CompileCommand::Live(live_urgent))?;
-    commands_tx.push(CompileCommand::Live(prebuild_b))?;
+    commands_tx.deliver(CompileCommand::Prebuild(prebuild_a))?;
+    commands_tx.deliver(CompileCommand::Prebuild(prebuild_b))?;
+    commands_tx.deliver(CompileCommand::Live(live_urgent))?;
+    commands_tx.deliver(CompileCommand::Live(prebuild_b))?;
 
     assert_eq!(compiler.step()?, StepOutcome::Processed);
     assert_eq!(compiler.step()?, StepOutcome::Processed);
@@ -172,9 +172,9 @@ fn already_built_notice_skips_queued_prebuild_keys_without_compiling()
 
     let skipped = shape_key(MenuGroup::Rects.group());
     let kept = shape_key(MenuGroup::Curves.group());
-    commands_tx.push(CompileCommand::Prebuild(skipped))?;
-    commands_tx.push(CompileCommand::Prebuild(kept))?;
-    commands_tx.push(CompileCommand::AlreadyBuilt(skipped))?;
+    commands_tx.deliver(CompileCommand::Prebuild(skipped))?;
+    commands_tx.deliver(CompileCommand::Prebuild(kept))?;
+    commands_tx.deliver(CompileCommand::AlreadyBuilt(skipped))?;
 
     assert_eq!(compiler.step()?, StepOutcome::Processed);
     assert_eq!(compiler.step()?, StepOutcome::Idle);
@@ -201,8 +201,8 @@ fn compiler_stops_cleanly_and_merges_built_pipelines_on_drop_when_reply_receiver
 
     let first = shape_key(MenuGroup::Rects.group());
     let second = shape_key(MenuGroup::Curves.group());
-    commands_tx.push(CompileCommand::Live(first))?;
-    commands_tx.push(CompileCommand::Live(second))?;
+    commands_tx.deliver(CompileCommand::Live(first))?;
+    commands_tx.deliver(CompileCommand::Live(second))?;
     assert_eq!(compiler.handle(CompileWake)?, Flow::Stop);
     let built_before_drop = worker_cache.pipelines_built();
     assert_eq!(built_before_drop, 1);
@@ -262,7 +262,7 @@ fn async_compiler_promotes_prebuild_to_live_and_tracks_mark_built_and_adoption()
     let mut worker_pipelines = pipelines.sharing_shapes(&worker_cache);
     worker_pipelines.prepare([curves])?;
     let curves_pipeline = Arc::clone(worker_pipelines.pipeline(curves)?);
-    replies_tx.push(CompileReply::Built(curves, curves_pipeline))?;
+    replies_tx.deliver(CompileReply::Built(curves, curves_pipeline))?;
     let compiler = compiler
         .adopt_replies(&mut pipelines)
         .ok_or(CompileTestFailure::CompilerStopped)?;
@@ -273,7 +273,7 @@ fn async_compiler_promotes_prebuild_to_live_and_tracks_mark_built_and_adoption()
 
     worker_pipelines.prepare([rects])?;
     let rects_pipeline = Arc::clone(worker_pipelines.pipeline(rects)?);
-    replies_tx.push(CompileReply::Built(rects, rects_pipeline))?;
+    replies_tx.deliver(CompileReply::Built(rects, rects_pipeline))?;
     let compiler = compiler
         .adopt_replies(&mut pipelines)
         .ok_or(CompileTestFailure::CompilerStopped)?;
@@ -297,9 +297,9 @@ fn worker_stops_without_draining_queued_backlog_and_merges_built_pipelines_on_dr
     let (replies_tx, replies_rx) = mailbox();
     let rects = shape_key(MenuGroup::Rects.group());
     let curves = shape_key(MenuGroup::Curves.group());
-    commands_tx.push(CompileCommand::Live(rects))?;
-    commands_tx.push(CompileCommand::Live(curves))?;
-    wakes_tx.push(CompileWake)?;
+    commands_tx.deliver(CompileCommand::Live(rects))?;
+    commands_tx.deliver(CompileCommand::Live(curves))?;
+    wakes_tx.deliver(CompileWake)?;
     drop(replies_rx);
 
     let handle = spawn_background("lavashell-test-compiler-cancel", wakes_rx, move || {
@@ -397,8 +397,8 @@ fn prebuild_failure_is_isolated_clears_in_flight_and_keeps_worker_alive()
         ProgramBrushing::Covered,
     );
     let good_key = shape_key(MenuGroup::Rects.group());
-    commands_tx.push(CompileCommand::Prebuild(bad_key))?;
-    commands_tx.push(CompileCommand::Prebuild(good_key))?;
+    commands_tx.deliver(CompileCommand::Prebuild(bad_key))?;
+    commands_tx.deliver(CompileCommand::Prebuild(good_key))?;
 
     assert_eq!(compiler.step()?, StepOutcome::Processed);
     assert_eq!(compiler.step()?, StepOutcome::Processed);
@@ -425,7 +425,7 @@ fn prebuild_failure_is_isolated_clears_in_flight_and_keeps_worker_alive()
     assert!(!async_wakes_rx.take_arrived()?.is_empty());
 
     for reply in replies {
-        async_replies_tx.push(reply)?;
+        async_replies_tx.deliver(reply)?;
     }
     let async_compiler = async_compiler
         .adopt_replies(&mut main_pipelines)
@@ -434,7 +434,7 @@ fn prebuild_failure_is_isolated_clears_in_flight_and_keeps_worker_alive()
     assert!(!main_pipelines.is_built(bad_key));
     assert!(main_pipelines.is_built(good_key));
 
-    commands_tx.push(CompileCommand::Live(bad_key))?;
+    commands_tx.deliver(CompileCommand::Live(bad_key))?;
     assert!(matches!(
         compiler.step(),
         Err(CompileFailure::Build(DrawError::UnregisteredProgram { .. }))

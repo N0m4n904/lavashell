@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
-use crate::test_items::{Item, step};
 use crate::test_loop::SteppedLoop;
-use crate::{Flow, MergeEffect, Offered, lock_ignoring_poison, mailbox};
+use crate::{Closed, Flow, MergeEffect, Offered, lock_ignoring_poison, mailbox};
 use std::sync::Mutex;
 
 #[derive(Debug, thiserror::Error)]
@@ -190,32 +189,6 @@ fn a_dropped_handle_leaves_its_actor_on_the_event_loop_until_every_sender_is_gon
     assert_eq!(event_loop.run_until_idle(), 1);
     drop(sender);
     assert_eq!(event_loop.run_until_idle(), 1);
-    assert_eq!(event_loop.run_until_idle(), 0);
-    Ok(())
-}
-
-#[cfg(unix)]
-#[test]
-fn each_home_chooses_the_delivery_that_its_actors_can_wait_for() {
-    let (event_loop, home) = loop_home();
-    assert_eq!(ActorHome::Threads.delivery(), Delivery::WaitForOpenIntake);
-    assert_eq!(home.delivery(), Delivery::OfferWithoutWaiting);
-    assert_eq!(event_loop.run_until_idle(), 0);
-}
-
-#[test]
-fn a_delivery_on_an_event_loop_into_a_closed_intake_holds_the_item_until_the_intake_opens()
--> TestResult {
-    let (event_loop, home) = loop_home();
-    let (sender, receiver) = mailbox::<Item>();
-    let delivering = home.delivering(sender);
-    receiver.intake().close();
-    delivering.send(step(1.0))?;
-    assert_eq!(receiver.take_arrived()?, []);
-    receiver.intake().open();
-    assert_eq!(receiver.take_arrived()?, [step(1.0)]);
-    drop(receiver);
-    assert_eq!(delivering.send(step(2.0)), Err(Closed));
     assert_eq!(event_loop.run_until_idle(), 0);
     Ok(())
 }

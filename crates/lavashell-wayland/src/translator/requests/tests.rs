@@ -52,8 +52,8 @@ fn the_requests_run_in_order_and_serving_ends_once_every_sender_is_gone() -> Res
     let (wake, _arrivals) = make_ping()
         .map_err(RequestsError::CreateRequestWake)
         .map_err(Error::from)?;
-    sender.push(release(first))?;
-    sender.push(release(second))?;
+    sender.deliver(release(first))?;
+    sender.deliver(release(second))?;
     drop(sender);
     let (released, end) = take(&receiver, &wake, None);
     assert_eq!(released, [first, second]);
@@ -72,8 +72,8 @@ fn a_failed_request_ends_serving_before_the_requests_after_it() -> Result<(), Te
     let (wake, _arrivals) = make_ping()
         .map_err(RequestsError::CreateRequestWake)
         .map_err(Error::from)?;
-    sender.push(release(first))?;
-    sender.push(release(second))?;
+    sender.deliver(release(first))?;
+    sender.deliver(release(second))?;
     let (released, end) = take(&receiver, &wake, Some(first));
     assert_eq!(released, []);
     assert!(matches!(
@@ -91,7 +91,7 @@ fn a_take_that_found_requests_wakes_the_next_take() -> Result<(), TestError> {
         .map_err(Error::from)?;
     let (mut event_loop, _source) = counting_loop(arrivals)?;
     let (sender, receiver) = mailbox();
-    sender.push(release(first))?;
+    sender.deliver(release(first))?;
     let mut wakes = 0;
     let _taken_events_are_not_checked = take(&receiver, &wake, None);
     event_loop.dispatch(Duration::ZERO, &mut wakes)?;

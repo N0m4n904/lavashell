@@ -370,7 +370,7 @@ fn a_served_host_screen_reports_its_keys_and_removes_its_keyboard_when_dropped()
     let (host, screen) = host_with(configuration(ColorScheme::Light))?;
     screen.surface_created(window(&DisplaySurface::new(SIDE, SIDE)));
     let (requests, received) = mailbox();
-    requests.push(PlatformRequest::Surface(create(first_surface()?)))?;
+    requests.deliver(PlatformRequest::Surface(create(first_surface()?)))?;
     let (sender, sent) = mailbox();
     let reports = reports_sent_to(&sender, &KeptReports::default());
     drop(sender);

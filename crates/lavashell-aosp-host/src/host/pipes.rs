@@ -110,7 +110,7 @@ impl<T: PartialEq + Send + 'static> HostPipes<T> {
     }
 
     fn order(&mut self, order: PipeOrder<T>) -> Result<(), PipeError> {
-        match (self.worker.as_ref()).map(|worker| worker.orders.push(order)) {
+        match (self.worker.as_ref()).map(|worker| worker.orders.deliver(order)) {
             Some(Ok(())) | None => Ok(()),
             Some(Err(Closed)) => self.join_ended_worker(),
         }

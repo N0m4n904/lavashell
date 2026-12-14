@@ -129,6 +129,15 @@ impl Pacing {
         self.uncommitted = true;
     }
 
+    pub fn contents_lost(
+        &mut self,
+        redraw: RedrawPolicy,
+        now: Duration,
+    ) -> Option<(FrameKind, FrameTime)> {
+        self.undrawn = true;
+        self.start_wanted(redraw, now)
+    }
+
     pub fn lose_window(&mut self) {
         self.anchor = DisplayAnchor::DisplayFrame {
             output_refresh: self.anchor.refresh(),

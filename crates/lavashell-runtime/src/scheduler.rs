@@ -83,6 +83,7 @@ pub enum SchedulerInput {
         surface: SurfaceId,
         refresh: Option<Duration>,
     },
+    ContentsLost(SurfaceId),
     WindowLost(SurfaceId),
     Closed(SurfaceId),
 }
@@ -122,7 +123,37 @@ impl FrameScheduler {
 
     pub fn handle(&mut self, now: Duration, input: SchedulerInput, out: &mut Vec<SchedulerOutput>) {
         let surface = input.surface();
-        let started = match input {
+        if let Some((surface, (kind, time))) = self.handle_input(now, input, out) {
+            out.push(SchedulerOutput::Frame {
+                surface,
+                kind,
+                time,
+            });
+        }
+        if let Some(surface) = surface
+            && (self.surfaces.get_mut(&surface)).is_some_and(Pacing::start_commit)
+        {
+            out.push(SchedulerOutput::CommitState(surface));
+        }
+        let redraw = self.redraw;
+        for (&surface, pacing) in &mut self.surfaces {
+            if let Some(demand) = pacing.announce_demand(redraw, now) {
+                out.push(SchedulerOutput::FrameDemand { surface, demand });
+            }
+        }
+        let wake = self.next_wake(now);
+        if mem::replace(&mut self.announced_wake, wake) != wake {
+            out.push(SchedulerOutput::WakeAt(wake));
+        }
+    }
+
+    fn handle_input(
+        &mut self,
+        now: Duration,
+        input: SchedulerInput,
+        out: &mut Vec<SchedulerOutput>,
+    ) -> Option<(SurfaceId, (FrameKind, FrameTime))> {
+        match input {
             SchedulerInput::Opened(surface) => {
                 let _pacing_of_a_reopened_surface_starts_again =
                     self.surfaces.insert(surface, Pacing::default());
@@ -186,6 +217,12 @@ impl FrameScheduler {
                 }
                 None
             }
+            SchedulerInput::ContentsLost(surface) => {
+                let redraw = self.redraw;
+                (self.surfaces.get_mut(&surface))
+                    .and_then(|pacing| pacing.contents_lost(redraw, now))
+                    .map(|frame| (surface, frame))
+            }
             SchedulerInput::WindowLost(surface) => {
                 if let Some(pacing) = self.surfaces.get_mut(&surface) {
                     pacing.lose_window();
@@ -196,28 +233,6 @@ impl FrameScheduler {
                 let _dropped_pacing = self.surfaces.remove(&surface);
                 None
             }
-        };
-        if let Some((surface, (kind, time))) = started {
-            out.push(SchedulerOutput::Frame {
-                surface,
-                kind,
-                time,
-            });
-        }
-        if let Some(surface) = surface
-            && (self.surfaces.get_mut(&surface)).is_some_and(Pacing::start_commit)
-        {
-            out.push(SchedulerOutput::CommitState(surface));
-        }
-        let redraw = self.redraw;
-        for (&surface, pacing) in &mut self.surfaces {
-            if let Some(demand) = pacing.announce_demand(redraw, now) {
-                out.push(SchedulerOutput::FrameDemand { surface, demand });
-            }
-        }
-        let wake = self.next_wake(now);
-        if mem::replace(&mut self.announced_wake, wake) != wake {
-            out.push(SchedulerOutput::WakeAt(wake));
         }
     }
 
@@ -302,6 +317,7 @@ impl SchedulerInput {
             | Self::Rendered { surface, .. }
             | Self::Unrendered { surface, .. }
             | Self::OutputRefresh { surface, .. }
+            | Self::ContentsLost(surface)
             | Self::WindowLost(surface)
             | Self::Closed(surface) => Some(surface),
             Self::Timing(_) => None,

@@ -1,9 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::choreographer_actor::ChoreographerInput;
 use crate::scene_item::{SceneFrame, SceneItem};
-use crate::scene_pipeline::{BuilderObserver, BuilderReport};
+use crate::scene_pipeline::{BuilderObserver, BuilderReport, BuiltSurface};
 use crate::scheduler::FrameSequence;
-use crate::surface_slots::{BuiltSurface, SurfaceSlots};
 use lavashell_actor::{Actor, Closed, Flow, Merge, MergeEffect, Sender};
 use lavashell_core::scene::tree::ApplyError;
 use lavashell_core::scene::{ChangeSink, SceneBuilder};
@@ -26,7 +25,6 @@ impl Merge for BuilderInput {
 
 pub(crate) struct BuilderActor {
     scenes: BTreeMap<SurfaceId, Scene>,
-    slots: Arc<SurfaceSlots>,
     choreographer: Sender<ChoreographerInput>,
     observer: BuilderObserver,
 }
@@ -36,6 +34,7 @@ struct Scene {
     builder: SceneBuilder,
     sequence: Option<FrameSequence>,
     state: SurfaceState,
+    latest: Arc<BuiltSurface>,
     stale: bool,
 }
 
@@ -46,13 +45,11 @@ struct Applied {
 
 impl BuilderActor {
     pub(crate) fn new(
-        slots: Arc<SurfaceSlots>,
         choreographer: Sender<ChoreographerInput>,
         observer: BuilderObserver,
     ) -> Self {
         Self {
             scenes: BTreeMap::new(),
-            slots,
             choreographer,
             observer,
         }
@@ -68,7 +65,6 @@ impl Actor for BuilderActor {
             BuilderInput::Frames(frames) => frames,
             BuilderInput::Retire(surface) => {
                 let _retired_scene_is_not_needed = self.scenes.remove(&surface);
-                self.slots.retire(surface);
                 return Ok(Flow::Continue);
             }
         };
@@ -81,11 +77,8 @@ impl Actor for BuilderActor {
                 scene: built,
                 state_changed,
             } = scene.apply(frame);
-            let report = match (sequence, &built) {
-                (None, Ok(None)) if state_changed => BuilderReport::StateChanged { surface },
-                _ => BuilderReport::Built { surface, sequence },
-            };
             let publish = state_changed || matches!(built, Ok(Some(_)));
+            let state_only = matches!((sequence, &built), (None, Ok(None))) && state_changed;
             match built {
                 Ok(Some(size)) => sizes.push((surface, size)),
                 Ok(None) => {}
@@ -93,8 +86,18 @@ impl Actor for BuilderActor {
                 Err(error) => reports.push(BuilderReport::Restart { surface, error }),
             }
             if publish {
-                self.slots.publish(surface, scene.built());
+                scene.latest = Arc::new(scene.built());
             }
+            let built = Arc::clone(&scene.latest);
+            let report = if state_only {
+                BuilderReport::StateChanged { surface, built }
+            } else {
+                BuilderReport::Built {
+                    surface,
+                    sequence,
+                    built,
+                }
+            };
             reports.push(report);
         }
         let observed = reports.into_iter().try_for_each(&mut self.observer);

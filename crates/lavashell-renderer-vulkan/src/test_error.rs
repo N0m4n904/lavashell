@@ -5,6 +5,7 @@ use lavashell_core::prelude::NumberError;
 use lavashell_core::retained::UnbalancedRestore;
 use lavashell_core::scene::tree::ApplyError;
 use lavashell_ids::IdsExhausted;
+use lavashell_platform::AttachError;
 use lavashell_renderer::DrawFailure;
 use std::convert::Infallible;
 use std::num::TryFromIntError;
@@ -83,4 +84,10 @@ pub(crate) enum TestError {
     UnsetVariable(&'static str),
     #[error("the importer rejected a test buffer: {0}")]
     Rejected(lavashell_renderer::StreamRejection),
+}
+
+impl<C, S> From<Box<AttachError<StateError, C, S>>> for TestError {
+    fn from(failed: Box<AttachError<StateError, C, S>>) -> Self {
+        Self::State(failed.error)
+    }
 }

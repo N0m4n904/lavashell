@@ -42,6 +42,9 @@ impl<P: RenderedPlatform> ViewActor<P> {
                 continue;
             }
             match kind {
+                FrameKind::Compose | FrameKind::Slots if self.actors.scene.intake_held() => {
+                    self.pacing.start_frame(id, kind, timing);
+                }
                 FrameKind::Compose => {
                     if !composed {
                         self.notify_frame(timing);
@@ -280,7 +283,7 @@ impl<P: RenderedPlatform> ViewActor<P> {
             });
             return Ok(());
         };
-        let built = self.actors.scene.built(id);
+        let built = self.built_surface(id);
         let panel = self.surfaces.panel_requests(id, &built.state);
         let panel_frames = self.surfaces.panel_frames(id);
         let render_started_at = self.clock.now();

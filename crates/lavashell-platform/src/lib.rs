@@ -101,7 +101,7 @@ pub use surface::{
     Attach, CreateRefusal, PanelRole, Role, SurfaceAlpha, SurfaceAppearance, SurfaceEvent,
     SurfaceRequest, SurfaceSpec, WindowPlacement, WindowRole,
 };
-pub use surface_renderer::{Drawn, Reattach, SurfaceRenderer};
+pub use surface_renderer::{AttachError, Drawn, Reattach, SurfaceRenderer};
 pub use text_input::TextInputRequest;
 pub use timing::{DisplayFrameTiming, TimingEvent};
 #[cfg(not(unix))]

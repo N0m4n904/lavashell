@@ -7,14 +7,15 @@ use lavashell_core::surface::{SurfaceId, SurfaceState};
 use lavashell_draw::PathData;
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use lavashell_platform::{
-    Attach, Backend, CacheStorage, CommitOutcome, Drawn, FrameOutcome, PresentFrame, Reattach,
-    RendererBackend, RendererSetup, RendererStart, StreamTask, SurfaceContents, SurfaceControl,
-    SurfaceRenderer,
+    Attach, AttachError, Backend, CacheStorage, CommitOutcome, Drawn, ExportedSurfaceService,
+    FrameOutcome, PresentFrame, Reattach, RendererBackend, RendererSetup, RendererStart,
+    StreamTask, SurfaceContents, SurfaceControl, SurfaceRenderer,
 };
 use lavashell_renderer::Painter;
 use lavashell_store::Store;
 use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
+use std::mem;
 use std::sync::mpsc;
 use std::time::Duration;
 
@@ -24,14 +25,50 @@ pub(crate) enum DeviceLoss {
     AfterFinishing(u64),
 }
 
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TestStartError {
+    #[error(transparent)]
+    Painter(#[from] lavashell_renderer::Error),
+    #[error("the test backend refused to start device {0}")]
+    Refused(usize),
+}
+
+impl NamesNextStep for TestStartError {
+    fn next_step(&self) -> NextStep {
+        match self {
+            Self::Painter(error) => error.next_step(),
+            Self::Refused(_) => NextStep::ReportTheFailure,
+        }
+    }
+}
+
+#[derive(Default)]
+struct RecoveryHooks {
+    failing_starts: BTreeSet<usize>,
+    failing_attaches: BTreeSet<(usize, SurfaceId)>,
+    failing_outlines: BTreeSet<(usize, SurfaceId)>,
+    outlines_notice: Option<mpsc::Sender<(usize, SurfaceId, Option<PathData>)>>,
+    stream_tokens_notice: Option<mpsc::Sender<(usize, u64)>>,
+    exported_services: Vec<ExportedSurfaceService>,
+    exported_service_notice: Option<mpsc::Sender<usize>>,
+}
+
 #[derive(Default)]
 pub(crate) struct TestBackend {
     start_notice: Option<mpsc::Sender<RendererStart>>,
     cache_store_notice: Option<mpsc::Sender<Option<CacheStorage>>>,
     device_losses: Vec<DeviceLoss>,
+    recovery: Option<Box<RecoveryHooks>>,
     started_devices: Cell<usize>,
     entries_after_retire: Option<mpsc::Sender<usize>>,
     registers_effects_twice: bool,
+    fail_draw: bool,
+}
+
+fn notify<T>(notice: Option<&mpsc::Sender<T>>, value: T) {
+    if let Some(sender) = notice
+        && sender.send(value).is_err()
+    {}
 }
 
 impl TestBackend {
@@ -62,6 +99,64 @@ impl TestBackend {
         }
     }
 
+    pub(crate) fn failing_starts(mut self, starts: impl IntoIterator<Item = usize>) -> Self {
+        self.recovery_mut().failing_starts = starts.into_iter().collect();
+        self
+    }
+
+    fn recovery_mut(&mut self) -> &mut RecoveryHooks {
+        self.recovery
+            .get_or_insert_with(|| Box::new(RecoveryHooks::default()))
+    }
+
+    pub(crate) fn failing_attaches(
+        mut self,
+        attaches: impl IntoIterator<Item = (usize, SurfaceId)>,
+    ) -> Self {
+        self.recovery_mut().failing_attaches = attaches.into_iter().collect();
+        self
+    }
+
+    pub(crate) fn failing_outlines(
+        mut self,
+        outlines: impl IntoIterator<Item = (usize, SurfaceId)>,
+    ) -> Self {
+        self.recovery_mut().failing_outlines = outlines.into_iter().collect();
+        self
+    }
+
+    pub(crate) fn noticing_outlines(
+        mut self,
+        notice: mpsc::Sender<(usize, SurfaceId, Option<PathData>)>,
+    ) -> Self {
+        self.recovery_mut().outlines_notice = Some(notice);
+        self
+    }
+
+    pub(crate) fn noticing_stream_tokens(mut self, notice: mpsc::Sender<(usize, u64)>) -> Self {
+        self.recovery_mut().stream_tokens_notice = Some(notice);
+        self
+    }
+
+    pub(crate) fn servicing_exported_surfaces(
+        mut self,
+        modes: impl IntoIterator<Item = ExportedSurfaceService>,
+        notice: mpsc::Sender<usize>,
+    ) -> Self {
+        let recovery = self.recovery_mut();
+        recovery.exported_services = modes.into_iter().collect();
+        recovery.exported_service_notice = Some(notice);
+        self
+    }
+
+    pub(crate) fn failing_draw(start_notice: mpsc::Sender<RendererStart>) -> Self {
+        Self {
+            start_notice: Some(start_notice),
+            fail_draw: true,
+            ..Self::default()
+        }
+    }
+
     pub(crate) fn registering_effects_twice() -> Self {
         Self {
             registers_effects_twice: true,
@@ -88,28 +183,43 @@ impl Backend for TestBackend {
 
 impl<C: SurfaceControl> RendererBackend<C> for TestBackend {
     type Renderer = TestRenderer<C>;
-    type StartError = lavashell_renderer::Error;
+    type StartError = TestStartError;
 
     fn start(
         &self,
         setup: &RendererSetup,
         start: RendererStart,
-    ) -> Result<TestRenderer<C>, lavashell_renderer::Error> {
+    ) -> Result<TestRenderer<C>, TestStartError> {
+        let device = self.started_devices.get();
+        self.started_devices.set(device + 1);
+        notify(self.start_notice.as_ref(), start);
+        let recovery = self.recovery.as_deref();
+        if recovery.is_some_and(|hooks| hooks.failing_starts.contains(&device)) {
+            return Err(TestStartError::Refused(device));
+        }
         let mut registered = Store::default();
         lavashell_renderer::register::register(&mut registered);
         if self.registers_effects_twice {
             lavashell_renderer::register::register(&mut registered);
         }
         let painter = setup.painter(&registered)?;
-        if let Some(notice) = &self.start_notice {
-            let _test_gone = notice.send(start);
-        }
-        if let Some(notice) = &self.cache_store_notice {
-            let _test_gone = notice.send(setup.cache_store.clone());
-        }
-        let device = self.started_devices.get();
-        self.started_devices.set(device + 1);
+        notify(self.cache_store_notice.as_ref(), setup.cache_store.clone());
+        let fail_attach = recovery.map_or_else(BTreeSet::new, |hooks| {
+            hooks
+                .failing_attaches
+                .iter()
+                .filter_map(|&(target, surface)| (target == device).then_some(surface))
+                .collect()
+        });
+        let fail_outline = recovery.map_or_else(BTreeSet::new, |hooks| {
+            hooks
+                .failing_outlines
+                .iter()
+                .filter_map(|&(target, surface)| (target == device).then_some(surface))
+                .collect()
+        });
         Ok(TestRenderer {
+            device,
             painter,
             controls: SurfaceControlTable::default(),
             ever_attached: BTreeSet::new(),
@@ -117,6 +227,17 @@ impl<C: SurfaceControl> RendererBackend<C> for TestBackend {
             drawn: BTreeMap::new(),
             device_loss: self.device_losses.get(device).copied(),
             device_lost: false,
+            fail_draw: self.fail_draw,
+            fail_attach,
+            fail_outline,
+            outlines_notice: recovery.and_then(|hooks| hooks.outlines_notice.clone()),
+            stream_token: u64::from(device == 0),
+            stream_tokens_notice: recovery.and_then(|hooks| hooks.stream_tokens_notice.clone()),
+            exported_service: recovery
+                .and_then(|hooks| hooks.exported_services.get(device).copied())
+                .unwrap_or(ExportedSurfaceService::Unsupported),
+            exported_service_notice: recovery
+                .and_then(|hooks| hooks.exported_service_notice.clone()),
             finished_frames: 0,
             entries_after_retire: self.entries_after_retire.clone(),
         })
@@ -129,18 +250,27 @@ pub(crate) enum TestRendererError<E> {
     Surface(#[from] ControlsError<E>),
     #[error("the test renderer lost the device it draws on")]
     DeviceLost,
+    #[error("the test renderer failed to draw a frame")]
+    DrawFailed,
+    #[error("the test renderer failed to attach a surface")]
+    AttachFailed,
+    #[error("the test renderer failed to set a surface outline")]
+    OutlineFailed,
 }
 
 impl<E: NamesNextStep> NamesNextStep for TestRendererError<E> {
     fn next_step(&self) -> NextStep {
         match self {
             Self::Surface(error) => error.next_step(),
-            Self::DeviceLost => NextStep::ReportTheFailure,
+            Self::DeviceLost | Self::DrawFailed | Self::AttachFailed | Self::OutlineFailed => {
+                NextStep::ReportTheFailure
+            }
         }
     }
 }
 
 pub(crate) struct TestRenderer<C> {
+    device: usize,
     painter: Painter,
     controls: SurfaceControlTable<C>,
     ever_attached: BTreeSet<SurfaceId>,
@@ -148,6 +278,14 @@ pub(crate) struct TestRenderer<C> {
     drawn: BTreeMap<SurfaceId, ScaledViewport>,
     device_loss: Option<DeviceLoss>,
     device_lost: bool,
+    fail_draw: bool,
+    fail_attach: BTreeSet<SurfaceId>,
+    fail_outline: BTreeSet<SurfaceId>,
+    outlines_notice: Option<mpsc::Sender<(usize, SurfaceId, Option<PathData>)>>,
+    stream_token: u64,
+    stream_tokens_notice: Option<mpsc::Sender<(usize, u64)>>,
+    exported_service: ExportedSurfaceService,
+    exported_service_notice: Option<mpsc::Sender<usize>>,
     finished_frames: u64,
     entries_after_retire: Option<mpsc::Sender<usize>>,
 }
@@ -172,9 +310,15 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
     type Error = TestRendererError<C::Error>;
     type DrawError = TestRendererError<C::Error>;
     type CommitError = ControlsError<C::Error>;
-    type CarriedStreams = ();
+    type CarriedStreams = u64;
 
-    fn attach(&mut self, attach: Attach<C, ()>) -> Result<(), TestRendererError<C::Error>> {
+    fn attach(
+        &mut self,
+        attach: Attach<C, ()>,
+    ) -> Result<(), Box<AttachError<TestRendererError<C::Error>, C, ()>>> {
+        if self.fail_attach.contains(&attach.surface) {
+            return Err(AttachError::boxed(TestRendererError::AttachFailed, attach));
+        }
         let Attach {
             surface,
             window,
@@ -183,8 +327,20 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
             hdr_metadata,
             control,
         } = attach;
-        self.controls.attach(surface, control)?;
-        let _attached_before = self.ever_attached.insert(surface);
+        if let Err((error, control)) = self.controls.attach(surface, control) {
+            return Err(AttachError::boxed(
+                error.into(),
+                Attach {
+                    surface,
+                    window,
+                    alpha,
+                    output,
+                    hdr_metadata,
+                    control,
+                },
+            ));
+        }
+        self.ever_attached.extend([surface]);
         let appearance = Reattach {
             attach: Attach {
                 surface,
@@ -196,7 +352,7 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
             },
             outline: None,
         };
-        let _first_appearance = self.appearances.insert(surface, appearance);
+        drop(self.appearances.insert(surface, appearance));
         Ok(())
     }
 
@@ -217,17 +373,20 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
             .collect()
     }
 
-    fn take_streams(&mut self) {}
+    fn take_streams(&mut self) -> u64 {
+        mem::take(&mut self.stream_token)
+    }
 
-    fn adopt_streams(&mut self, (): ()) {}
+    fn adopt_streams(&mut self, token: u64) {
+        self.stream_token = token;
+    }
 
     fn retire(&mut self, surface: SurfaceId) -> Option<C> {
-        let _last_drawn_viewport = self.drawn.remove(&surface);
-        let _retired_appearance = self.appearances.remove(&surface);
+        self.drawn.retain(|&id, _| id != surface);
+        drop(self.appearances.remove(&surface));
         let control = self.controls.retire(surface);
-        if let Some(sender) = self.entries_after_retire.clone() {
-            let _test_gone = sender.send(self.surface_entries());
-        }
+        let entries = self.surface_entries();
+        notify(self.entries_after_retire.as_ref(), entries);
         control
     }
 
@@ -240,7 +399,14 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
         surface: SurfaceId,
         outline: Option<PathData>,
     ) -> Result<(), TestRendererError<C::Error>> {
-        let _surface_is_attached = self.controls.attached_control(surface)?;
+        self.controls.attached_control(surface).map(|_| ())?;
+        if self.fail_outline.contains(&surface) {
+            return Err(TestRendererError::OutlineFailed);
+        }
+        notify(
+            self.outlines_notice.as_ref(),
+            (self.device, surface, outline.clone()),
+        );
         if let Some(appearance) = self.appearances.get_mut(&surface) {
             appearance.outline = outline;
         }
@@ -248,7 +414,16 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
     }
 
     fn run_on_streams(&mut self, task: StreamTask<()>) {
+        notify(
+            self.stream_tokens_notice.as_ref(),
+            (self.device, self.stream_token),
+        );
         task(&mut (), &self.painter);
+    }
+
+    fn service_exported_surfaces(&mut self) -> ExportedSurfaceService {
+        notify(self.exported_service_notice.as_ref(), self.device);
+        self.exported_service
     }
 
     fn scene_deadline(&self) -> Option<Duration> {
@@ -271,10 +446,13 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
     ) -> Result<Drawn, TestRendererError<C::Error>> {
         let control = self.controls.attached_control(surface)?;
         control.prepare(&frame).map_err(ControlsError::Control)?;
+        if self.fail_draw {
+            return Err(TestRendererError::DrawFailed);
+        }
         let drawing = self.finished_frames + 1;
         self.device_lost |= self.device_loss == Some(DeviceLoss::WhileDrawing(drawing));
         self.require_device()?;
-        let _earlier_viewport = self.drawn.insert(surface, frame.scaled_viewport);
+        self.drawn.extend([(surface, frame.scaled_viewport)]);
         self.finished_frames = drawing;
         self.device_lost = self.device_loss == Some(DeviceLoss::AfterFinishing(drawing));
         Ok(Drawn::unmeasured(FrameOutcome::Shown))
@@ -300,7 +478,7 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
         self.controls.commit_state(surface, state)
     }
 
-    fn device_lost_after_a_finished_frame(&mut self) -> bool {
-        self.device_lost && self.finished_frames > 0
+    fn device_lost(&self) -> bool {
+        self.device_lost
     }
 }

@@ -20,8 +20,9 @@ use lavashell_core::prelude::{OutputInfo, OutputRequest, ScaledViewport, SceneSn
 use lavashell_core::surface::{SurfaceId, SurfaceState};
 use lavashell_draw::{PathData, select_backend};
 use lavashell_platform::{
-    Attach, CacheEntry, CommitOutcome, Drawn, ExportedSurfaceService, PresentFrame, Reattach,
-    RendererSetup, RendererStart, StreamTask, SurfaceContents, SurfaceControl, SurfaceRenderer,
+    Attach, AttachError, CacheEntry, CommitOutcome, Drawn, ExportedSurfaceService, PresentFrame,
+    Reattach, RendererSetup, RendererStart, StreamTask, SurfaceContents, SurfaceControl,
+    SurfaceRenderer,
 };
 use lavashell_renderer::{DamageMode, Painter, StreamBackend};
 use lavashell_store::Store;
@@ -31,7 +32,6 @@ use present::FrameInputs;
 use scene_source::SceneImages;
 use shader_calibration::{PersistedShaderCalibration, StoredShaderCalibration, shader_probes};
 use std::collections::BTreeMap;
-use std::collections::btree_map::Entry;
 use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
@@ -175,29 +175,42 @@ impl<C: SurfaceControl, S: RendererStreams> SurfaceRenderer<C, VulkanWindow, S>
     type CommitError = CommitError<C::Error>;
     type CarriedStreams = S::Carried;
 
-    fn attach(&mut self, attach: Attach<C, VulkanWindow>) -> Result<(), StateError> {
+    fn attach(
+        &mut self,
+        attach: Attach<C, VulkanWindow>,
+    ) -> Result<(), Box<AttachError<StateError, C, VulkanWindow>>> {
+        if self.surfaces.contains_key(&attach.surface) {
+            let surface = attach.surface;
+            return Err(AttachError::boxed(
+                StateError::AttachedTwice(surface),
+                attach,
+            ));
+        }
+        let mut target = match (self.gpu).surface_target(Arc::clone(&attach.window), attach.alpha) {
+            Ok(target) => target,
+            Err(error) => {
+                return Err(AttachError::boxed(StateError::CreateTarget(error), attach));
+            }
+        };
+        target.request_output(attach.output);
+        if let Some(metadata) = attach.hdr_metadata
+            && let Err(error) = target.hdr_metadata(metadata)
+        {
+            return Err(AttachError::boxed(
+                StateError::SetHdrMetadata(error),
+                attach,
+            ));
+        }
         let Attach {
             surface,
             window,
-            alpha,
-            output,
-            hdr_metadata,
             control,
+            ..
         } = attach;
-        let Entry::Vacant(entry) = self.surfaces.entry(surface) else {
-            return Err(StateError::AttachedTwice(surface));
-        };
-        let mut target = (self.gpu)
-            .surface_target(Arc::clone(&window), alpha)
-            .map_err(StateError::CreateTarget)?;
-        target.request_output(output);
-        if let Some(metadata) = hdr_metadata {
-            target
-                .hdr_metadata(metadata)
-                .map_err(StateError::SetHdrMetadata)?;
-        }
-        let _attached_surface_is_not_needed =
-            entry.insert(AttachedSurface::new(window, target, control, self.damage));
+        drop(self.surfaces.insert(
+            surface,
+            AttachedSurface::new(window, target, control, self.damage),
+        ));
         Ok(())
     }
 
@@ -325,8 +338,8 @@ impl<C: SurfaceControl, S: RendererStreams> SurfaceRenderer<C, VulkanWindow, S>
         (attached.control.commit_state(state)).map_err(CommitError::Control)
     }
 
-    fn device_lost_after_a_finished_frame(&mut self) -> bool {
-        self.gpu.lost_after_a_finished_frame()
+    fn device_lost(&self) -> bool {
+        self.gpu.device().is_lost()
     }
 }
 

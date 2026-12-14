@@ -50,6 +50,8 @@ pub enum RendererError<C: SurfaceControl, B: RendererBackend<C>> {
         "the platform sent a control message for the surface {0:?}, which does not have a control attached"
     )]
     UnknownSurface(SurfaceId),
+    #[error("the surface {0:?} is already attached")]
+    AttachedTwice(SurfaceId),
 }
 
 impl<C: SurfaceControl, B: RendererBackend<C>> fmt::Debug for RendererError<C, B> {
@@ -63,6 +65,7 @@ impl<C: SurfaceControl, B: RendererBackend<C>> fmt::Debug for RendererError<C, B
             Self::CommitState(error) => ("CommitState", error),
             Self::AdvanceScene(error) => ("AdvanceScene", error),
             Self::UnknownSurface(surface) => ("UnknownSurface", surface),
+            Self::AttachedTwice(surface) => ("AttachedTwice", surface),
         };
         formatter.debug_tuple(name).field(source).finish()
     }
@@ -84,7 +87,7 @@ where
             | Self::AdvanceScene(error) => error.next_step(),
             Self::Draw(error) => error.next_step(),
             Self::CommitState(error) => error.next_step(),
-            Self::UnknownSurface(_) => NextStep::ReportTheFailure,
+            Self::UnknownSurface(_) | Self::AttachedTwice(_) => NextStep::ReportTheFailure,
         }
     }
 }

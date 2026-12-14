@@ -177,9 +177,9 @@ fn cursor_requests_inside_serve_reach_the_listener_of_each_screen() -> Result<()
     phone.listen_to_pointer_icon(phone_icons.listener());
     car.listen_to_pointer_icon(car_icons.listener());
     let (requests, received) = mailbox();
-    requests.push(set_cursor(mouse_on(phone.output()), Cursor::Text))?;
+    requests.deliver(set_cursor(mouse_on(phone.output()), Cursor::Text))?;
     let bottom_left = Cursor::Resize(ResizeEdge::BottomLeft);
-    requests.push(set_cursor(mouse_on(car.output()), bottom_left))?;
+    requests.deliver(set_cursor(mouse_on(car.output()), bottom_left))?;
     drop(requests);
     let (reports, ..) = reports();
     host.serve(|link| {

@@ -14,7 +14,7 @@ use lavashell_draw::{
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use lavashell_ids::SurfaceKey;
 use lavashell_platform::{
-    Attach, Backend, CommitOutcome, Drawn, ExportedSurfaceService, FrameOutcome,
+    Attach, AttachError, Backend, CommitOutcome, Drawn, ExportedSurfaceService, FrameOutcome,
     HeadlessRendererBackend, PresentFrame, Reattach, RendererBackend, RendererSetup, RendererStart,
     StreamTask, SurfaceContents, SurfaceControl, SurfaceRenderer,
 };
@@ -383,6 +383,17 @@ pub struct VulkanTestRenderer<C: SurfaceControl> {
     shown_a_frame: bool,
 }
 
+fn unwrap_attach<C>(attach: Attach<CapturingControl<C>, VulkanWindow>) -> Attach<C, VulkanWindow> {
+    Attach {
+        control: attach.control.inner,
+        surface: attach.surface,
+        window: attach.window,
+        alpha: attach.alpha,
+        output: attach.output,
+        hdr_metadata: attach.hdr_metadata,
+    }
+}
+
 impl<C: HostFrameControl> SurfaceRenderer<C, VulkanWindow, DmaBufStreams>
     for VulkanTestRenderer<C>
 {
@@ -391,7 +402,10 @@ impl<C: HostFrameControl> SurfaceRenderer<C, VulkanWindow, DmaBufStreams>
     type CommitError = CommitError<C::Error>;
     type CarriedStreams = ();
 
-    fn attach(&mut self, attach: Attach<C, VulkanWindow>) -> Result<(), StateError> {
+    fn attach(
+        &mut self,
+        attach: Attach<C, VulkanWindow>,
+    ) -> Result<(), Box<AttachError<StateError, C, VulkanWindow>>> {
         let profile = attach.output.profile;
         let wrapped = Attach {
             surface: attach.surface,
@@ -405,7 +419,12 @@ impl<C: HostFrameControl> SurfaceRenderer<C, VulkanWindow, DmaBufStreams>
                 host_target: None,
             },
         };
-        self.state.attach(wrapped)
+        self.state.attach(wrapped).map_err(|failed| {
+            Box::new(AttachError {
+                error: failed.error,
+                attach: unwrap_attach(failed.attach),
+            })
+        })
     }
 
     fn into_reattachments(self) -> Vec<Reattach<C, VulkanWindow>> {
@@ -413,14 +432,7 @@ impl<C: HostFrameControl> SurfaceRenderer<C, VulkanWindow, DmaBufStreams>
             .into_reattachments()
             .into_iter()
             .map(|reattach| Reattach {
-                attach: Attach {
-                    surface: reattach.attach.surface,
-                    window: reattach.attach.window,
-                    alpha: reattach.attach.alpha,
-                    output: reattach.attach.output,
-                    hdr_metadata: reattach.attach.hdr_metadata,
-                    control: reattach.attach.control.inner,
-                },
+                attach: unwrap_attach(reattach.attach),
                 outline: reattach.outline,
             })
             .collect()
@@ -540,7 +552,7 @@ impl<C: HostFrameControl> SurfaceRenderer<C, VulkanWindow, DmaBufStreams>
         self.state.commit_state(surface, state)
     }
 
-    fn device_lost_after_a_finished_frame(&mut self) -> bool {
-        self.simulated_loss || self.state.device_lost_after_a_finished_frame()
+    fn device_lost(&self) -> bool {
+        self.simulated_loss || self.state.device_lost()
     }
 }

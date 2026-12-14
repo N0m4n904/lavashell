@@ -18,9 +18,9 @@ use lavashell_core::scene::tree::SceneSnapshot;
 use lavashell_core::surface::{SurfaceId, SurfaceState};
 use lavashell_draw::PathData;
 use lavashell_platform::{
-    Attach, Backend, Capability, CommitOutcome, Connection, Drawn, FrameOutcome, HostFacts,
-    Platform, PlatformLinks, PresentFrame, Reattach, RendererBackend, RendererSetup, RendererStart,
-    Reports, StreamTask, SurfaceContents, SurfaceControl, SurfaceRenderer,
+    Attach, AttachError, Backend, Capability, CommitOutcome, Connection, Drawn, FrameOutcome,
+    HostFacts, Platform, PlatformLinks, PresentFrame, Reattach, RendererBackend, RendererSetup,
+    RendererStart, Reports, StreamTask, SurfaceContents, SurfaceControl, SurfaceRenderer,
 };
 use lavashell_renderer_vulkan::VulkanWindow;
 use lavashell_runtime::view_messages::{self, MessageSender};
@@ -95,15 +95,20 @@ impl SurfaceRenderer<NativeWindow, VulkanWindow, AospStreams> for DrawingRendere
     type CommitError = DrawingError;
     type CarriedStreams = ();
 
-    fn attach(&mut self, attach: Attach<NativeWindow, VulkanWindow>) -> Result<(), DrawingError> {
+    fn attach(
+        &mut self,
+        attach: Attach<NativeWindow, VulkanWindow>,
+    ) -> Result<(), Box<AttachError<DrawingError, NativeWindow, VulkanWindow>>> {
+        if self.attached.contains_key(&attach.surface) {
+            let error = DrawingError::AttachedTwice(attach.surface);
+            return Err(AttachError::boxed(error, attach));
+        }
         let attached = AttachedWindow {
             window: attach.control,
             drawn_at: None,
         };
-        match self.attached.insert(attach.surface, attached) {
-            Some(_replaced) => Err(DrawingError::AttachedTwice(attach.surface)),
-            None => Ok(()),
-        }
+        drop(self.attached.insert(attach.surface, attached));
+        Ok(())
     }
 
     fn into_reattachments(self) -> Vec<Reattach<NativeWindow, VulkanWindow>> {
@@ -126,9 +131,7 @@ impl SurfaceRenderer<NativeWindow, VulkanWindow, AospStreams> for DrawingRendere
         self.attached(surface).map(|_drawn_without_an_outline| ())
     }
 
-    fn run_on_streams(&mut self, task: StreamTask<AospStreams>) {
-        drop(task);
-    }
+    fn run_on_streams(&mut self, _: StreamTask<AospStreams>) {}
 
     fn scene_deadline(&self) -> Option<Duration> {
         None
@@ -179,7 +182,7 @@ impl SurfaceRenderer<NativeWindow, VulkanWindow, AospStreams> for DrawingRendere
             .map(|_committed_without_a_control| CommitOutcome::Committed)
     }
 
-    fn device_lost_after_a_finished_frame(&mut self) -> bool {
+    fn device_lost(&self) -> bool {
         false
     }
 }

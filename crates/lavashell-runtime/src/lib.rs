@@ -51,7 +51,6 @@ mod single_precision;
 mod start_failure;
 mod stoppable_actor;
 mod surface_records;
-pub mod surface_slots;
 #[cfg(test)]
 mod test_error;
 #[cfg(test)]

@@ -11,7 +11,7 @@ use crate::test_host::{
     run_scripted_on, run_unreachable, runtime_setup, surface_requests, window,
 };
 use crate::test_log::install_recorder;
-use crate::test_renderer::{TestBackend, TestRendererError};
+use crate::test_renderer::{TestBackend, TestRendererError, TestStartError};
 use lavashell_core::FlagSet;
 use lavashell_core::effects::{ShaderFillId, SourceFilterId};
 use lavashell_core::focus_grab::FocusGrab;
@@ -611,10 +611,9 @@ fn a_run_error_passes_up_the_next_step_of_the_platform_or_the_renderer_error_it_
 
 #[test]
 fn a_renderer_failure_takes_the_next_step_of_the_renderer_error_it_wraps() {
-    let painter = lavashell_renderer::Error::NumberTimingLabel(IdsExhausted);
-    let step = painter.next_step();
-    let failed =
-        RunError::<StandIn>::StartRenderer(SpawnError::Start(RendererError::Start(painter)));
+    let start = TestStartError::Painter(lavashell_renderer::Error::NumberTimingLabel(IdsExhausted));
+    let step = start.next_step();
+    let failed = RunError::<StandIn>::StartRenderer(SpawnError::Start(RendererError::Start(start)));
     assert_eq!(failed.next_step(), step);
 }
 

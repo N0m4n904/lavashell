@@ -4,31 +4,39 @@ use crate::choreographer_actor::{ChoreographerActor, ChoreographerInput};
 use crate::scene_item::{SceneChange, SceneItem};
 use crate::scheduler::FrameSequence;
 use crate::stoppable_actor::{StoppableActor, log_ended_before_stop_request};
-use crate::surface_slots::{BuiltSurface, SurfaceSlots};
 use lavashell_actor::{
-    Actor, ActorHome, Clock, Closed, DeliveringSender, JoinAttempt, JoinError, Spawned, mailbox_on,
+    Actor, ActorHome, Clock, Closed, JoinAttempt, JoinError, Offered, Outlet, Sender, Spawned,
+    mailbox_on,
 };
-use lavashell_core::scene::tree::{ApplyError, Change, NamespaceId};
-use lavashell_core::scene::{ChangeSink, SinkId};
-use lavashell_core::surface::{SurfaceChange, SurfaceId, SurfaceState};
+use lavashell_core::scene::SinkId;
+use lavashell_core::scene::tree::{ApplyError, NamespaceId};
+use lavashell_core::surface::SurfaceId;
 use lavashell_core::view::View;
 use lavashell_error_chain::message_chain;
 use lavashell_platform::{FrameWorkHints, FrameWorkThread};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+mod built_surface;
 mod error;
+mod sink;
 
+pub use built_surface::BuiltSurface;
 pub use error::Error;
+pub(crate) use sink::GraftedSink;
+use sink::SinkState;
+pub use sink::{FrameStatus, SceneSink};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Debug)]
 pub enum BuilderReport {
     Built {
         surface: SurfaceId,
         sequence: Option<FrameSequence>,
+        built: Arc<BuiltSurface>,
     },
     StateChanged {
         surface: SurfaceId,
+        built: Arc<BuiltSurface>,
     },
     Restart {
         surface: SurfaceId,
@@ -38,10 +46,39 @@ pub enum BuilderReport {
 
 pub type BuilderObserver = Box<dyn FnMut(BuilderReport) -> Result<(), Closed> + Send>;
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum SceneIntake {
+    #[default]
+    Open,
+    Held,
+}
+
+struct ChoreographerLink {
+    sender: Sender<ChoreographerInput>,
+    intake: SceneIntake,
+    on_intake_open: Option<Outlet<()>>,
+}
+
+impl ChoreographerLink {
+    fn send(&mut self, item: ChoreographerInput) -> Result<(), Closed> {
+        if self.sender.offer(item)? == Offered::Held
+            && self.intake == SceneIntake::Open
+            && let Some(wake) = self.on_intake_open.clone()
+        {
+            self.intake = SceneIntake::Held;
+            self.sender.wake_when_intake_opens(move || {
+                if wake.push(()).is_err() {
+                    log::debug!("the view actor ended before scene intake opened");
+                }
+            });
+        }
+        Ok(())
+    }
+}
+
 pub struct ScenePipeline {
-    choreographer: DeliveringSender<ChoreographerInput>,
+    choreographer: ChoreographerLink,
     sinks: BTreeMap<SurfaceId, SinkState>,
-    slots: Arc<SurfaceSlots>,
     threads: Vec<FrameWorkThread>,
     run: Run,
 }
@@ -59,51 +96,13 @@ enum PartRun<A: Actor> {
     Ended(Result<(), JoinError<A::Error>>),
 }
 
-pub struct SceneSink<'a> {
-    surface: SurfaceId,
-    end: Option<FrameSequence>,
-    state: &'a mut SinkState,
-    choreographer: &'a DeliveringSender<ChoreographerInput>,
-}
-
-pub(crate) struct GraftedSink<'a> {
-    surface: SurfaceId,
-    namespace: NamespaceId,
-    id: SinkId,
-    state: &'a mut SinkState,
-    choreographer: &'a DeliveringSender<ChoreographerInput>,
-}
-
-#[derive(Default)]
-struct SinkState {
-    id: SinkId,
-    any_frame_ended: bool,
-    surface: SurfaceState,
-    open: OpenFrame,
-    grafted: BTreeMap<NamespaceId, SinkId>,
-}
-
-#[derive(Clone, Copy, Default, PartialEq, Eq)]
-enum OpenFrame {
-    #[default]
-    WithoutState,
-    WithState,
-    AwaitingScene,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum FrameStatus {
-    Ended,
-    Open,
-}
-
 impl ScenePipeline {
     pub fn start(
         home: &ActorHome,
         observer: BuilderObserver,
         clock: &dyn Clock,
     ) -> Result<Self, Error> {
-        Self::start_with_hints(home, observer, clock, None)
+        Self::start_with_hints(home, observer, clock, None, None)
     }
 
     pub(crate) fn start_with_hints(
@@ -111,6 +110,7 @@ impl ScenePipeline {
         observer: BuilderObserver,
         clock: &dyn Clock,
         frame_work_hints: Option<&Arc<dyn FrameWorkHints>>,
+        on_intake_open: Option<Outlet<()>>,
     ) -> Result<Self, Error> {
         let (choreographer, choreographer_inbox) = mailbox_on(clock);
         let (builder, builder_inbox) = mailbox_on(clock);
@@ -124,14 +124,13 @@ impl ScenePipeline {
                 Ok((ChoreographerActor::new(builder, intake), thread))
             })
             .map_err(Error::StartChoreographer)?;
-        let slots = Arc::new(SurfaceSlots::default());
-        let (built, requesting) = (Arc::clone(&slots), choreographer.clone());
+        let requesting = choreographer.clone();
         let builder_hints = frame_work_hints.cloned();
         let spawned = home.spawn_with("scene builder", builder_inbox, move || {
             let thread = builder_hints
                 .as_ref()
                 .and_then(|hints| hints.current_thread());
-            Ok((BuilderActor::new(built, requesting, observer), thread))
+            Ok((BuilderActor::new(requesting, observer), thread))
         });
         let (builder_actor, builder_thread) = match spawned {
             Ok(started) => started,
@@ -145,15 +144,27 @@ impl ScenePipeline {
             .chain(builder_thread)
             .collect();
         Ok(Self {
-            choreographer: home.delivering(choreographer),
+            choreographer: ChoreographerLink {
+                sender: choreographer,
+                intake: SceneIntake::Open,
+                on_intake_open,
+            },
             sinks: BTreeMap::new(),
-            slots,
             threads,
             run: Run::Running {
                 choreographer: PartRun::Running(choreographer_actor),
                 builder: PartRun::Running(builder_actor),
             },
         })
+    }
+
+    #[must_use]
+    pub(crate) const fn intake_held(&self) -> bool {
+        matches!(self.choreographer.intake, SceneIntake::Held)
+    }
+
+    pub(crate) const fn intake_opened(&mut self) {
+        self.choreographer.intake = SceneIntake::Open;
     }
 
     #[must_use]
@@ -166,7 +177,7 @@ impl ScenePipeline {
             surface,
             end,
             state: self.sinks.entry(surface).or_default(),
-            choreographer: &self.choreographer,
+            choreographer: &mut self.choreographer,
         }
     }
 
@@ -204,7 +215,7 @@ impl ScenePipeline {
             namespace,
             id,
             state,
-            choreographer: &self.choreographer,
+            choreographer: &mut self.choreographer,
         })
     }
 
@@ -219,13 +230,8 @@ impl ScenePipeline {
         view.invalidate();
     }
 
-    #[must_use]
-    pub fn built(&self, surface: SurfaceId) -> Arc<BuiltSurface> {
-        self.slots.read(surface)
-    }
-
     pub fn retire(&mut self, surface: SurfaceId) -> Result<(), Closed> {
-        let _retired_sink = self.sinks.remove(&surface);
+        drop(self.sinks.remove(&surface));
         self.choreographer.send(ChoreographerInput::Retire(surface))
     }
 }
@@ -236,7 +242,9 @@ impl ScenePipeline {
             choreographer: PartRun::Running(choreographer),
             ..
         } = &self.run
-            && self.choreographer.send(ChoreographerInput::Stop).is_err()
+            && (self.choreographer.sender)
+                .deliver(ChoreographerInput::Stop)
+                .is_err()
         {
             log_ended_before_stop_request(choreographer.name());
         }
@@ -356,117 +364,6 @@ impl Drop for ScenePipeline {
         if matches!(self.run, Run::Running { .. }) {
             self.stop_when_dropped();
         }
-    }
-}
-
-impl SceneSink<'_> {
-    #[must_use]
-    pub fn any_frame_ended(&self) -> bool {
-        self.state.any_frame_ended
-    }
-
-    pub fn set_state(&mut self, change: SurfaceChange) -> Result<(), Closed> {
-        if self.state.surface.contains(&change) {
-            return Ok(());
-        }
-        self.push(SceneItem::Surface(change.clone()))?;
-        self.state.surface.apply(change);
-        if self.state.open == OpenFrame::WithoutState {
-            self.state.open = OpenFrame::WithState;
-        }
-        Ok(())
-    }
-
-    pub fn end_state_frame(&mut self) -> Result<FrameStatus, Closed> {
-        let status = match (self.state.open, self.end) {
-            (OpenFrame::WithState, _) | (OpenFrame::WithoutState, Some(_)) => FrameStatus::Ended,
-            (OpenFrame::WithoutState, None) | (OpenFrame::AwaitingScene, _) => FrameStatus::Open,
-        };
-        if status == FrameStatus::Ended {
-            (self.choreographer).send(ChoreographerInput::End(self.surface, self.end))?;
-            self.state.open = OpenFrame::WithoutState;
-        }
-        Ok(status)
-    }
-
-    fn push(&self, item: SceneItem) -> Result<(), Closed> {
-        (self.choreographer).send(ChoreographerInput::change(self.surface, item))
-    }
-}
-
-impl SinkState {
-    fn create_grafted(
-        &mut self,
-        change: &Change,
-        surface: SurfaceId,
-        choreographer: &DeliveringSender<ChoreographerInput>,
-    ) -> Result<(), Closed> {
-        let Some(namespace) =
-            (change.grafted_namespace()).filter(|namespace| !self.grafted.contains_key(namespace))
-        else {
-            return Ok(());
-        };
-        self.grafted.extend([(namespace, SinkId::default())]);
-        let created = SceneItem::Scene(SceneChange::CreateNamespace(namespace));
-        choreographer.send(ChoreographerInput::change(surface, created))
-    }
-}
-
-impl ChangeSink for SceneSink<'_> {
-    type Error = Closed;
-
-    fn id(&self) -> SinkId {
-        self.state.id.clone()
-    }
-
-    fn change(&mut self, change: Change) -> Result<(), Closed> {
-        (self.state).create_grafted(&change, self.surface, self.choreographer)?;
-        self.push(SceneItem::Scene(SceneChange::Root(change)))
-    }
-
-    fn end_frame(&mut self) -> Result<(), Closed> {
-        (self.choreographer).send(ChoreographerInput::End(self.surface, self.end))?;
-        self.state.any_frame_ended = true;
-        self.state.open = OpenFrame::WithoutState;
-        Ok(())
-    }
-
-    fn restart(&mut self) -> Result<(), Closed> {
-        (self.choreographer).send(ChoreographerInput::Restart(self.surface))?;
-        self.state.grafted.clear();
-        for change in self.state.surface.changes() {
-            self.push(SceneItem::Surface(change))?;
-        }
-        self.state.open = OpenFrame::AwaitingScene;
-        Ok(())
-    }
-}
-
-impl GraftedSink<'_> {
-    fn push(&self, change: SceneChange) -> Result<(), Closed> {
-        let item = SceneItem::Scene(change);
-        (self.choreographer).send(ChoreographerInput::change(self.surface, item))
-    }
-}
-
-impl ChangeSink for GraftedSink<'_> {
-    type Error = Closed;
-
-    fn id(&self) -> SinkId {
-        self.id.clone()
-    }
-
-    fn change(&mut self, change: Change) -> Result<(), Closed> {
-        (self.state).create_grafted(&change, self.surface, self.choreographer)?;
-        self.push(SceneChange::Grafted(self.namespace, change))
-    }
-
-    fn end_frame(&mut self) -> Result<(), Closed> {
-        (self.choreographer).send(ChoreographerInput::End(self.surface, None))
-    }
-
-    fn restart(&mut self) -> Result<(), Closed> {
-        self.push(SceneChange::ClearNamespace(self.namespace))
     }
 }
 

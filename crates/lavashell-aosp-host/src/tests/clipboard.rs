@@ -161,7 +161,7 @@ struct Exchange<'run> {
 
 impl Exchange<'_> {
     fn request(&self, request: ClipboardRequest) -> Result<(), TestError> {
-        Ok(self.requests.push(PlatformRequest::Clipboard(request))?)
+        Ok(self.requests.deliver(PlatformRequest::Clipboard(request))?)
     }
 
     fn next(&self, count: usize) -> Result<Vec<ClipboardEvent>, TestError> {

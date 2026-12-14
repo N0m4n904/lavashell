@@ -33,7 +33,7 @@ use crate::platform_facts::FactsInbox;
 use crate::renderer_actor::{RendererOutput, RendererStopped};
 use crate::run::{RunError, RuntimeSetup, SurfaceSetup};
 use crate::run_end::RunEnd;
-use crate::scene_pipeline::BuilderReport;
+use crate::scene_pipeline::{BuilderReport, BuiltSurface};
 use crate::scheduler::{Redraw, RedrawPolicy, SchedulerInput, SchedulerOutput};
 use crate::session_lock::LockConfiguration;
 use crate::start_failure::StartFailure;
@@ -45,6 +45,7 @@ use crate::window_requests::{WindowRequestRoute, route_window_request};
 use actors::{ActorSetup, Actors};
 use lavashell_actor::{ActorHome, Clock, Closed, Merge, MergeEffect, Outlet, Sender};
 use lavashell_core::platform::PlatformFacts;
+use lavashell_core::surface::SurfaceId;
 use lavashell_platform::{
     Backend, Capability, FrameWorkHints, HostFacts, PlatformEvent, PlatformRequest,
     RenderedPlatform, Reports, SessionLockRequest,
@@ -54,7 +55,7 @@ use lavashell_renderer::text::Shaper;
 use open_surfaces::OpenSurfaces;
 use outputs::Outputs;
 use pacing::FramePacing;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 use std::time::Duration;
 use transfers::Transfers;
@@ -65,6 +66,7 @@ pub(crate) enum ViewInput {
     Renderer(RendererOutput),
     Controls(ControlsOutput),
     Builder(BuilderReport),
+    SceneIntakeOpened,
     Messages,
     Facts,
     GuestArrival,
@@ -75,6 +77,7 @@ pub(crate) enum ViewInput {
 pub(crate) enum ViewKey {
     Platform(<PlatformEvent as Merge>::Key),
     SceneWake,
+    SceneIntakeOpened,
     SchedulerWake,
     Messages,
     Facts,
@@ -93,6 +96,7 @@ impl Merge for ViewInput {
             Self::Renderer(RendererOutput::SceneWake(_)) => {
                 MergeEffect::Overwrites(ViewKey::SceneWake)
             }
+            Self::SceneIntakeOpened => MergeEffect::Overwrites(ViewKey::SceneIntakeOpened),
             Self::Messages => MergeEffect::Overwrites(ViewKey::Messages),
             Self::Facts => MergeEffect::Overwrites(ViewKey::Facts),
             Self::GuestArrival => MergeEffect::Overwrites(ViewKey::GuestArrival),
@@ -163,6 +167,7 @@ impl<T> ActorOutlet<T> {
 pub(crate) struct ViewActor<P: RenderedPlatform> {
     platform: PlatformFacts,
     surfaces: OpenSurfaces,
+    built: BTreeMap<SurfaceId, Arc<BuiltSurface>>,
     layers: Layers,
     outputs: Outputs,
     actors: Actors<P>,
@@ -277,6 +282,7 @@ impl<P: RenderedPlatform> ViewActor<P> {
         let mut actor = Self {
             platform,
             surfaces: OpenSurfaces::new(&preference_overrides, offered, hosted),
+            built: BTreeMap::new(),
             layers: Layers::new(layers_per_output),
             outputs: Outputs::new(host),
             actors,
@@ -393,6 +399,10 @@ impl<P: RenderedPlatform> ViewActor<P> {
                 self.scene_report(report);
                 Ok(())
             }
+            ViewInput::SceneIntakeOpened => {
+                self.actors.scene.intake_opened();
+                Ok(())
+            }
             ViewInput::Messages => {
                 self.messages.deliver();
                 Ok(())
@@ -404,6 +414,13 @@ impl<P: RenderedPlatform> ViewActor<P> {
             ViewInput::GuestArrival => Ok(()),
             ViewInput::Stopped(stopped) => Err(stopped.into()),
         }
+    }
+
+    pub(super) fn built_surface(&self, surface: SurfaceId) -> Arc<BuiltSurface> {
+        self.built
+            .get(&surface)
+            .cloned()
+            .unwrap_or_else(BuiltSurface::empty)
     }
 
     fn request(&self, request: PlatformRequest) -> Result<(), ViewError> {

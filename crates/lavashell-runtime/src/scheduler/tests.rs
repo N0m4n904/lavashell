@@ -489,6 +489,7 @@ fn the_outputs_set_the_refresh_of_a_frame() -> TestResult {
 mod app_timed;
 mod closed;
 mod commits;
+mod contents_lost;
 mod display_timing;
 mod empty_surface;
 mod overlap;

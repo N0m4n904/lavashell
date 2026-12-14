@@ -53,7 +53,7 @@ fn pacing_inputs_merge_and_a_view_report_follows_the_inputs_sent_before_it() -> 
         wants(ViewState::Changed, None)?,
     ];
     for input in pushed {
-        sender.push(SchedulerItem::Input(input))?;
+        sender.deliver(SchedulerItem::Input(input))?;
     }
     let taken = inbox.take()?;
     assert!(matches!(

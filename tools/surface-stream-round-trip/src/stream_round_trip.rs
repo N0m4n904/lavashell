@@ -382,7 +382,7 @@ impl Run {
 
     fn show(&self, pane: Pane) {
         if let Some(serving) = &self.serving {
-            let _ended_run_fails_the_next_read = serving.requested.push(pane);
+            let _ended_run_fails_the_next_read = serving.requested.deliver(pane);
         }
     }
 }
