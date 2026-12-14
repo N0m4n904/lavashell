@@ -2,7 +2,7 @@
 use crate::{
     animation::{Animation, AnimationError, BindError, Motion, MotionSpec, Playing},
     geometry::{Axis, Size},
-    reactive::{Derived, State, untracked},
+    reactive::{Derived, State},
     rebuilt::BuiltLike,
     units::{Dp, FiniteDp, NumberError},
 };
@@ -101,7 +101,7 @@ impl ScrollState {
     #[must_use]
     pub fn peek_offset(&self) -> Dp {
         let offset = (self.moving_animation())
-            .map_or_else(|| self.offset.peek(), |animation| animation.peek());
+            .map_or_else(|| self.offset.peek(), |animation| animation.peek_shown());
         let offset = offset + self.overscroll.peek();
         self.clamped(offset, self.viewport.peek(), self.content.peek())
     }
@@ -278,7 +278,7 @@ impl ScrollState {
 
     pub(crate) fn is_moving(&self) -> bool {
         self.moving_animation()
-            .is_some_and(|animation| animation.is_running())
+            .is_some_and(|animation| animation.is_running_shown())
     }
 
     pub fn reveal(&self, start: Dp, end: Dp) {
@@ -317,7 +317,7 @@ impl ScrollState {
         self.content.set_if_changed(content);
         self.line.set_if_changed(line);
         let maximum = self.largest(viewport, content);
-        let running = (self.gesture.peek()).filter(|gesture| untracked(|| gesture.is_running()));
+        let running = (self.gesture.peek()).filter(Gesture::is_running_shown);
         if let Some(gesture) = running {
             if maximum != earlier {
                 let viewport = self.axis.length(viewport);

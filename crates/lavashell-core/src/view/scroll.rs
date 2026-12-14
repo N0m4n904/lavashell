@@ -170,9 +170,16 @@ impl View {
         self.scrolls.of(&self.nodes[index])
     }
 
-    pub(super) fn scroll_offset(&self, index: usize) -> Dp {
-        self.scroll_state(index)
-            .map_or(Dp::ZERO, ScrollState::offset)
+    pub(super) fn scroll_node_to(&mut self, index: usize, target: Dp) {
+        if !target.is_finite() {
+            return;
+        }
+        let Some(maximum) = self.scroll_maximum(index) else {
+            return;
+        };
+        if let Some(state) = self.scroll_state(index) {
+            state.jump_to(target.clamp(Dp::ZERO, maximum));
+        }
     }
 
     pub(super) fn scroll_viewport(&self, index: usize) -> Option<Dp> {
@@ -202,7 +209,7 @@ impl View {
         };
         match style {
             ScrollStyle::Jump => {
-                state.jump_to((state.offset() + delta).clamp(Dp::ZERO, maximum));
+                state.jump_to((state.peek_offset() + delta).clamp(Dp::ZERO, maximum));
             }
             ScrollStyle::Animated => state.scroll_by(delta),
         }

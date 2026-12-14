@@ -63,6 +63,11 @@ pub fn update_slots_into_at<S: ChangeSink>(
 }
 
 impl View {
+    pub fn record_presentation(&mut self, presentation: std::time::Duration) {
+        self.motion.record_presentation(presentation);
+        self.routing.moving.present(presentation);
+    }
+
     fn stream<S: ChangeSink>(
         &mut self,
         sink: &mut S,

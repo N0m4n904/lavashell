@@ -450,6 +450,8 @@ pub use motion::{BindError, Bindable, Motion};
 
 mod shift;
 
+mod shown;
+
 mod timer;
 
 pub use timer::Timer;

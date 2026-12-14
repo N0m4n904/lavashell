@@ -490,10 +490,6 @@ impl View {
         NonZeroU64::new(self.tree_revisions)
     }
 
-    pub fn record_presentation(&mut self, presentation: std::time::Duration) {
-        self.routing.moving.present(presentation);
-    }
-
     pub fn invalidate(&mut self) {
         self.redraw = true;
         self.relayout = true;

@@ -279,28 +279,29 @@ impl View {
         }
         let line = self.layout[index].line_step;
         let page = page_length(self.scroll_viewport(index).unwrap_or(Dp::ZERO), line);
-        let offset = self.scroll_offset(index);
-        let (delta, style) = match (axis, shortcut.key) {
-            (Axis::Vertical, Key::Up) | (Axis::Horizontal, Key::Left) => {
-                (-line, ScrollStyle::Animated)
+        let delta = match (axis, shortcut.key) {
+            (Axis::Vertical, Key::Up) | (Axis::Horizontal, Key::Left) => -line,
+            (Axis::Vertical, Key::Down) | (Axis::Horizontal, Key::Right) => line,
+            (Axis::Vertical, Key::PageUp) => -page,
+            (Axis::Vertical, Key::PageDown) => page,
+            (Axis::Vertical, Key::Space) => {
+                if shortcut.shift {
+                    -page
+                } else {
+                    page
+                }
             }
-            (Axis::Vertical, Key::Down) | (Axis::Horizontal, Key::Right) => {
-                (line, ScrollStyle::Animated)
+            (Axis::Vertical | Axis::Horizontal, Key::Home) => {
+                self.scroll_node_to(index, Dp::ZERO);
+                return true;
             }
-            (Axis::Vertical, Key::PageUp) => (-page, ScrollStyle::Animated),
-            (Axis::Vertical, Key::PageDown) => (page, ScrollStyle::Animated),
-            (Axis::Vertical, Key::Space) => (
-                if shortcut.shift { -page } else { page },
-                ScrollStyle::Animated,
-            ),
-            (_, Key::Home) => (-offset, ScrollStyle::Jump),
-            (_, Key::End) => (
-                self.scroll_maximum(index).unwrap_or_default() - offset,
-                ScrollStyle::Jump,
-            ),
+            (Axis::Vertical | Axis::Horizontal, Key::End) => {
+                self.scroll_node_to(index, self.scroll_maximum(index).unwrap_or_default());
+                return true;
+            }
             _ => return false,
         };
-        self.scroll_node_by(index, delta, style);
+        self.scroll_node_by(index, delta, ScrollStyle::Animated);
         true
     }
 }

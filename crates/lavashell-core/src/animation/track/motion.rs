@@ -15,6 +15,7 @@ pub(super) struct Registry {
     pub(super) now: Cell<Duration>,
     pub(super) preference: Cell<MotionPreference>,
     pub(super) source: RefCell<Option<Rc<dyn Fn() -> Duration>>>,
+    pub(super) presented: Cell<Option<Duration>>,
     pub(super) pixel: Cell<Dp>,
     skipped_rest: Cell<Option<Duration>>,
 }
@@ -28,6 +29,7 @@ impl Default for Registry {
             now: Cell::default(),
             preference: Cell::default(),
             source: RefCell::default(),
+            presented: Cell::default(),
             pixel: Cell::new(default_pixel()),
             skipped_rest: Cell::default(),
         }
@@ -159,6 +161,12 @@ impl Motion {
     pub(crate) fn set_preference(&self, preference: MotionPreference) {
         self.0.preference.set(preference);
         self.advance_tracks(self.0.now.get());
+    }
+
+    pub(crate) fn record_presentation(&self, presentation: Duration) {
+        let latest =
+            (self.0.presented.get()).map_or(presentation, |earlier| earlier.max(presentation));
+        self.0.presented.set(Some(latest));
     }
 
     #[must_use]

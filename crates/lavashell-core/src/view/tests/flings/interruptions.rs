@@ -2,6 +2,8 @@
 use super::*;
 use crate::animation::{Easing, Motion, Tween};
 use lavashell_enum_values::enum_with_values;
+use std::cell::Cell;
+use std::rc::Rc;
 use std::time::Duration;
 
 fn linear(ms: u64) -> Tween {
@@ -219,5 +221,293 @@ fn a_fling_leaves_the_scroll_free_to_bind_its_smooth_scroll_to_any_motion() -> T
     assert_eq!(scroll.offset(), rest);
     other.advance(Duration::from_millis(100));
     assert_eq!(scroll.offset(), rest - 40.dp());
+    Ok(())
+}
+
+fn scene_shift_at(touching: &mut Touching, ms: u64) -> Result<Dp, TestError> {
+    let [_root, content, ..] = &touching.scene.at(ms).groups()[..] else {
+        return Err(TestError::Absent("the root and the content as groups"));
+    };
+    Ok(-content.transform.translation.y)
+}
+
+fn scene_driven_fling(scroll: &ScrollState) -> Result<(Touching, Rc<Cell<Duration>>), TestError> {
+    let mut touching = Touching::new(crate::platform::fixture::facts(), scroll.clone())?;
+    let clock = Rc::new(Cell::new(Duration::ZERO));
+    let read = clock.clone();
+    touching.view.motion().time_source(move || read.get());
+    let from = Point::new(50.dp(), 50.dp());
+    touching
+        .view
+        .input(InputEvent::TouchDown(finger_at_millis(touch(1), from, 0)));
+    let mut at = from;
+    for step in 1..=6_u64 {
+        let ms = step * 10;
+        clock.set(Duration::from_millis(ms));
+        at = at.offset(Dp::ZERO, -10.dp());
+        touching
+            .view
+            .input(InputEvent::TouchMove(finger_at_millis(touch(1), at, ms)));
+        touching.show(ms)?;
+    }
+    clock.set(Duration::from_millis(60));
+    touching
+        .view
+        .input(InputEvent::TouchUp(finger_at_millis(touch(1), at, 60)));
+    touching.show(60)?;
+    assert!(!touching.view.needs_visual_frame());
+    Ok((touching, clock))
+}
+
+#[test]
+fn catching_a_scene_driven_fling_without_a_view_frame_stops_at_the_mid_fling_position() -> TestResult
+{
+    let scroll = ScrollState::new(Axis::Vertical);
+    let (mut touching, clock) = scene_driven_fling(&scroll)?;
+    let start = scroll.offset();
+    clock.set(Duration::from_millis(200));
+    let expected = scene_shift_at(&mut touching, 200)?;
+    assert!(expected > start + 20.dp());
+    let at = Point::new(50.dp(), 50.dp());
+    touching
+        .view
+        .input(InputEvent::TouchDown(finger_at_millis(touch(2), at, 200)));
+    assert_f64_within(scroll.offset().get(), expected.get(), FLING_ROUNDING);
+    let dragged = at.offset(Dp::ZERO, -10.dp());
+    touching.view.input(InputEvent::TouchMove(finger_at_millis(
+        touch(2),
+        dragged,
+        300,
+    )));
+    touching.view.input(InputEvent::TouchUp(finger_at_millis(
+        touch(2),
+        dragged,
+        400,
+    )));
+    clock.set(Duration::from_millis(400));
+    touching.settle(400, |settled| {
+        assert_f64_within(
+            (-settled.content_shift()?).get(),
+            (expected + 10.dp()).get(),
+            FLING_ROUNDING,
+        );
+        Ok(())
+    })?;
+    assert_f64_within(
+        scroll.offset().get(),
+        (expected + 10.dp()).get(),
+        FLING_ROUNDING,
+    );
+    assert_eq!(touching.activated(), Vec::<usize>::new());
+    Ok(())
+}
+
+#[test]
+fn catching_a_scene_driven_fling_uses_the_recorded_presentation_timestamp() -> TestResult {
+    let scroll = ScrollState::new(Axis::Vertical);
+    let (mut touching, clock) = scene_driven_fling(&scroll)?;
+    let start = scroll.offset();
+    touching
+        .view
+        .record_presentation(Duration::from_millis(160));
+    clock.set(Duration::from_millis(240));
+    let presented = scene_shift_at(&mut touching, 160)?;
+    let wall = scene_shift_at(&mut touching, 240)?;
+    assert!(presented > start + 10.dp() && wall > presented + 10.dp());
+    let at = Point::new(50.dp(), 50.dp());
+    touching
+        .view
+        .input(InputEvent::TouchDown(finger_at_millis(touch(2), at, 240)));
+    assert_f64_within(scroll.offset().get(), presented.get(), FLING_ROUNDING);
+    Ok(())
+}
+
+#[test]
+fn peek_offset_moves_and_release_during_a_scene_driven_fling_use_the_mid_fling_position()
+-> TestResult {
+    let scroll = ScrollState::new(Axis::Vertical);
+    let (mut touching, clock) = scene_driven_fling(&scroll)?;
+    let start = scroll.offset();
+    clock.set(Duration::from_millis(200));
+    let expected = scene_shift_at(&mut touching, 200)?;
+    assert!(expected > start + 20.dp());
+    assert_f64_within(scroll.peek_offset().get(), expected.get(), FLING_ROUNDING);
+    scroll.scroll_by(40.dp());
+    assert_f64_within(
+        scroll.offset().get(),
+        (expected + 40.dp()).get(),
+        FLING_ROUNDING,
+    );
+
+    let scroll = ScrollState::new(Axis::Vertical);
+    let (mut touching, clock) = scene_driven_fling(&scroll)?;
+    touching.view.input(TAB);
+    clock.set(Duration::from_millis(200));
+    let expected = scene_shift_at(&mut touching, 200)?;
+    key(&mut touching.view, Key::Down);
+    assert_f64_within(
+        scroll.offset().get(),
+        (expected + scroll.line()).get(),
+        FLING_ROUNDING,
+    );
+
+    let scroll = ScrollState::new(Axis::Vertical);
+    let (mut touching, clock) = scene_driven_fling(&scroll)?;
+    clock.set(Duration::from_millis(200));
+    let expected = scene_shift_at(&mut touching, 200)?;
+    let kinetics = crate::scroll::Kinetics::new(
+        crate::platform::fixture::facts().scroll_physics,
+        Density::ONE.to_dp(crate::scroll::EDGE_GRAVITY),
+    );
+    scroll.release(touching.view.motion(), DpPerSecond::new(1000.0), kinetics);
+    assert_f64_within(scroll.offset().get(), expected.get(), FLING_ROUNDING);
+    Ok(())
+}
+
+#[test]
+fn catching_a_scene_driven_fling_during_a_render_stall_does_not_jump_to_wall_clock() -> TestResult {
+    let scroll = ScrollState::new(Axis::Vertical);
+    let (mut touching, clock) = scene_driven_fling(&scroll)?;
+    let start = scroll.offset();
+    touching.view.record_presentation(Duration::from_millis(40));
+    clock.set(Duration::from_millis(240));
+    let wall = scene_shift_at(&mut touching, 240)?;
+    assert!(wall > start + 20.dp());
+    let at = Point::new(50.dp(), 50.dp());
+    touching
+        .view
+        .input(InputEvent::TouchDown(finger_at_millis(touch(2), at, 240)));
+    assert_f64_within(scroll.offset().get(), start.get(), FLING_ROUNDING);
+    Ok(())
+}
+
+#[test]
+fn pressing_after_a_scene_driven_fling_visibly_ends_activates_instead_of_catching() -> TestResult {
+    let scroll = ScrollState::new(Axis::Vertical);
+    let (mut touching, clock) = scene_driven_fling(&scroll)?;
+    let start = scroll.offset();
+    let rested = scene_shift_at(&mut touching, LAST_FRAME_MS)?;
+    assert!(rested > start + 20.dp());
+    touching
+        .view
+        .record_presentation(Duration::from_millis(LAST_FRAME_MS));
+    clock.set(Duration::from_millis(LAST_FRAME_MS));
+    assert!(!scroll.is_moving());
+    assert!(!scroll.passes_edges());
+    let press = Point::new(50.dp(), 10.dp());
+    let expected_row = row_at(press.y + rested).required("a row under the press")?;
+    assert_ne!(Some(expected_row), row_at(press.y + start));
+    touching.view.input(InputEvent::TouchDown(finger_at_millis(
+        touch(2),
+        press,
+        LAST_FRAME_MS,
+    )));
+    touching.view.input(InputEvent::TouchUp(finger_at_millis(
+        touch(2),
+        press,
+        LAST_FRAME_MS + 20,
+    )));
+    assert_eq!(touching.activated(), [expected_row]);
+    Ok(())
+}
+
+#[test]
+fn replan_on_content_change_during_a_scene_driven_fling_continues_from_the_shown_position()
+-> TestResult {
+    let scroll = ScrollState::new(Axis::Vertical);
+    let (mut touching, clock) = scene_driven_fling(&scroll)?;
+    let start = scroll.offset();
+    let shown_at_160 = scene_shift_at(&mut touching, 160)?;
+    let rested = scene_shift_at(&mut touching, LAST_FRAME_MS)?;
+    assert!(shown_at_160 > start + 10.dp() && rested > shown_at_160 + 10.dp());
+    touching
+        .view
+        .record_presentation(Duration::from_millis(160));
+    clock.set(Duration::from_millis(240));
+    let fewer_rows = (1..ROWS)
+        .find(|&count| {
+            u32::try_from(count).is_ok_and(|count| {
+                let max = ROW_HEIGHT * f64::from(count) - LIST_HEIGHT;
+                max > shown_at_160 && max < rested
+            })
+        })
+        .required("a shorter row count between the shown and rested offsets")?;
+    touching.rows.count.set(fewer_rows);
+    let viewport = Viewport::new(WINDOW_SIZE, Density::ONE);
+    advance_with(
+        &mut touching.scene,
+        &mut touching.view,
+        viewport,
+        &mut Metrics,
+    )?;
+    assert_f64_within(scroll.offset().get(), shown_at_160.get(), FLING_ROUNDING);
+    Ok(())
+}
+
+#[test]
+fn home_and_end_during_a_scene_driven_fling_jump_to_the_scroll_ends() -> TestResult {
+    let scroll = ScrollState::new(Axis::Vertical);
+    let (mut touching, clock) = scene_driven_fling(&scroll)?;
+    touching.view.input(TAB);
+    let start = scroll.offset();
+    clock.set(Duration::from_millis(200));
+    let shown = scene_shift_at(&mut touching, 200)?;
+    assert!(shown > start + 20.dp());
+    key(&mut touching.view, Key::Home);
+    assert_eq!(scroll.offset(), Dp::ZERO);
+    assert!(!scroll.is_moving());
+
+    let scroll = ScrollState::new(Axis::Vertical);
+    let (mut touching, clock) = scene_driven_fling(&scroll)?;
+    touching.view.input(TAB);
+    let start = scroll.offset();
+    clock.set(Duration::from_millis(200));
+    let shown = scene_shift_at(&mut touching, 200)?;
+    assert!(shown > start + 20.dp());
+    key(&mut touching.view, Key::End);
+    assert_eq!(scroll.offset(), scroll.maximum());
+    assert!(!scroll.is_moving());
+    Ok(())
+}
+
+#[test]
+fn catching_a_scene_driven_fling_clamps_future_presentation_to_wall_clock() -> TestResult {
+    let scroll = ScrollState::new(Axis::Vertical);
+    let (mut touching, clock) = scene_driven_fling(&scroll)?;
+    let start = scroll.offset();
+    clock.set(Duration::from_millis(160));
+    touching
+        .view
+        .record_presentation(Duration::from_millis(LAST_FRAME_MS));
+    let wall = scene_shift_at(&mut touching, 160)?;
+    let rested = scene_shift_at(&mut touching, LAST_FRAME_MS)?;
+    assert!(wall > start + 10.dp() && rested > wall + 10.dp());
+    assert!(scroll.is_moving());
+    assert_f64_within(scroll.peek_offset().get(), wall.get(), FLING_ROUNDING);
+    let at = Point::new(50.dp(), 50.dp());
+    touching
+        .view
+        .input(InputEvent::TouchDown(finger_at_millis(touch(2), at, 160)));
+    assert_f64_within(scroll.offset().get(), wall.get(), FLING_ROUNDING);
+    Ok(())
+}
+
+#[test]
+fn starting_a_scene_driven_fling_after_a_future_presentation_does_not_jump_ahead() -> TestResult {
+    let scroll = ScrollState::new(Axis::Vertical);
+    let (mut touching, clock) = scene_driven_fling(&scroll)?;
+    let start = scroll.offset();
+    touching
+        .view
+        .record_presentation(Duration::from_millis(140));
+    let at_140 = scene_shift_at(&mut touching, 140)?;
+    assert!(at_140 > start + 10.dp());
+    assert_eq!(clock.get(), Duration::from_millis(60));
+    assert_f64_within(scroll.peek_offset().get(), start.get(), FLING_ROUNDING);
+    let at = Point::new(50.dp(), 50.dp());
+    touching
+        .view
+        .input(InputEvent::TouchDown(finger_at_millis(touch(2), at, 60)));
+    assert_f64_within(scroll.offset().get(), start.get(), FLING_ROUNDING);
     Ok(())
 }

@@ -17,7 +17,11 @@ impl Gesture {
     }
 
     pub fn is_running(&self) -> bool {
-        self.animation.is_running()
+        self.animation.is_running() && self.animation.is_running_shown()
+    }
+
+    pub fn is_running_shown(&self) -> bool {
+        self.animation.is_running_shown()
     }
 
     fn velocity(&self) -> DpPerSecond {
@@ -35,11 +39,19 @@ impl ScrollState {
         self.record(self.pull_by(delta, kinetics));
     }
 
+    fn shown_unclamped(&self) -> Dp {
+        let animation = self.moving_animation();
+        if let Some(animation) = &animation {
+            animation.synchronize_shown();
+        }
+        self.unclamped(animation)
+    }
+
     fn pull_by(&self, delta: Dp, kinetics: Option<Kinetics>) -> Result<(), ScrollError> {
         let delta = FiniteDp::try_new(delta)
             .map_err(ScrollError::ScrollBy)?
             .get();
-        let (offset, maximum) = (self.unclamped(self.moving_animation()), self.maximum());
+        let (offset, maximum) = (self.shown_unclamped(), self.maximum());
         let within = offset.clamp(Dp::ZERO, maximum);
         let stretch = kinetics.and(Stretch::within(self.axis.length(self.viewport())));
         let pulled = stretch.map_or(Dp::ZERO, |stretch| stretch.pulled(offset - within));
@@ -57,7 +69,7 @@ impl ScrollState {
         velocity: DpPerSecond,
         kinetics: Option<Kinetics>,
     ) {
-        let (offset, maximum) = (self.unclamped(self.moving_animation()), self.maximum());
+        let (offset, maximum) = (self.shown_unclamped(), self.maximum());
         let within = offset.clamp(Dp::ZERO, maximum);
         let Some(kinetics) = kinetics else {
             if offset != within {
@@ -112,6 +124,7 @@ impl ScrollState {
 
     pub(super) fn move_on_from(&self, gesture: &Gesture, delta: Dp) -> Result<(), ScrollError> {
         let maximum = self.maximum();
+        gesture.animation.synchronize_shown();
         let shown = gesture.animation.peek();
         let from = shown.clamp(Dp::ZERO, maximum);
         if shown == from || self.spec.get().is_instant() {
@@ -130,6 +143,7 @@ impl ScrollState {
         maximum: Dp,
         viewport: Dp,
     ) -> Result<(), ScrollError> {
+        gesture.animation.synchronize_shown();
         let (shown, end) = (gesture.animation.peek(), gesture.animation.target());
         if shown.max(end) <= maximum && end < earlier {
             return Ok(());
