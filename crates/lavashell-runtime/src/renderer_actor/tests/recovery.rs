@@ -425,3 +425,52 @@ fn a_restored_device_without_exported_surface_support_closes_a_queue_filled_whil
     ));
     Ok(())
 }
+
+#[test]
+fn a_scene_draw_error_keeps_the_renderer_actor_alive_for_later_frames() -> TestResult {
+    let backend = TestBackend::default().failing_scene_draws([2]);
+    let (mut renderer, outputs) = start_on(backend)?;
+    renderer.send(attach(1)?)?;
+    let mut results = Vec::new();
+    for sequence in 1..=3 {
+        renderer.send(render(1, sequence)?)?;
+        let frame = match outputs.recv()? {
+            RendererOutput::Rendered(frame) => frame,
+            RendererOutput::Committed(..)
+            | RendererOutput::Retired(..)
+            | RendererOutput::ContentsLost(..)
+            | RendererOutput::SceneWake(..) => {
+                return Err(TestError::Missing("a rendered frame output"));
+            }
+        };
+        results.push((frame.drawn.outcome, frame.drawn.draw_failures.total()));
+    }
+    assert_eq!(
+        results,
+        [
+            (FrameOutcome::Shown, 0),
+            (FrameOutcome::RejectedScene, 1),
+            (FrameOutcome::Shown, 0),
+        ]
+    );
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Ok(()))
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_scene_advance_error_keeps_the_renderer_actor_alive_for_later_frames() -> TestResult {
+    let backend = TestBackend::default().failing_scene_advances(1);
+    let (mut renderer, outputs) = start_on(backend)?;
+    renderer.send(attach(1)?)?;
+    renderer.send(RendererInput::AdvanceScene(scaled(PixelScale::SQUARE)))?;
+    let outcomes = drawn_outcomes(&renderer, &outputs, [(1, 1)])?;
+    assert_eq!(outcomes, [Some(FrameOutcome::Shown)]);
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Ok(()))
+    ));
+    Ok(())
+}

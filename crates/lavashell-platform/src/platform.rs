@@ -23,12 +23,9 @@ pub trait Platform: Sized + Send + 'static {
     fn serve(self, links: PlatformLinks<Self::Control, Self::Backend>) -> Result<(), Self::Error>;
 }
 
-pub trait RenderedPlatform:
-    Platform<Backend: RendererBackend<<Self as Platform>::Control>>
-{
-}
+pub trait RenderedPlatform: Platform<Backend: RendererBackend<Self::Control>> {}
 
-impl<P> RenderedPlatform for P where P: Platform<Backend: RendererBackend<<P as Platform>::Control>> {}
+impl<P: Platform<Backend: RendererBackend<P::Control>>> RenderedPlatform for P {}
 
 pub struct Connection<P: Platform> {
     pub platform: P,

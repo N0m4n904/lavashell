@@ -34,6 +34,7 @@ pub enum FrameOutcome {
     Pending,
     EmptySurface,
     Stale,
+    RejectedScene,
 }
 
 pub trait SurfaceControl: Send + 'static {

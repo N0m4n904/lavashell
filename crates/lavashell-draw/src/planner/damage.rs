@@ -3,6 +3,7 @@ use crate::DrawError;
 use crate::blur::{BlurEdgeMode, BlurPyramidPlan};
 use crate::geometry::{AffineTransform, PixelExtent, PixelRect};
 use crate::scene::{CommandKind, DrawnArea, SceneCommands, SceneItem, SceneScope};
+use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ReadTarget {
@@ -48,6 +49,7 @@ pub(super) fn redrawn_region(
     commands: SceneCommands<'_>,
     requested: PixelRect,
     extent: PixelExtent,
+    skip_scene_errors: bool,
 ) -> Result<RedrawnRegion, DrawError> {
     let mut reads = Vec::new();
     let frame = ReadScope {
@@ -56,7 +58,20 @@ pub(super) fn redrawn_region(
         target: ReadTarget::Frame,
     };
     if commands.reads_destination() {
-        collect_destination_reads(commands, frame, extent, &mut reads)?;
+        let mut collector = ReadCollector {
+            extent,
+            reads: &mut reads,
+            skip_scene_errors,
+            fell_back_to_full: false,
+        };
+        collector.collect(commands, frame)?;
+        if collector.fell_back_to_full {
+            let full = PixelRect::from_extent(extent);
+            return Ok(RedrawnRegion {
+                damage: full,
+                painted: full,
+            });
+        }
     }
     let damage = (reads.iter())
         .try_fold(requested, |changed, read| {
@@ -110,24 +125,42 @@ impl ReadScope {
     }
 }
 
-fn collect_destination_reads(
-    commands: SceneCommands<'_>,
-    scope: ReadScope,
+struct ReadCollector<'a> {
     extent: PixelExtent,
-    reads: &mut Vec<DestinationReadArea>,
-) -> Result<(), DrawError> {
-    for item in commands.items() {
+    reads: &'a mut Vec<DestinationReadArea>,
+    skip_scene_errors: bool,
+    fell_back_to_full: bool,
+}
+
+impl ReadCollector<'_> {
+    fn collect(&mut self, commands: SceneCommands<'_>, scope: ReadScope) -> Result<(), DrawError> {
+        for item in commands.items() {
+            if let Err(error) = self.collect_item(item, scope) {
+                if self.skip_scene_errors && error.next_step() == NextStep::ChangeTheScene {
+                    self.fell_back_to_full = true;
+                    return Ok(());
+                }
+                return Err(error);
+            }
+            if self.fell_back_to_full {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_item(&mut self, item: SceneItem<'_>, scope: ReadScope) -> Result<(), DrawError> {
         match item {
-            SceneItem::Primitive(_) | SceneItem::BackdropBlur(_) => {
+            SceneItem::Primitive(..) | SceneItem::BackdropBlur(..) => {
                 if let Some(read) = item.destination_read() {
-                    let reach = read.reach_within(extent, scope.transform)?;
+                    let reach = read.reach_within(self.extent, scope.transform)?;
                     let drawn = item.drawn_area(scope.transform)?;
-                    reads.extend(scope.read(drawn, reach, extent));
+                    self.reads.extend(scope.read(drawn, reach, self.extent));
                 }
             }
             SceneItem::Retained(leaf) => {
                 if leaf.needs_damage_walk(scope.transform) {
-                    collect_destination_reads(leaf.commands(), scope, extent, reads)?;
+                    self.collect(leaf.commands(), scope)?;
                 }
             }
             SceneItem::Scoped {
@@ -135,9 +168,9 @@ fn collect_destination_reads(
                 ..
             } => {}
             SceneItem::Scoped {
-                scope: SceneScope::Timed(_),
+                scope: SceneScope::Timed(..),
                 commands,
-            } => collect_destination_reads(commands, scope, extent, reads)?,
+            } => self.collect(commands, scope)?,
             SceneItem::Scoped {
                 scope: SceneScope::Clip(clip),
                 commands,
@@ -145,7 +178,7 @@ fn collect_destination_reads(
                 let clip = (clip.drawn_area(scope.transform))
                     .map_err(DrawError::lowering(CommandKind::Clip))?;
                 if let Some(clipped) = scope.within(clip) {
-                    collect_destination_reads(commands, clipped, extent, reads)?;
+                    self.collect(commands, clipped)?;
                 }
             }
             SceneItem::Scoped {
@@ -154,8 +187,7 @@ fn collect_destination_reads(
             } => {
                 let transform = (scope.transform.concat(*inner))
                     .map_err(DrawError::lowering(CommandKind::Transform))?;
-                let moved = ReadScope { transform, ..scope };
-                collect_destination_reads(commands, moved, extent, reads)?;
+                self.collect(commands, ReadScope { transform, ..scope })?;
             }
             SceneItem::Scoped {
                 scope: SceneScope::Group(group),
@@ -166,16 +198,24 @@ fn collect_destination_reads(
                     ..scope
                 };
                 let children = if group.is_plain_fade() { scope } else { layer };
-                collect_destination_reads(commands, children, extent, reads)?;
+                self.collect(commands, children)?;
+                if self.fell_back_to_full {
+                    return Ok(());
+                }
                 if let Some(sigma) = group.blur {
-                    let reach = (BlurPyramidPlan::plan(sigma, BlurEdgeMode::Decal, extent))
+                    let reach = (BlurPyramidPlan::plan(sigma, BlurEdgeMode::Decal, self.extent))
                         .map_err(DrawError::lowering(CommandKind::Group))?
                         .reach();
-                    let drawn = group.drawn_area(commands, scope.transform)?;
-                    reads.extend(layer.read(drawn, reach, extent));
+                    let mut skipped = Vec::new();
+                    let drawn = group.drawn_area_collecting(
+                        commands,
+                        scope.transform,
+                        self.skip_scene_errors.then_some(&mut skipped),
+                    )?;
+                    self.reads.extend(layer.read(drawn, reach, self.extent));
                 }
             }
         }
+        Ok(())
     }
-    Ok(())
 }

@@ -486,3 +486,84 @@ fn lowering_identity_is_preserved_on_cache_hits_changes_on_content_update_and_cl
     assert_ne!(plan_repainted.leaves()[0].id(), plan_a.leaves()[0].id());
     Ok(())
 }
+
+#[test]
+fn a_failing_item_inside_a_cacheable_leaf_leaves_its_siblings_drawn() -> Result<(), DrawError> {
+    let valid_rect = RoundedRect::sharp(PixelRect::from_origin_size(0.0, 0.0, 16.0, 16.0)?);
+    let empty_rect = RoundedRect::sharp(PixelRect::from_origin_size(0.0, 0.0, 0.0, 0.0)?);
+    let red = Paint::solid(WorkingColor::from_srgb_u8(220, 40, 40, 255));
+    let blue = Paint::solid(WorkingColor::from_srgb_u8(40, 80, 220, 255));
+    let huge = AffineTransform::scale(f64::MAX * 0.75, 1.0)?;
+    let leaf = RetainedLeaf::record(|draft| {
+        draft.fill_rounded_rect(valid_rect, red.clone());
+        draft.transformed(huge, |overflowing| {
+            overflowing.fill_rounded_rect(empty_rect, blue.clone());
+        });
+    })?;
+    assert!(leaf.is_cacheable());
+    let extent = PixelExtent::new(128, 128)?;
+    let mut session = FrameSession::default();
+    let mut draft = session.begin(extent);
+    let doubled = AffineTransform::scale(2.0, 2.0)?;
+    draft.draw(|frame| {
+        frame.transformed(doubled, |scaled| scaled.place_retained(&leaf));
+    });
+    let mut scratch = super::super::PlanningScratch::default();
+    let mut paths = PathCache::default();
+    let mut plan = ExecutionPlan::empty(extent);
+    let mut steps = Vec::new();
+    scratch.plan_into_reporting(draft.finish_borrowed(), &mut paths, &mut plan, |error| {
+        steps.push(lavashell_error_chain::next_step::NamesNextStep::next_step(
+            error,
+        ));
+    })?;
+    assert_eq!(
+        steps,
+        [lavashell_error_chain::next_step::NextStep::ChangeTheScene]
+    );
+    assert_eq!(plan.leaves().len(), 1);
+    assert_eq!(plan.leaves()[0].ops().len(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_failing_child_inside_a_group_leaves_its_siblings_drawn() -> Result<(), DrawError> {
+    use crate::scalar::UnitInterval;
+    use crate::scene::Group;
+
+    let valid_rect = RoundedRect::sharp(PixelRect::from_origin_size(0.0, 0.0, 16.0, 16.0)?);
+    let child_rect = RoundedRect::sharp(PixelRect::from_origin_size(4.0, 4.0, 8.0, 8.0)?);
+    let red = Paint::solid(WorkingColor::from_srgb_u8(220, 40, 40, 255));
+    let blue = Paint::solid(WorkingColor::from_srgb_u8(40, 80, 220, 255));
+    let huge = AffineTransform::scale(f64::MAX * 0.75, 1.0)?;
+    let doubled = AffineTransform::scale(2.0, 2.0)?;
+    let extent = PixelExtent::new(128, 128)?;
+    let mut session = FrameSession::default();
+    let mut draft = session.begin(extent);
+    let faded = Group::with_opacity(UnitInterval::new(0.5)?);
+    draft.draw(|frame| {
+        frame.transformed(doubled, |scaled| {
+            scaled.grouped(faded, |group| {
+                group.fill_rounded_rect(valid_rect, red.clone());
+                group.transformed(huge, |overflowing| {
+                    overflowing.fill_rounded_rect(child_rect, blue.clone());
+                });
+            });
+        });
+    });
+    let mut scratch = super::super::PlanningScratch::default();
+    let mut paths = PathCache::default();
+    let mut plan = ExecutionPlan::empty(extent);
+    let mut steps = Vec::new();
+    scratch.plan_into_reporting(draft.finish_borrowed(), &mut paths, &mut plan, |error| {
+        steps.push(lavashell_error_chain::next_step::NamesNextStep::next_step(
+            error,
+        ));
+    })?;
+    assert_eq!(
+        steps,
+        [lavashell_error_chain::next_step::NextStep::ChangeTheScene]
+    );
+    assert_eq!(plan.op_count, 1);
+    Ok(())
+}

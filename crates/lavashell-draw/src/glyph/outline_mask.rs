@@ -123,7 +123,8 @@ fn subpixels(
 }
 
 fn pixel_count(start: i32, end: i32) -> Result<u32, DrawError> {
-    u32::try_from(end - start).map_err(|_end_before_start| DrawError::GeometryOverflow)
+    u32::try_from(i64::from(end) - i64::from(start))
+        .map_err(|_end_before_start| DrawError::GeometryOverflow)
 }
 
 #[cfg(test)]

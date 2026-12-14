@@ -84,6 +84,8 @@ pub(crate) enum TestError {
     UnsetVariable(&'static str),
     #[error("the importer rejected a test buffer: {0}")]
     Rejected(lavashell_renderer::StreamRejection),
+    #[error("the test process has a logger that is not the recorder of the test")]
+    Logger(#[source] &'static log::SetLoggerError),
 }
 
 impl<C, S> From<Box<AttachError<StateError, C, S>>> for TestError {

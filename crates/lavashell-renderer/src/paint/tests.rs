@@ -42,6 +42,7 @@ mod shaders;
 mod silhouette;
 mod source_filter;
 mod surface_paths;
+mod tall_scroll;
 mod text;
 mod unregistered_programs;
 

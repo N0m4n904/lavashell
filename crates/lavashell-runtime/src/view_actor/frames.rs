@@ -376,14 +376,16 @@ impl<P: RenderedPlatform> ViewActor<P> {
             }
         }
         match drawn.outcome {
-            FrameOutcome::Shown => {}
+            FrameOutcome::Shown => {
+                view.record_presentation(start.timing.presentation);
+            }
+            FrameOutcome::RejectedScene => {}
             FrameOutcome::Stale => {
                 view.invalidate();
                 return;
             }
             FrameOutcome::Pending | FrameOutcome::EmptySurface => return,
         }
-        view.record_presentation(start.timing.presentation);
         let observed = self.clock.now();
         if let Some(hints) = &mut self.frame_work_hints {
             hints.report_compose_work(finished.compose_duration);

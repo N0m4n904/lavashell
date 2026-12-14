@@ -16,11 +16,14 @@ use lavashell_core::geometry::ScaledViewport;
 use lavashell_core::surface::SurfaceId;
 use lavashell_draw::PathData;
 use lavashell_error_chain::message_chain;
+use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use lavashell_platform::{
     CommitOutcome, Drawn, FrameOutcome, FrameWorkHints, FrameWorkThread, PresentFrame,
     RendererBackend, RendererSetup, RendererStart, StreamTask, SurfaceAttachment, SurfaceContents,
     SurfaceControl, SurfaceRenderer,
 };
+use lavashell_renderer::DrawFailure;
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -105,21 +108,13 @@ type StartedRenderer<C, B> = <B as RendererBackend<C>>::Renderer;
 
 pub type RendererObserver = Box<dyn FnMut(RendererOutput) -> Result<(), Closed> + Send>;
 
-pub struct Renderer<C, B>
-where
-    C: SurfaceControl,
-    B: RendererBackend<C>,
-{
+pub struct Renderer<C: SurfaceControl, B: RendererBackend<C>> {
     inbox: Option<Sender<RendererInput<C, B>>>,
     actor: Spawned<RendererActor<C, B>>,
     thread: Option<FrameWorkThread>,
 }
 
-impl<C, B> Renderer<C, B>
-where
-    C: SurfaceControl,
-    B: RendererBackend<C>,
-{
+impl<C: SurfaceControl, B: RendererBackend<C>> Renderer<C, B> {
     pub fn start(
         home: &ActorHome,
         backend: B,
@@ -144,6 +139,8 @@ where
                     backdrop_blurs: BackdropBlurs::default(),
                     clock,
                     observer,
+                    scene_advance_rejected: false,
+                    rejected_surfaces: HashSet::new(),
                 },
                 thread,
             ))
@@ -195,11 +192,7 @@ where
     }
 }
 
-impl<C, B> StoppableActor for Renderer<C, B>
-where
-    C: SurfaceControl,
-    B: RendererBackend<C>,
-{
+impl<C: SurfaceControl, B: RendererBackend<C>> StoppableActor for Renderer<C, B> {
     type Error = JoinError<RendererError<C, B>>;
 
     fn request_stop(&mut self) {
@@ -224,11 +217,7 @@ where
     }
 }
 
-impl<C, B> Drop for Renderer<C, B>
-where
-    C: SurfaceControl,
-    B: RendererBackend<C>,
-{
+impl<C: SurfaceControl, B: RendererBackend<C>> Drop for Renderer<C, B> {
     fn drop(&mut self) {
         self.stop_when_dropped();
     }
@@ -241,6 +230,8 @@ struct RendererActor<C: SurfaceControl, B: RendererBackend<C>> {
     backdrop_blurs: BackdropBlurs,
     clock: Arc<dyn Clock>,
     observer: RendererObserver,
+    scene_advance_rejected: bool,
+    rejected_surfaces: HashSet<SurfaceId>,
 }
 
 impl<C: SurfaceControl, B: RendererBackend<C>> Drop for RendererActor<C, B> {
@@ -251,11 +242,7 @@ impl<C: SurfaceControl, B: RendererBackend<C>> Drop for RendererActor<C, B> {
     }
 }
 
-impl<C, B> Actor for RendererActor<C, B>
-where
-    C: SurfaceControl,
-    B: RendererBackend<C>,
-{
+impl<C: SurfaceControl, B: RendererBackend<C>> Actor for RendererActor<C, B> {
     type Input = RendererInput<C, B>;
     type Error = RendererError<C, B>;
 
@@ -305,11 +292,7 @@ where
     }
 }
 
-impl<C, B> RendererActor<C, B>
-where
-    C: SurfaceControl,
-    B: RendererBackend<C>,
-{
+impl<C: SurfaceControl, B: RendererBackend<C>> RendererActor<C, B> {
     fn attachment(
         &mut self,
         attachment: SurfaceAttachment<C, B::Surface>,
@@ -345,6 +328,8 @@ where
             }
             SurfaceAttachment::Detach(surface) => {
                 self.backdrop_blurs.forget(surface);
+                self.rejected_surfaces
+                    .retain(|rejected| *rejected != surface);
                 self.gpu.detach(surface);
                 outputs.push(RendererOutput::Retired(surface));
                 Ok(())
@@ -384,8 +369,17 @@ where
             outputs.extend(self.gpu.replace_lost(&self.backend, &self.setup));
             return Ok(());
         }
-        if let Err(error) = state.advance_scene(scaled_viewport, self.clock.now()) {
-            self.recover_lost_device(error, RendererError::AdvanceScene, outputs)?;
+        match state.advance_scene(scaled_viewport, self.clock.now()) {
+            Ok(()) => self.scene_advance_rejected = false,
+            Err(error) => {
+                if !self.gpu.device_lost() && error.next_step() == NextStep::ChangeTheScene {
+                    if !std::mem::replace(&mut self.scene_advance_rejected, true) {
+                        log::error!("cannot advance the scene: {}", message_chain(&error));
+                    }
+                } else {
+                    self.recover_lost_device(error, RendererError::AdvanceScene, outputs)?;
+                }
+            }
         }
         Ok(())
     }
@@ -422,7 +416,27 @@ where
             Gpu::Restoring(_) => Ok(Drawn::unmeasured(FrameOutcome::Pending)),
         };
         let drawn = match drawn {
-            Ok(drawn) => drawn,
+            Ok(drawn) => {
+                if drawn.outcome != FrameOutcome::RejectedScene {
+                    self.rejected_surfaces
+                        .retain(|rejected| *rejected != surface);
+                }
+                drawn
+            }
+            Err(error)
+                if !self.gpu.device_lost() && error.next_step() == NextStep::ChangeTheScene =>
+            {
+                if self.rejected_surfaces.insert(surface) {
+                    log::error!(
+                        "cannot draw a frame for surface {surface:?}: {}",
+                        message_chain(&error)
+                    );
+                }
+                Drawn {
+                    draw_failures: std::iter::once(DrawFailure::of_error(&error)).collect(),
+                    ..Drawn::unmeasured(FrameOutcome::RejectedScene)
+                }
+            }
             Err(error) => {
                 self.recover_lost_device(error, RendererError::Draw, outputs)?;
                 let outcome = match self.gpu {

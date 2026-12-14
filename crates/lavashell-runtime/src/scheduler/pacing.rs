@@ -265,6 +265,20 @@ impl Pacing {
                 }
                 None
             }
+            FrameOutcome::RejectedScene => {
+                self.uncommitted |= commits_state;
+                match next {
+                    NextWhileDrawing::Ready(next_frame) => Some(self.render(next_frame, now)),
+                    NextWhileDrawing::Composing(next_frame) => {
+                        self.stage = Stage::Composing { frame: next_frame };
+                        None
+                    }
+                    NextWhileDrawing::Idle => {
+                        self.stage = Stage::Ready;
+                        self.start_wanted(redraw, now)
+                    }
+                }
+            }
         }
     }
 

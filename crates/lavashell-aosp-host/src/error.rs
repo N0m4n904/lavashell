@@ -2,6 +2,7 @@
 use crate::native_api::ForeignImports;
 use lavashell_core::prelude::StreamId;
 use lavashell_error_chain::message_chain;
+use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use lavashell_renderer::MultipleFailures;
 use lavashell_renderer_vulkan::Error as RendererError;
 
@@ -58,6 +59,39 @@ impl<P: ForeignImports> MultipleFailures for Error<P> {
         match self {
             Self::Several(failures) => failures,
             failure => vec![failure],
+        }
+    }
+}
+
+impl<P: ForeignImports> NamesNextStep for Error<P> {
+    fn next_step(&self) -> NextStep {
+        match self {
+            Self::Importer(error)
+            | Self::ImportBuffer(error)
+            | Self::SubmitCompletion(error)
+            | Self::CompletionStatus(error)
+            | Self::RetireImports(error) => error.next_step(),
+            Self::Several(failures) => failures.as_slice().next_step(),
+            Self::CopyReleaseFence(..) => NextStep::FreeSystemResources,
+            Self::PollAcquireFence(errno) => {
+                if *errno == rustix::io::Errno::NOMEM {
+                    NextStep::FreeSystemResources
+                } else {
+                    NextStep::ReportTheFailure
+                }
+            }
+            Self::CreateReader(..)
+            | Self::ListenForRemovals(..)
+            | Self::ListenForFrames(..)
+            | Self::ReaderWindow(..)
+            | Self::BufferId(..)
+            | Self::RemovedBufferId(..)
+            | Self::FindStream(..) => NextStep::ReportTheFailure,
+            Self::AcquireFrame(..)
+            | Self::FrameBuffer(..)
+            | Self::FrameCrop(..)
+            | Self::BufferProperties(..)
+            | Self::HandBack(..) => NextStep::ChangeTheStreamProducer,
         }
     }
 }

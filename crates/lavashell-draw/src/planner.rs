@@ -15,6 +15,7 @@ use crate::scene::{
 };
 use crate::shape::{ClipStack, RoundedRectShape, ShapeArena, ShapeId};
 use crate::timing::TimingLabel;
+use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use lavashell_ids::UniqueId;
 use std::ops::Range;
 use std::sync::OnceLock;
@@ -462,8 +463,28 @@ impl PlanningScratch {
         paths: &mut PathCache,
         out: &mut ExecutionPlan,
     ) -> Result<(), DrawError> {
+        self.plan_into_with(scene, paths, out, None)
+    }
+
+    pub fn plan_into_reporting(
+        &mut self,
+        scene: FrameSceneRef<'_>,
+        paths: &mut PathCache,
+        out: &mut ExecutionPlan,
+        mut on_scene_error: impl FnMut(&DrawError),
+    ) -> Result<(), DrawError> {
+        self.plan_into_with(scene, paths, out, Some(&mut on_scene_error))
+    }
+
+    fn plan_into_with(
+        &mut self,
+        scene: FrameSceneRef<'_>,
+        paths: &mut PathCache,
+        out: &mut ExecutionPlan,
+        on_scene_error: Option<&mut dyn FnMut(&DrawError)>,
+    ) -> Result<(), DrawError> {
         out.clear(scene.extent());
-        let planned = self.fill(scene, paths, out);
+        let planned = self.fill(scene, paths, out, on_scene_error);
         if planned.is_err() {
             out.clear(scene.extent());
         }
@@ -473,17 +494,20 @@ impl PlanningScratch {
         planned
     }
 
-    fn fill(
+    fn fill<'report>(
         &mut self,
         scene: FrameSceneRef<'_>,
         paths: &mut PathCache,
         plan: &mut ExecutionPlan,
+        on_scene_error: Option<&'report mut (dyn FnMut(&DrawError) + 'report)>,
     ) -> Result<(), DrawError> {
         let Some(requested) = scene.scissor() else {
             return Ok(());
         };
         let commands = scene.commands();
-        let redrawn = damage::redrawn_region(commands, requested, scene.extent())?;
+        let skip_scene_errors = on_scene_error.is_some();
+        let redrawn =
+            damage::redrawn_region(commands, requested, scene.extent(), skip_scene_errors)?;
         let damage = redrawn.damage;
         plan.scissor = Some(damage);
         let mut planning = Planning {
@@ -493,6 +517,7 @@ impl PlanningScratch {
             paths,
             blurs: &mut self.blurs,
             leaves: &mut self.leaves,
+            on_scene_error,
         };
         let mut root = OpenPass {
             target: WorkingTargetId::ROOT,
@@ -536,16 +561,31 @@ impl OpenPass {
     }
 }
 
-struct Planning<'run> {
+struct Planning<'run, 'report> {
     plan: &'run mut ExecutionPlan,
     lowered_children: &'run mut Vec<PrimitiveOp>,
     child_pixels: &'run mut Vec<PixelRect>,
     paths: &'run mut PathCache,
     blurs: &'run mut BlurPlanCache,
     leaves: &'run mut leaf_cache::LeafLoweringCache,
+    on_scene_error: Option<&'report mut (dyn FnMut(&DrawError) + 'report)>,
 }
 
-impl Planning<'_> {
+impl Planning<'_, '_> {
+    fn handle_item_result(&mut self, result: Result<(), DrawError>) -> Result<(), DrawError> {
+        match result {
+            Ok(()) => Ok(()),
+            Err(error)
+                if error.next_step() == NextStep::ChangeTheScene
+                    && let Some(report) = &mut self.on_scene_error =>
+            {
+                report(&error);
+                Ok(())
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn target_scissor(
         &self,
         written: PixelRect,
@@ -553,8 +593,20 @@ impl Planning<'_> {
         commands: SceneCommands<'_>,
         transform: AffineTransform,
     ) -> Result<PixelRect, DrawError> {
-        let destination_reach = commands.reach_of_destination_reads(self.plan.extent, transform)?;
+        let destination_reach = commands.reach_of_destination_reads(
+            self.plan.extent,
+            transform,
+            self.on_scene_error.is_some(),
+        )?;
         written.grown_within(read_reach + destination_reach, self.plan.extent)
+    }
+
+    pub(super) fn report_skipped(&mut self, errors: &[DrawError]) {
+        if let Some(report) = &mut self.on_scene_error {
+            for error in errors {
+                report(error);
+            }
+        }
     }
 
     fn emit(
@@ -569,15 +621,19 @@ impl Planning<'_> {
             current = items.next();
             if let SceneItem::BackdropBlur(blur) = item {
                 let mut fused = *blur;
-                if let Some(tint) = current.and_then(|next| matching_backdrop_tint(&fused, next)) {
-                    fused.tint = Some(tint);
+                let tint = current.and_then(|next| matching_backdrop_tint(&fused, next));
+                fused.tint = fused.tint.or(tint);
+                let emitted = self
+                    .emit_backdrop_blur(&fused, scope, pass)
+                    .map_err(DrawError::lowering(CommandKind::BackdropBlur));
+                if emitted.is_ok() && tint.is_some() {
                     current = items.next();
                 }
-                self.emit_backdrop_blur(&fused, scope, pass)
-                    .map_err(DrawError::lowering(CommandKind::BackdropBlur))?;
+                self.handle_item_result(emitted)?;
                 continue;
             }
-            self.emit_item(item, scope, pass)?;
+            let emitted = self.emit_item(item, scope, pass);
+            self.handle_item_result(emitted)?;
         }
         Ok(())
     }
@@ -653,8 +709,23 @@ impl Planning<'_> {
             let first_outline = self.plan.shapes.outline_clip_count();
             let inside = scope.entering_leaf()?;
             let emitted = if scope.leaf.is_none() && leaf.is_cacheable() {
-                self.leaves
-                    .emit_cached(leaf, inside, self.paths, self.plan, pass)?
+                match self
+                    .leaves
+                    .emit_cached(leaf, inside, self.paths, self.plan, pass)
+                {
+                    Ok(emitted) => emitted,
+                    Err(error)
+                        if error.next_step() == NextStep::ChangeTheScene
+                            && self.on_scene_error.is_some() =>
+                    {
+                        self.emit(leaf.commands(), inside, pass)?;
+                        leaf_cache::CachedEmission {
+                            lowering: None,
+                            cached_chunk: None,
+                        }
+                    }
+                    Err(error) => return Err(error),
+                }
             } else {
                 self.emit(leaf.commands(), inside, pass)?;
                 leaf_cache::CachedEmission {
@@ -724,13 +795,19 @@ impl Planning<'_> {
         pass: &mut OpenPass,
     ) -> Result<(), DrawError> {
         let visible = pass.visible_within(scope);
-        let drawn = group.drawn_area(children, scope.transform)?;
+        let mut skipped = Vec::new();
+        let drawn = group.drawn_area_collecting(
+            children,
+            scope.transform,
+            self.on_scene_error.is_some().then_some(&mut skipped),
+        )?;
         let written = match drawn.placed_by(scope.placement()) {
             DrawnArea::Nothing => None,
             DrawnArea::Within(area) => visible.and_then(|visible| area.intersect(visible)),
             DrawnArea::Everywhere => visible,
         };
         let Some(written) = written.map(PixelRect::covered_pixels) else {
+            self.report_skipped(&skipped);
             self.plan.culled_count += 1;
             return Ok(());
         };
@@ -851,7 +928,7 @@ impl Planning<'_> {
             && scope.clip.is_none()
             && scope.placement().clip().is_none();
         let placed = if foldable {
-            placed_primitives(children, scope.transform)?
+            placed_primitives(children, scope.transform, self.on_scene_error.is_some())?
         } else {
             None
         };
@@ -860,8 +937,10 @@ impl Planning<'_> {
         };
         for (primitive, transform) in placed {
             let scope = LoweringScope { transform, ..scope };
-            let lowered = PrimitiveOp::lower(primitive, scope, &mut self.plan.shapes, self.paths)?;
-            self.lowered_children.extend(lowered);
+            match PrimitiveOp::lower(primitive, scope, &mut self.plan.shapes, self.paths) {
+                Ok(lowered) => self.lowered_children.extend(lowered),
+                Err(error) => self.handle_item_result(Err(error))?,
+            }
         }
         Ok(GroupChildren::LoweredPrimitives)
     }
@@ -982,6 +1061,7 @@ fn reads_through_fades(enclosing: &[OpenedGroup], target: WorkingTargetId) -> bo
 fn placed_primitives(
     commands: SceneCommands<'_>,
     transform: AffineTransform,
+    skip_scene_errors: bool,
 ) -> Result<Option<Vec<(&PrimitiveCommand, AffineTransform)>>, DrawError> {
     let mut placed = Vec::new();
     for item in commands.items() {
@@ -991,14 +1071,22 @@ fn placed_primitives(
                 scope: SceneScope::Transform(inner),
                 commands,
             } => {
-                let nested = (transform.concat(*inner))
-                    .map_err(DrawError::lowering(CommandKind::Transform))?;
-                let Some(nested) = placed_primitives(commands, nested)? else {
+                let nested = match transform.concat(*inner) {
+                    Ok(nested) => nested,
+                    Err(failure) => {
+                        let error = DrawError::lowering(CommandKind::Transform)(failure);
+                        if skip_scene_errors && error.next_step() == NextStep::ChangeTheScene {
+                            return Ok(None);
+                        }
+                        return Err(error);
+                    }
+                };
+                let Some(nested) = placed_primitives(commands, nested, skip_scene_errors)? else {
                     return Ok(None);
                 };
                 placed.extend(nested);
             }
-            SceneItem::Scoped { .. } | SceneItem::BackdropBlur(_) | SceneItem::Retained(_) => {
+            SceneItem::Scoped { .. } | SceneItem::BackdropBlur(..) | SceneItem::Retained(..) => {
                 return Ok(None);
             }
         }

@@ -15,9 +15,11 @@ impl SurfacePlanning {
         surface: SurfaceId,
         scene: FrameSceneRef<'_>,
         out: &mut ExecutionPlan,
+        on_scene_error: impl FnMut(&DrawError),
     ) -> Result<(), DrawError> {
         let paths = self.paths.entry(surface).or_default();
-        self.scratch.plan_into(scene, paths, out)
+        self.scratch
+            .plan_into_reporting(scene, paths, out, on_scene_error)
     }
 }
 

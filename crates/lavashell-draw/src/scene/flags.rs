@@ -4,6 +4,7 @@ use crate::DrawError;
 use crate::blur::BlurPyramidPlan;
 use crate::geometry::{AffineTransform, PixelExtent};
 use crate::program::ReadsDestination;
+use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use std::ops::ControlFlow;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -161,6 +162,7 @@ impl SceneCommands<'_> {
         self,
         extent: PixelExtent,
         transform: AffineTransform,
+        skip_scene_errors: bool,
     ) -> Result<f64, DrawError> {
         let mut reach = 0.0;
         let mut add_reach =
@@ -169,9 +171,15 @@ impl SceneCommands<'_> {
                     reach += added;
                     ControlFlow::Continue(())
                 }
+                Err(failure)
+                    if skip_scene_errors && failure.next_step() == NextStep::ChangeTheScene =>
+                {
+                    ControlFlow::Continue(())
+                }
                 Err(failure) => ControlFlow::Break(failure),
             };
-        let visited = self.visit_destination_reads(transform, &mut add_reach);
+        let visited =
+            self.visit_destination_reads_with(transform, skip_scene_errors, &mut add_reach);
         match visited {
             ControlFlow::Continue(()) => Ok(reach),
             ControlFlow::Break(failure) => Err(failure),
@@ -183,8 +191,17 @@ impl SceneCommands<'_> {
         transform: AffineTransform,
         visit: &mut impl FnMut(DestinationRead, AffineTransform) -> ControlFlow<B>,
     ) -> ControlFlow<B> {
+        self.visit_destination_reads_with(transform, false, visit)
+    }
+
+    fn visit_destination_reads_with<B: From<DrawError>>(
+        self,
+        transform: AffineTransform,
+        skip_scene_errors: bool,
+        visit: &mut impl FnMut(DestinationRead, AffineTransform) -> ControlFlow<B>,
+    ) -> ControlFlow<B> {
         self.items().try_for_each(|item| match item {
-            SceneItem::BackdropBlur(_) | SceneItem::Primitive(_) => item
+            SceneItem::BackdropBlur(..) | SceneItem::Primitive(..) => item
                 .destination_read()
                 .map_or(ControlFlow::Continue(()), |read| visit(read, transform)),
             SceneItem::Scoped {
@@ -199,17 +216,26 @@ impl SceneCommands<'_> {
                 scope: SceneScope::Transform(inner),
                 commands,
             } => match transform.concat(*inner) {
-                Ok(inner) => commands.visit_destination_reads(inner, visit),
+                Ok(inner) => commands.visit_destination_reads_with(inner, skip_scene_errors, visit),
                 Err(failure) => {
-                    ControlFlow::Break(DrawError::lowering(CommandKind::Transform)(failure).into())
+                    let error = DrawError::lowering(CommandKind::Transform)(failure);
+                    if skip_scene_errors && error.next_step() == NextStep::ChangeTheScene {
+                        ControlFlow::Continue(())
+                    } else {
+                        ControlFlow::Break(error.into())
+                    }
                 }
             },
             SceneItem::Scoped { commands, .. } => {
-                commands.visit_destination_reads(transform, visit)
+                commands.visit_destination_reads_with(transform, skip_scene_errors, visit)
             }
             SceneItem::Retained(leaf) => {
                 if leaf.needs_destination_read_walk(transform) {
-                    leaf.commands().visit_destination_reads(transform, visit)
+                    leaf.commands().visit_destination_reads_with(
+                        transform,
+                        skip_scene_errors,
+                        visit,
+                    )
                 } else {
                     ControlFlow::Continue(())
                 }

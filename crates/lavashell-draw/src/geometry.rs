@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::DrawError;
+use crate::glyph::SubpixelOrigin;
 use crate::scalar::{
     NonNegativeScalar, ScalarError, require_finite, whole_number_at_or_below, widen_u32_to_usize,
 };
@@ -7,13 +8,16 @@ use std::fmt;
 use std::ops::Range;
 
 pub const LARGEST_FRAMEBUFFER_PX: u32 = 16_384;
+const SUBPIXEL_PRECISION_BITS: u32 = SubpixelOrigin::ALL.len().ilog2();
+pub const LARGEST_PIXEL_COORDINATE: u32 =
+    (1_u32 << (f32::MANTISSA_DIGITS - SUBPIXEL_PRECISION_BITS)) - LARGEST_FRAMEBUFFER_PX;
 
 pub fn pixel_at_or_below(value: f64) -> Result<i32, DrawError> {
-    let reach = LARGEST_FRAMEBUFFER_PX;
-    let shifted = whole_number_at_or_below(value + f64::from(reach), 2 * reach)
+    let reach = LARGEST_PIXEL_COORDINATE;
+    let shifted = whole_number_at_or_below(value.floor() + f64::from(reach), 2 * reach)
         .ok_or(DrawError::GeometryOverflow)?;
     i32::try_from(i64::from(shifted) - i64::from(reach))
-        .map_err(|_beyond_the_framebuffer| DrawError::GeometryOverflow)
+        .map_err(|_beyond_the_coordinate_range| DrawError::GeometryOverflow)
 }
 
 pub(crate) fn pixel_at_or_above(value: f64) -> Result<i32, DrawError> {

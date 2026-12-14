@@ -47,6 +47,8 @@ struct RecoveryHooks {
     failing_starts: BTreeSet<usize>,
     failing_attaches: BTreeSet<(usize, SurfaceId)>,
     failing_outlines: BTreeSet<(usize, SurfaceId)>,
+    failing_scene_draws: BTreeSet<u64>,
+    failing_scene_advances: usize,
     outlines_notice: Option<mpsc::Sender<(usize, SurfaceId, Option<PathData>)>>,
     stream_tokens_notice: Option<mpsc::Sender<(usize, u64)>>,
     exported_services: Vec<ExportedSurfaceService>,
@@ -149,6 +151,16 @@ impl TestBackend {
         self
     }
 
+    pub(crate) fn failing_scene_draws(mut self, sequences: impl IntoIterator<Item = u64>) -> Self {
+        self.recovery_mut().failing_scene_draws = sequences.into_iter().collect();
+        self
+    }
+
+    pub(crate) fn failing_scene_advances(mut self, count: usize) -> Self {
+        self.recovery_mut().failing_scene_advances = count;
+        self
+    }
+
     pub(crate) fn failing_draw(start_notice: mpsc::Sender<RendererStart>) -> Self {
         Self {
             start_notice: Some(start_notice),
@@ -228,6 +240,9 @@ impl<C: SurfaceControl> RendererBackend<C> for TestBackend {
             device_loss: self.device_losses.get(device).copied(),
             device_lost: false,
             fail_draw: self.fail_draw,
+            fail_scene_draws: recovery
+                .map_or_else(BTreeSet::new, |hooks| hooks.failing_scene_draws.clone()),
+            fail_scene_advances: recovery.map_or(0, |hooks| hooks.failing_scene_advances),
             fail_attach,
             fail_outline,
             outlines_notice: recovery.and_then(|hooks| hooks.outlines_notice.clone()),
@@ -252,6 +267,8 @@ pub(crate) enum TestRendererError<E> {
     DeviceLost,
     #[error("the test renderer failed to draw a frame")]
     DrawFailed,
+    #[error("the test renderer rejected an invalid scene")]
+    SceneRejected,
     #[error("the test renderer failed to attach a surface")]
     AttachFailed,
     #[error("the test renderer failed to set a surface outline")]
@@ -262,6 +279,7 @@ impl<E: NamesNextStep> NamesNextStep for TestRendererError<E> {
     fn next_step(&self) -> NextStep {
         match self {
             Self::Surface(error) => error.next_step(),
+            Self::SceneRejected => NextStep::ChangeTheScene,
             Self::DeviceLost | Self::DrawFailed | Self::AttachFailed | Self::OutlineFailed => {
                 NextStep::ReportTheFailure
             }
@@ -279,6 +297,8 @@ pub(crate) struct TestRenderer<C> {
     device_loss: Option<DeviceLoss>,
     device_lost: bool,
     fail_draw: bool,
+    fail_scene_draws: BTreeSet<u64>,
+    fail_scene_advances: usize,
     fail_attach: BTreeSet<SurfaceId>,
     fail_outline: BTreeSet<SurfaceId>,
     outlines_notice: Option<mpsc::Sender<(usize, SurfaceId, Option<PathData>)>>,
@@ -435,6 +455,10 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
         _: ScaledViewport,
         _: Duration,
     ) -> Result<(), TestRendererError<C::Error>> {
+        if self.fail_scene_advances > 0 {
+            self.fail_scene_advances -= 1;
+            return Err(TestRendererError::SceneRejected);
+        }
         self.require_device()
     }
 
@@ -448,6 +472,9 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
         control.prepare(&frame).map_err(ControlsError::Control)?;
         if self.fail_draw {
             return Err(TestRendererError::DrawFailed);
+        }
+        if self.fail_scene_draws.contains(&frame.time.sequence) {
+            return Err(TestRendererError::SceneRejected);
         }
         let drawing = self.finished_frames + 1;
         self.device_lost |= self.device_loss == Some(DeviceLoss::WhileDrawing(drawing));

@@ -268,17 +268,8 @@ fn replace_with_unpresented_chain(
         .drawn_key()
         .cloned()
         .ok_or(TestError::Missing("presented swapchain key"))?;
-    let failed = gpu.draw_in(
-        target,
-        backend,
-        present_target(resized),
-        |_, _| Err::<(), _>(DrawError::TransformOverflow),
-        || {},
-    );
-    assert!(matches!(
-        failed,
-        Err(Error::DrawFrame(DrawError::TransformOverflow))
-    ));
+    let replacement = target.current_chain(backend, resized)?;
+    target.chain = Some(replacement);
     assert_eq!(
         target.retired.as_ref().map(|chain| chain.key.clone()),
         Some(presented_key.clone())
@@ -407,6 +398,45 @@ fn a_present_error_keeps_the_retired_swapchain_alive() -> Result<(), TestError> 
 
     assert_eq!(
         draw_empty_frame_at(&mut gpu, &mut target, backend.as_mut(), resized)?,
+        FrameOutcome::Shown
+    );
+    assert!(target.retired.is_none());
+    Ok(())
+}
+
+#[test]
+fn repeated_scene_draw_errors_do_not_leak_acquired_swapchain_images() -> Result<(), TestError> {
+    let mut gpu = drawing_renderer(&HeadlessPresentation::with_surfaces())?;
+    let mut target = gpu.surface_target(Arc::new(HeadlessWindow), SurfaceAlpha::Opaque)?;
+    let mut backend = presenting_backend(&gpu)?;
+    assert_eq!(
+        draw_empty_frame(&mut gpu, &mut target, backend.as_mut())?,
+        FrameOutcome::Shown
+    );
+    let presented_key = target.drawn_key().cloned();
+    for attempt in 0..8usize {
+        let failed = gpu.draw_in(
+            &mut target,
+            backend.as_mut(),
+            present_target(SURFACE),
+            |_backend, _target| Err::<(), DrawError>(DrawError::TransformOverflow),
+            || {},
+        );
+        assert!(
+            matches!(failed, Err(Error::DrawFrame(DrawError::TransformOverflow))),
+            "attempt {attempt}"
+        );
+        assert!(target.stale);
+        if attempt > 0 {
+            assert!(target.chain.is_none());
+            assert_eq!(
+                target.retired.as_ref().map(|chain| chain.key.clone()),
+                presented_key
+            );
+        }
+    }
+    assert_eq!(
+        draw_empty_frame(&mut gpu, &mut target, backend.as_mut())?,
         FrameOutcome::Shown
     );
     assert!(target.retired.is_none());

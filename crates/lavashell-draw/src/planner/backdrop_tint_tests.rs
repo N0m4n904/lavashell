@@ -241,3 +241,50 @@ fn offscreen_backdrop_blur_and_matching_tint_fill_cull_together_without_leaking_
     ));
     Ok(())
 }
+
+#[test]
+fn overflowing_backdrop_blur_reports_error_and_still_emits_following_matching_tint_fill()
+-> Result<(), DrawError> {
+    let extent = PixelExtent::new(320, 240)?;
+    let background = RoundedRect::sharp(PixelRect::from_edges(0.0, 0.0, 320.0, 240.0)?);
+    let region = card()?;
+    let color = WorkingColor::from_srgb_u8(20, 40, 120, 140);
+    let overflowing = BackdropBlur {
+        region,
+        sigma: PositiveScalar::new(1e12)?,
+        edge_mode: BlurEdgeMode::Clamp,
+        tint: None,
+    };
+    let mut session = FrameSession::default();
+    let mut draft = session.begin(extent);
+    draft.draw(|leaf| {
+        leaf.fill_rounded_rect(
+            background,
+            Paint::solid(WorkingColor::from_srgb_u8(40, 60, 80, 255)),
+        );
+        leaf.backdrop_blur(overflowing);
+        leaf.fill_rounded_rect(region, Paint::solid(color));
+    });
+    let mut scratch = super::PlanningScratch::default();
+    let mut paths = crate::primitive::PathCache::default();
+    let mut plan = ExecutionPlan::empty(extent);
+    let mut reported = Vec::new();
+    scratch.plan_into_reporting(draft.finish_borrowed(), &mut paths, &mut plan, |error| {
+        reported.push(matches!(
+            error,
+            DrawError::Lowering {
+                command: crate::scene::CommandKind::BackdropBlur,
+                source,
+            } if matches!(source.as_ref(), DrawError::BlurTooWide { .. })
+        ));
+    })?;
+    assert_eq!(reported, [true]);
+    assert_eq!(backdrops(&plan), []);
+    assert_eq!(plan.ops().len(), 2);
+    assert_eq!(
+        plan.ops()[1].paint(),
+        &crate::primitive::PrimitivePaint::Brushed(Paint::solid(color))
+    );
+    assert_eq!(plan.ops()[1].bounds(), region.rect);
+    Ok(())
+}

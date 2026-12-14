@@ -337,3 +337,46 @@ fn a_freed_buffer_whose_id_cannot_be_read_fails_one_latch() -> Result<(), TestEr
     assert!(matches!(renderer.latch(&stream)?, Latch::Frame(_)));
     Ok(())
 }
+
+#[test]
+fn stream_errors_report_accurate_next_steps() -> Result<(), TestError> {
+    use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
+    use rustix::io::Errno;
+    use std::io;
+
+    let mut renderer = Display::new()?;
+    let stream = renderer.create_stream(surface_sizes()?, StreamFormat::Private)?;
+    assert_eq!(
+        Error::FindStream(stream).next_step(),
+        NextStep::ReportTheFailure
+    );
+    assert_eq!(
+        Error::BufferId(io::Error::from(Errno::INVAL)).next_step(),
+        NextStep::ReportTheFailure
+    );
+    assert_eq!(
+        Error::RemovedBufferId(io::Error::from(Errno::INVAL)).next_step(),
+        NextStep::ReportTheFailure
+    );
+    assert_eq!(
+        Error::PollAcquireFence(Errno::BADF).next_step(),
+        NextStep::ReportTheFailure
+    );
+    assert_eq!(
+        Error::PollAcquireFence(Errno::NOMEM).next_step(),
+        NextStep::FreeSystemResources
+    );
+    assert_eq!(
+        Error::CopyReleaseFence(io::Error::from(Errno::MFILE)).next_step(),
+        NextStep::FreeSystemResources
+    );
+    for setup_error in [
+        Error::CreateReader(crate::tests::simulated::MediaError::InvalidOperation),
+        Error::ListenForRemovals(crate::tests::simulated::MediaError::InvalidOperation),
+        Error::ListenForFrames(crate::tests::simulated::MediaError::InvalidOperation),
+        Error::ReaderWindow(crate::tests::simulated::MediaError::InvalidOperation),
+    ] {
+        assert_eq!(setup_error.next_step(), NextStep::ReportTheFailure);
+    }
+    Ok(())
+}

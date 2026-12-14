@@ -17,6 +17,7 @@ use lavashell_core::reactive::State;
 use lavashell_core::scene::tree::SceneSnapshot;
 use lavashell_core::surface::{SurfaceId, SurfaceState};
 use lavashell_draw::PathData;
+use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use lavashell_platform::{
     Attach, AttachError, Backend, Capability, CommitOutcome, Connection, Drawn, FrameOutcome,
     HostFacts, Platform, PlatformLinks, PresentFrame, Reattach, RendererBackend, RendererSetup,
@@ -81,6 +82,12 @@ enum DrawingError {
     NoWindow(SurfaceId),
     #[error("the surface {0:?} was attached while it had a window")]
     AttachedTwice(SurfaceId),
+}
+
+impl NamesNextStep for DrawingError {
+    fn next_step(&self) -> NextStep {
+        NextStep::ReportTheFailure
+    }
 }
 
 impl DrawingRenderer {

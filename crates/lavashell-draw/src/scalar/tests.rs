@@ -3,6 +3,9 @@ use super::{
     NonNegativeScalar, PositiveScalar, ScalarError, UnitInterval, whole_number_at_or_below,
 };
 use crate::DrawError;
+use crate::geometry::{
+    LARGEST_FRAMEBUFFER_PX, LARGEST_PIXEL_COORDINATE, pixel_at_or_above, pixel_at_or_below,
+};
 
 #[test]
 fn a_bounded_scalar_that_is_no_finite_number_fails_as_not_finite_before_its_bound() {
@@ -71,4 +74,47 @@ fn the_whole_number_at_or_below_a_value_is_the_largest_whole_number_not_above_it
             "{value} at most {largest_allowed}"
         );
     }
+}
+
+#[test]
+fn signed_pixel_bounds_cover_the_f32_shader_coordinate_range_beyond_the_framebuffer_extent()
+-> Result<(), DrawError> {
+    let past_extent = f64::from(LARGEST_FRAMEBUFFER_PX) + 10_000.0;
+    let bound = LARGEST_PIXEL_COORDINATE.cast_signed();
+    assert!(bound > 0);
+    let bound_f64 = f64::from(bound);
+    for (value, below, above) in [
+        (0.0, 0, 0),
+        (-0.0, 0, 0),
+        (-1e-20, -1, 0),
+        (1e-20, 0, 1),
+        (-past_extent - 0.25, -26_385, -26_384),
+        (past_extent + 0.25, 26_384, 26_385),
+        (-500_000.25, -500_001, -500_000),
+        (500_000.25, 500_000, 500_001),
+        (-bound_f64, -bound, -bound),
+        (bound_f64, bound, bound),
+    ] {
+        assert_eq!(pixel_at_or_below(value)?, below, "floor {value}");
+        assert_eq!(pixel_at_or_above(value)?, above, "ceil {value}");
+    }
+    for outside in [
+        -bound_f64 - 1.0,
+        bound_f64 + 1.0,
+        f64::from(i32::MIN),
+        f64::from(i32::MAX),
+        f64::NAN,
+        f64::INFINITY,
+        f64::NEG_INFINITY,
+    ] {
+        assert!(matches!(
+            pixel_at_or_below(outside),
+            Err(DrawError::GeometryOverflow)
+        ));
+        assert!(matches!(
+            pixel_at_or_above(outside),
+            Err(DrawError::GeometryOverflow)
+        ));
+    }
+    Ok(())
 }

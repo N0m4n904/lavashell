@@ -155,8 +155,18 @@ impl<C, S> DrawError<C, S> {
 impl<C: NamesNextStep, S: NamesNextStep> NamesNextStep for DrawError<C, S> {
     fn next_step(&self) -> NextStep {
         match self {
-            Self::Frame(frame) | Self::FrameAndStreams { frame, .. } => frame.next_step(),
+            Self::Frame(frame) => frame.next_step(),
             Self::StreamsOfShownFrame { streams, .. } => streams.next_step(),
+            Self::FrameAndStreams { frame, streams } => {
+                let (frame_step, stream_step) = (frame.next_step(), streams.next_step());
+                if frame_step == NextStep::ChangeTheScene {
+                    stream_step
+                } else if stream_step == NextStep::ReportTheFailure {
+                    NextStep::ReportTheFailure
+                } else {
+                    frame_step
+                }
+            }
         }
     }
 }

@@ -69,8 +69,8 @@ pub use frame_cache::FrameCache;
 pub use frames_in_flight::FramesInFlight;
 pub use geometry::{
     AffineTransform, CornerRadii, CornerRadius, EllipseRadii, LARGEST_FRAMEBUFFER_PX,
-    NormalizedCornerRadii, PixelExtent, PixelRange, PixelRect, RoundedRect, VectorPoint,
-    pixel_at_or_below,
+    LARGEST_PIXEL_COORDINATE, NormalizedCornerRadii, PixelExtent, PixelRange, PixelRect,
+    RoundedRect, VectorPoint, pixel_at_or_below,
 };
 pub use glyph::{
     AtlasFormat, AtlasMaskKey, AtlasPlacement, AtlasSlot, GlyphAtlas, GlyphAtlasHost, GlyphDrawing,

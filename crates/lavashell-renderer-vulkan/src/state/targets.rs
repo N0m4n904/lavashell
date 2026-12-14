@@ -9,6 +9,7 @@ pub(super) struct AttachedSurface<C> {
     pub target: SurfaceTarget,
     pub control: C,
     pub paint: SurfacePaint,
+    pub rejected_scene: bool,
 }
 
 impl<C> AttachedSurface<C> {
@@ -23,6 +24,7 @@ impl<C> AttachedSurface<C> {
             target,
             control,
             paint: SurfacePaint::new(damage, None),
+            rejected_scene: false,
         }
     }
 

@@ -5,7 +5,7 @@ use crate::geometry::PixelRect;
 use crate::primitive::LoweringScope;
 use crate::scene::{DrawnArea, SceneCommands};
 
-impl Planning<'_> {
+impl Planning<'_, '_> {
     pub(super) fn emit_discarded(
         &mut self,
         commands: SceneCommands<'_>,
@@ -13,8 +13,12 @@ impl Planning<'_> {
         pass: &mut OpenPass,
     ) -> Result<(), DrawError> {
         let visible = pass.visible_within(scope);
+        let mut skipped = Vec::new();
         let written = match commands
-            .drawn_area(scope.transform)?
+            .drawn_area_collecting(
+                scope.transform,
+                self.on_scene_error.is_some().then_some(&mut skipped),
+            )?
             .placed_by(scope.placement())
         {
             DrawnArea::Nothing => None,
@@ -22,6 +26,7 @@ impl Planning<'_> {
             DrawnArea::Everywhere => visible,
         };
         let Some(written) = written.map(PixelRect::covered_pixels) else {
+            self.report_skipped(&skipped);
             self.plan.culled_count += 1;
             return Ok(());
         };

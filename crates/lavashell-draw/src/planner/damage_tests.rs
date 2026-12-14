@@ -412,3 +412,40 @@ fn a_glass_program_lying_beyond_every_surface_edge_by_more_than_its_reach_leaves
         },
     )
 }
+
+#[test]
+fn a_failing_destination_read_in_damage_falls_back_to_full_damage_and_reports_the_error()
+-> Result<(), PlanTestFailure> {
+    let extent = extent()?;
+    let caret = caret()?;
+    let frost = frost()?;
+    let everywhere = everywhere()?;
+    let huge = AffineTransform::scale(f64::MAX * 0.75, 1.0)?;
+    let doubled = AffineTransform::scale(2.0, 2.0)?;
+    let mut session = FrameSession::default();
+    let mut draft = session.begin(extent);
+    draft.set_damage(caret);
+    draft.draw(|leaf| {
+        leaf.fill_rounded_rect(everywhere, red());
+        leaf.transformed(doubled, |scaled| {
+            scaled.transformed(huge, |overflowing| {
+                overflowing.backdrop_blur(frost);
+            });
+        });
+    });
+    let mut scratch = super::PlanningScratch::default();
+    let mut paths = crate::primitive::PathCache::default();
+    let mut plan = ExecutionPlan::empty(extent);
+    let mut steps = Vec::new();
+    scratch.plan_into_reporting(draft.finish_borrowed(), &mut paths, &mut plan, |error| {
+        steps.push(lavashell_error_chain::next_step::NamesNextStep::next_step(
+            error,
+        ));
+    })?;
+    assert_eq!(plan.scissor(), Some(PixelRect::from_extent(extent)));
+    assert_eq!(
+        steps,
+        [lavashell_error_chain::next_step::NextStep::ChangeTheScene]
+    );
+    Ok(())
+}

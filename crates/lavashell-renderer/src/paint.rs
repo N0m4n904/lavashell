@@ -156,7 +156,10 @@ impl Painter {
         draft.draw(outlined);
         scene.map_err(Error::SceneImage)?;
         (self.planning)
-            .plan_into(frame.surface, draft.finish_borrowed(), plan)
+            .plan_into(frame.surface, draft.finish_borrowed(), plan, |error| {
+                self.failures
+                    .record_caused(crate::failure::DrawFailure::of(error), error);
+            })
             .map_err(Error::Plan)?;
         self.packet_cache.stats.damaged_pixels +=
             crate::damage::pixel_count(plan.scissor(), frame.extent);

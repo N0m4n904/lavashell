@@ -494,6 +494,7 @@ mod display_timing;
 mod empty_surface;
 mod overlap;
 mod pending;
+mod rejected_scene;
 mod spike_immunity;
 mod unrendered;
 mod wakes;

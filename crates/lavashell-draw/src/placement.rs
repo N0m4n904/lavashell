@@ -1,10 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::DrawError;
-use crate::geometry::{AffineTransform, LARGEST_FRAMEBUFFER_PX, PixelRect, pixel_at_or_below};
+use crate::geometry::{AffineTransform, LARGEST_PIXEL_COORDINATE, PixelRect, pixel_at_or_below};
 use crate::shape::ClipStack;
 
-const FRAMEBUFFER_BITS: u32 = LARGEST_FRAMEBUFFER_PX.bit_width();
-const LEAF_SUBPIXEL_HALF_BITS: u32 = (f64::MANTISSA_DIGITS - 1 - FRAMEBUFFER_BITS - 1) / 2;
+const COORDINATE_BITS: u32 = LARGEST_PIXEL_COORDINATE.bit_width();
+const LEAF_SUBPIXEL_HALF_BITS: u32 = (f64::MANTISSA_DIGITS - 1 - COORDINATE_BITS - 1) / 2;
 
 fn split_leaf_coordinate(value: f64) -> Result<(i32, f64), DrawError> {
     let base = pixel_at_or_below(value)?;
@@ -12,7 +12,7 @@ fn split_leaf_coordinate(value: f64) -> Result<(i32, f64), DrawError> {
     let scale = half * half;
     let frac = ((value - f64::from(base)) * scale).round() / scale;
     if frac >= 1.0 {
-        let next = base.checked_add(1).ok_or(DrawError::GeometryOverflow)?;
+        let next = pixel_at_or_below(f64::from(base) + 1.0)?;
         Ok((next, 0.0))
     } else {
         Ok((base, frac))
@@ -92,5 +92,67 @@ impl Placement {
             Some(bounds) => placed.intersect(bounds),
             None => Some(placed),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{
+        FramePlanner, FrameSession, Paint, PixelExtent, RetainedLeaf, RoundedRect, WorkingColor,
+    };
+
+    #[derive(Debug, thiserror::Error)]
+    enum PlacementTestFailure {
+        #[error(transparent)]
+        Draw(#[from] DrawError),
+        #[error("expected 1 planned op, got {0}")]
+        UnexpectedOpCount(usize),
+    }
+
+    #[test]
+    fn a_leaf_scrolled_past_the_framebuffer_extent_plans_visible_children_at_exact_coordinates()
+    -> Result<(), PlacementTestFailure> {
+        let paint = Paint::solid(WorkingColor::from_srgb_u8(60, 140, 220, 255));
+        let offscreen = RoundedRect::sharp(PixelRect::from_origin_size(0.0, 0.0, 200.0, 80.0)?);
+        let visible = RoundedRect::sharp(PixelRect::from_origin_size(0.0, 25_200.0, 200.0, 80.0)?);
+        let leaf = RetainedLeaf::record(|draft| {
+            draft.fill_rounded_rect(offscreen, paint.clone());
+            draft.fill_rounded_rect(visible, paint.clone());
+        })?;
+        let extent = PixelExtent::new(1080, 2400)?;
+        let clip = RoundedRect::sharp(PixelRect::from_extent(extent));
+        let scroll = AffineTransform::translation(0.0, -25_000.0)?;
+        let mut session = FrameSession::default();
+        let mut draft = session.begin(extent);
+        draft.draw(|frame| {
+            frame.clipped(clip, |inside| {
+                inside.transformed(scroll, |moved| moved.place_retained(&leaf));
+            });
+        });
+        let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
+        let [op] = plan.ops() else {
+            return Err(PlacementTestFailure::UnexpectedOpCount(plan.ops().len()));
+        };
+        assert_eq!(op.placement().offset(), [0, -25_000]);
+        assert_eq!(
+            op.placement().device_rect(op.bounds()),
+            PixelRect::from_origin_size(0.0, 200.0, 200.0, 80.0)?
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn leaf_placement_splits_fractional_offsets_past_the_framebuffer_extent()
+    -> Result<(), DrawError> {
+        let (placement, local) =
+            Placement::of_leaf(AffineTransform::translation(0.0, -25_000.25)?, None)?;
+        assert_eq!(placement.offset(), [0, -25_001]);
+        assert_eq!(local, AffineTransform::translation(0.0, 0.75)?);
+        assert_eq!(
+            placement.device_rect(PixelRect::from_origin_size(0.0, 25_200.75, 100.0, 40.0)?),
+            PixelRect::from_origin_size(0.0, 199.75, 100.0, 40.0)?
+        );
+        Ok(())
     }
 }

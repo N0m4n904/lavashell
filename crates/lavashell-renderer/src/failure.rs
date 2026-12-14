@@ -226,6 +226,11 @@ impl Painter {
     pub fn take_draw_failures(&self) -> DrawFailures {
         self.failures.take_unreported()
     }
+
+    pub fn record_rejected_scene(&self, error: &(dyn std::error::Error + 'static)) {
+        self.failures
+            .record_caused(DrawFailure::of_error(error), error);
+    }
 }
 
 mod drawing;

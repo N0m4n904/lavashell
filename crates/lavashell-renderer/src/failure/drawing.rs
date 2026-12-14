@@ -112,6 +112,19 @@ impl fmt::Display for DrawingFailure {
 }
 
 impl DrawFailure {
+    #[must_use]
+    pub fn of_error(mut error: &(dyn std::error::Error + 'static)) -> Self {
+        loop {
+            if let Some(draw_error) = error.downcast_ref::<DrawError>() {
+                return Self::of(draw_error);
+            }
+            let Some(source) = error.source() else {
+                return Self::Drawing(DrawingFailure::BackendFailed);
+            };
+            error = source;
+        }
+    }
+
     pub(crate) fn of(error: &DrawError) -> Self {
         match error {
             DrawError::Lowering { source, .. } => Self::of(source),

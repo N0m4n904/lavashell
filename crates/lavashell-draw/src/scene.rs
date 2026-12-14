@@ -17,6 +17,7 @@ use crate::shadow::{RoundedShadow, SHADOW_REACH_SIGMAS};
 use crate::stroke::Stroke;
 use crate::timing::TimingLabel;
 use lavashell_enum_values::enum_with_values;
+use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use lavashell_ids::UniqueId;
 use std::ops::ControlFlow;
 use std::sync::Arc;
@@ -176,15 +177,16 @@ impl Group {
         }
     }
 
-    pub(crate) fn drawn_area(
+    pub(crate) fn drawn_area_collecting(
         &self,
         children: SceneCommands<'_>,
         transform: AffineTransform,
+        skipped: Option<&mut Vec<DrawError>>,
     ) -> Result<DrawnArea, DrawError> {
         if self.blend.changes_destination_under_transparent_source() {
             return Ok(DrawnArea::Everywhere);
         }
-        let children = children.drawn_area(transform)?;
+        let children = children.drawn_area_collecting(transform, skipped)?;
         match self.blur {
             Some(sigma) => children.grown(NonNegativeScalar::new(
                 BlurPyramidPlan::largest_reach(sigma)
@@ -284,9 +286,28 @@ impl<'scene> SceneCommands<'scene> {
     }
 
     pub(crate) fn drawn_area(self, transform: AffineTransform) -> Result<DrawnArea, DrawError> {
-        self.items().try_fold(DrawnArea::Nothing, |area, item| {
-            Ok(area.union(item.drawn_area(transform)?))
-        })
+        self.drawn_area_collecting(transform, None)
+    }
+
+    pub(crate) fn drawn_area_collecting(
+        self,
+        transform: AffineTransform,
+        mut skipped: Option<&mut Vec<DrawError>>,
+    ) -> Result<DrawnArea, DrawError> {
+        let mut area = DrawnArea::Nothing;
+        for item in self.items() {
+            match item.drawn_area_collecting(transform, skipped.as_deref_mut()) {
+                Ok(item_area) => area = area.union(item_area),
+                Err(error)
+                    if error.next_step() == NextStep::ChangeTheScene
+                        && let Some(errors) = skipped.as_deref_mut() =>
+                {
+                    errors.push(error);
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(area)
     }
 }
 
@@ -392,6 +413,14 @@ impl SceneItem<'_> {
     }
 
     pub(crate) fn drawn_area(self, transform: AffineTransform) -> Result<DrawnArea, DrawError> {
+        self.drawn_area_collecting(transform, None)
+    }
+
+    pub(crate) fn drawn_area_collecting(
+        self,
+        transform: AffineTransform,
+        skipped: Option<&mut Vec<DrawError>>,
+    ) -> Result<DrawnArea, DrawError> {
         let area = match self {
             SceneItem::Primitive(primitive) => DrawnArea::Within(
                 primitive
@@ -403,21 +432,26 @@ impl SceneItem<'_> {
                     .transform_rect_bounds(blur.region.rect)
                     .map_err(DrawError::lowering(CommandKind::BackdropBlur))?,
             ),
-            SceneItem::Retained(leaf) => leaf.commands().drawn_area(transform)?,
+            SceneItem::Retained(leaf) => {
+                leaf.commands().drawn_area_collecting(transform, skipped)?
+            }
             SceneItem::Scoped { scope, commands } => match scope {
                 SceneScope::Clip(clip) => {
-                    let area = commands.drawn_area(transform)?;
                     let clip = (clip.drawn_area(transform))
                         .map_err(DrawError::lowering(CommandKind::Clip))?;
+                    let area = commands.drawn_area_collecting(transform, skipped)?;
                     area.inside(clip)
                 }
-                SceneScope::Transform(inner) => commands.drawn_area(
+                SceneScope::Transform(inner) => commands.drawn_area_collecting(
                     transform
                         .concat(*inner)
                         .map_err(DrawError::lowering(CommandKind::Transform))?,
+                    skipped,
                 )?,
-                SceneScope::Group(group) => group.drawn_area(commands, transform)?,
-                SceneScope::Timed(_) => commands.drawn_area(transform)?,
+                SceneScope::Group(group) => {
+                    group.drawn_area_collecting(commands, transform, skipped)?
+                }
+                SceneScope::Timed(..) => commands.drawn_area_collecting(transform, skipped)?,
                 SceneScope::Discarded => DrawnArea::Nothing,
             },
         };

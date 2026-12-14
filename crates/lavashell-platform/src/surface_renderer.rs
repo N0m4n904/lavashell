@@ -9,12 +9,13 @@ use lavashell_core::output::OutputInfo;
 use lavashell_core::scene::tree::SceneSnapshot;
 use lavashell_core::surface::{SurfaceId, SurfaceState};
 use lavashell_draw::PathData;
+use lavashell_error_chain::next_step::NamesNextStep;
 use lavashell_renderer::{DrawFailures, SurfaceContents};
 use std::time::Duration;
 
 pub trait SurfaceRenderer<C: SurfaceControl, Surface, Streams> {
-    type Error: std::error::Error + Send + 'static;
-    type DrawError: std::error::Error + Send + 'static;
+    type Error: std::error::Error + NamesNextStep + Send + 'static;
+    type DrawError: std::error::Error + NamesNextStep + Send + 'static;
     type CommitError: std::error::Error + Send + 'static;
     type CarriedStreams;
 

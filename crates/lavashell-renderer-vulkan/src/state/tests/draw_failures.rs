@@ -185,3 +185,92 @@ fn a_draw_failure_does_not_queue_before_present_surface_state() -> Result<(), Te
     assert_eq!(events.take(), [Event::Prepare(viewport())]);
     Ok(())
 }
+
+struct RejectingFirstDrawBackend {
+    inner: Box<PresentingBackend>,
+    reject_next: bool,
+}
+
+impl CanvasBackend<lavashell_vulkan::RenderTarget> for RejectingFirstDrawBackend {
+    fn pass_timing(&self) -> Result<(), lavashell_draw::UntimedPasses> {
+        self.inner.pass_timing()
+    }
+
+    fn execute_plan(
+        &mut self,
+        target: &mut lavashell_vulkan::RenderTarget,
+        plan: &lavashell_draw::ExecutionPlan,
+    ) -> Result<lavashell_draw::CompletedFrame, lavashell_draw::DrawError> {
+        if std::mem::replace(&mut self.reject_next, false) {
+            return Err(lavashell_draw::DrawError::TransformOverflow);
+        }
+        self.inner.execute_plan(target, plan)
+    }
+
+    fn retire(&mut self, surface: &lavashell_ids::SurfaceKey) {
+        self.inner.retire(surface);
+    }
+}
+
+impl lavashell_draw::SurfaceBackend<lavashell_vulkan::RenderTarget, ash::vk::SurfaceFormatKHR>
+    for RejectingFirstDrawBackend
+{
+    fn surface_encoding(&self, format: ash::vk::SurfaceFormatKHR) -> Option<OutputColorSpace> {
+        self.inner.surface_encoding(format)
+    }
+
+    fn surface_history(
+        &self,
+        surface: &lavashell_ids::SurfaceKey,
+    ) -> lavashell_draw::SurfaceHistory {
+        self.inner.surface_history(surface)
+    }
+
+    fn max_frames_in_flight(&self) -> Option<usize> {
+        self.inner.max_frames_in_flight()
+    }
+}
+
+#[test]
+fn a_rejected_scene_frame_preserves_accumulated_and_rejection_draw_failures()
+-> Result<(), TestError> {
+    let mut state: RendererState<RecordingControl> = RendererState::new(
+        &HeadlessPresentation::with_surfaces(),
+        &registered(),
+        &setup(),
+    )?;
+    let events = RecordedEvents::default();
+    attach_recording(&mut state, &events)?;
+    state.backend = Box::new(RejectingFirstDrawBackend {
+        inner: crate::test_presenting::presenting_backend(&state.gpu)?,
+        reject_next: true,
+    });
+    let surface_state = SurfaceState::default();
+    let failing = tree_with_leaf([stopless_fill(viewport())])?.snapshot();
+    let rejected = state.draw(surface()?, frame(1, &surface_state), &failing)?;
+    assert_eq!(rejected.outcome, FrameOutcome::RejectedScene);
+    assert_eq!(
+        rejected
+            .draw_failures
+            .count(DrawFailure::GradientWithoutStops),
+        1
+    );
+    assert_eq!(rejected.draw_failures.count(DrawFailure::NumberRange), 1);
+    assert_eq!(rejected.draw_failures.total(), 2);
+    assert_eq!(
+        events.take(),
+        [
+            Event::Prepare(viewport()),
+            Event::AfterPresent(FrameOutcome::RejectedScene),
+        ]
+    );
+    let drawable = DrawCommand::Fill {
+        shape: Rect::from_size(viewport().size).into(),
+        brush: Brush::Solid(Color::WHITE),
+    };
+    let drawable = tree_with_leaf([drawable])?.snapshot();
+    let shown = state.draw(surface()?, frame(2, &surface_state), &drawable)?;
+    assert_eq!(shown.outcome, FrameOutcome::Shown);
+    assert_eq!(shown.draw_failures.total(), 0);
+    Ok(())
+}

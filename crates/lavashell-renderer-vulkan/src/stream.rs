@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::vulkan::{ForeignImport, VulkanRenderer};
 use lavashell_core::prelude::Presented;
+use lavashell_error_chain::next_step::NamesNextStep;
 use lavashell_platform::ExportedSurfaceService;
 use lavashell_renderer::{FrameDevice, Painter, StreamBackend, StreamFrames};
 use std::convert::Infallible;
 
 pub trait RendererStreams:
-    StreamBackend<Gpu = VulkanRenderer, Import = ForeignImport, Error: Send> + 'static
+    StreamBackend<Gpu = VulkanRenderer, Import = ForeignImport, Error: NamesNextStep + Send> + 'static
 {
     type Carried;
 

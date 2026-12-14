@@ -5,6 +5,8 @@ use super::{Drawn, FrameError, StateError};
 use crate::vulkan::{DrawnFrame, ForeignImport, PresentTarget, PresentingBackend, VulkanRenderer};
 use lavashell_core::prelude::SceneSnapshot;
 use lavashell_core::surface::SurfaceId;
+use lavashell_error_chain::message_chain;
+use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use lavashell_platform::{FrameOutcome, PresentFrame, SurfaceControl};
 use lavashell_renderer::{FrameDevice, FrameRequest};
 
@@ -57,6 +59,7 @@ impl<C: SurfaceControl> AttachedSurface<C> {
             target,
             control,
             paint,
+            rejected_scene,
             ..
         } = self;
         let outcome = if physical.width == 0 || physical.height == 0 {
@@ -96,8 +99,8 @@ impl<C: SurfaceControl> AttachedSurface<C> {
         for feedback in target.take_presentation_feedback() {
             control.presented(feedback);
         }
+        let outcome = resolve_outcome(surface, outcome, rejected_scene, gpu, painter)?;
         let draw_failures = painter.take_draw_failures();
-        let outcome = outcome?;
         control.after_present(outcome);
         if outcome != FrameOutcome::Shown {
             paint.invalidate();
@@ -114,5 +117,34 @@ impl<C: SurfaceControl> AttachedSurface<C> {
             scene_generation: (scene.filter(|_| outcome == FrameOutcome::Shown))
                 .map(|shown| shown.generation),
         })
+    }
+}
+
+fn resolve_outcome<E: NamesNextStep + std::error::Error + 'static>(
+    surface: SurfaceId,
+    outcome: Result<FrameOutcome, FrameError<E>>,
+    rejected_scene: &mut bool,
+    gpu: &VulkanRenderer,
+    painter: &lavashell_renderer::Painter,
+) -> Result<FrameOutcome, FrameError<E>> {
+    match outcome {
+        Ok(outcome) => {
+            *rejected_scene = false;
+            Ok(outcome)
+        }
+        Err(error) if !gpu.device().is_lost() && error.next_step() == NextStep::ChangeTheScene => {
+            if !std::mem::replace(rejected_scene, true) {
+                log::error!(
+                    "cannot draw a frame for surface {surface:?}: {}",
+                    message_chain(&error)
+                );
+            }
+            painter.record_rejected_scene(&error);
+            Ok(FrameOutcome::RejectedScene)
+        }
+        Err(error) => {
+            drop(painter.take_draw_failures());
+            Err(error)
+        }
     }
 }

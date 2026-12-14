@@ -270,6 +270,35 @@ fn a_frame_of_an_empty_surface_leaves_the_view_unchanged() -> TestResult {
 }
 
 #[test]
+fn a_rejected_scene_frame_leaves_the_view_unchanged_and_reports_the_frame() -> TestResult {
+    let reports = Rc::new(RefCell::new(Vec::new()));
+    let recorded = Rc::clone(&reports);
+    let mut setup = runtime_setup(vec![window("window")]);
+    setup.observers.frame_report = Some(Box::new(move |report| recorded.borrow_mut().push(report)));
+    let mut views = composed(setup)?;
+    let time = frame_at(2, 16);
+    start_frame(&mut views, FrameKind::Render, time)?;
+    let refused: DrawFailures = [DrawFailure::NumberRange, DrawFailure::GradientWithoutStops]
+        .into_iter()
+        .collect();
+    let drawn = Drawn {
+        draw_failures: refused.clone(),
+        ..Drawn::unmeasured(FrameOutcome::RejectedScene)
+    };
+    let report = rendered(&views, time, Ok(Duration::from_millis(1)), drawn)?;
+    views.actor.handle(report)?;
+    assert_eq!(wanted_view_state(&views)?, ViewState::Unchanged);
+    let reported = reports.take();
+    assert_eq!(reported.len(), 1);
+    let submission = reported[0]
+        .submission
+        .as_ref()
+        .ok_or(TestError::Missing("frame report submission"))?;
+    assert_eq!(submission.draw_failures, refused);
+    Ok(())
+}
+
+#[test]
 fn a_stale_frame_marks_the_view_changed() -> TestResult {
     assert_eq!(
         view_state_after_a_render(FrameOutcome::Stale)?,

@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{CARD, Screen, fill, leaf, rect, tree};
+use super::{CARD, Screen, assert_near, fill, group, leaf, premultiplied, rect, tree};
 use crate::failure::{DrawFailure, DrawingFailure};
 use crate::test_error::TestError;
 use lavashell_core::gradient::{ColorStop, Gradient, GradientKind};
 use lavashell_core::prelude::*;
+use lavashell_core::scene::tree::GroupValues;
+use lavashell_draw::LARGEST_PIXEL_COORDINATE;
 
 fn stopless_fill() -> DrawCommand {
     let stopless = Gradient::new(
@@ -63,5 +65,34 @@ fn a_conical_gradient_with_a_negative_radius_is_counted_as_a_number_outside_its_
         1
     );
     assert_eq!(refused.total(), 1);
+    Ok(())
+}
+
+#[test]
+fn a_leaf_past_the_shader_coordinate_bound_is_left_out_while_sibling_leaves_draw()
+-> Result<(), TestError> {
+    let beyond = f64::from(LARGEST_PIXEL_COORDINATE) + 5_000.0;
+    let scene = tree([
+        leaf(1, None, vec![fill(rect(2.0, 2.0, 10.0, 10.0), CARD)])?,
+        group(
+            2,
+            GroupValues {
+                transform: Affine::translate(Point::new(Dp::ZERO, Dp::new(-beyond))),
+                ..GroupValues::default()
+            },
+        ),
+        leaf(
+            3,
+            Some(2),
+            vec![fill(rect(20.0, beyond + 2.0, 10.0, 10.0), CARD)],
+        )?,
+    ])?;
+    let mut screen = Screen::unscaled()?;
+    screen.paint_all(&scene)?;
+    let refused = screen.painter.take_draw_failures();
+    assert_eq!(refused.count(DrawFailure::NumberRange), 1);
+    assert_eq!(refused.total(), 1);
+    assert_near(screen.pixel(5, 5), premultiplied(CARD, 1.0)?);
+    assert_near(screen.pixel(25, 5), premultiplied(Color::TRANSPARENT, 0.0)?);
     Ok(())
 }

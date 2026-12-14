@@ -32,12 +32,22 @@ impl SurfaceTarget {
         super::present::before_acquisition(self.presentation, schedule.presentation_time, || {
             let mut chain = self.current_chain(backend, size)?;
             let drawn = self.draw_chain(&mut chain, backend, schedule, draw, before_present);
-            self.chain = Some(chain);
-            drawn.inspect_err(|_| self.stale = true)
+            if drawn.is_err() {
+                self.stale = true;
+                if chain.presented {
+                    self.chain = Some(chain);
+                } else {
+                    self.collect_feedback(&mut chain);
+                    backend.retire(&chain.key);
+                }
+            } else {
+                self.chain = Some(chain);
+            }
+            drawn
         })
     }
 
-    fn current_chain(
+    pub(super) fn current_chain(
         &mut self,
         backend: &mut PresentingBackend,
         size: PixelSize,

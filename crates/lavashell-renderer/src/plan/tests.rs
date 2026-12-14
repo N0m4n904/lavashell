@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod culling;
+mod tall_scroll;
 
 use super::*;
 use crate::test_error::TestError;

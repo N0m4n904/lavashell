@@ -2,6 +2,7 @@
 mod lowering_shortcut;
 mod prefix_reuse;
 mod retention_and_runs;
+mod tall_scroll;
 
 use super::*;
 use crate::error::GpuDrawError;
