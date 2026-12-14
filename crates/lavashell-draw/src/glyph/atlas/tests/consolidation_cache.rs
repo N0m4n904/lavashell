@@ -11,7 +11,7 @@ fn place_range_masks(
     let mut uploaded_count = 0_usize;
     let mut resident_count = 0_usize;
     for glyph in glyphs {
-        match atlas.place(key(face, glyph, GlyphMaskKind::Grayscale)?, &mask)? {
+        match atlas.place(key(face, glyph, GlyphMaskKind::Grayscale)?, &mask) {
             AtlasPlacement::Uploaded(_) => uploaded_count += 1,
             AtlasPlacement::Resident(_) => resident_count += 1,
             AtlasPlacement::LargerThanAPage => {
@@ -234,10 +234,10 @@ fn evicting_an_idle_resident_invalidates_cached_consolidation_check() -> Result<
     let mask_big = gray(600, 600)?;
     let mask_small = gray(200, 200)?;
 
-    assert!(uploaded(atlas.place(key0, &mask_big)?).is_some());
-    let slot1 = uploaded(atlas.place(key1, &mask_big)?)
+    assert!(uploaded(atlas.place(key0, &mask_big)).is_some());
+    let slot1 = uploaded(atlas.place(key1, &mask_big))
         .ok_or(AtlasTestFailure::Missing("evictable slot"))?;
-    assert!(uploaded(atlas.place(key2, &mask_small)?).is_some());
+    assert!(uploaded(atlas.place(key2, &mask_small)).is_some());
     atlas.commit_frame();
     assert_eq!(page_sides(&atlas), [1024, 1024]);
 
@@ -245,11 +245,11 @@ fn evicting_an_idle_resident_invalidates_cached_consolidation_check() -> Result<
     host.drawing(1, 0)?;
     atlas.start_frame(&host);
     assert!(matches!(
-        atlas.place(key0, &mask_big)?,
+        atlas.place(key0, &mask_big),
         AtlasPlacement::Resident(_)
     ));
     assert!(matches!(
-        atlas.place(key2, &mask_small)?,
+        atlas.place(key2, &mask_small),
         AtlasPlacement::Resident(_)
     ));
     atlas.commit_frame();
@@ -259,14 +259,14 @@ fn evicting_an_idle_resident_invalidates_cached_consolidation_check() -> Result<
     let before_eviction = r8_check(&atlas)?;
     assert_eq!(before_eviction.working_set_count, 2);
     assert!(matches!(
-        atlas.place(key0, &mask_big)?,
+        atlas.place(key0, &mask_big),
         AtlasPlacement::Resident(_)
     ));
     assert!(matches!(
-        atlas.place(key2, &mask_small)?,
+        atlas.place(key2, &mask_small),
         AtlasPlacement::Resident(_)
     ));
-    let slot3 = uploaded(atlas.place(key3, &mask_big)?)
+    let slot3 = uploaded(atlas.place(key3, &mask_big))
         .ok_or(AtlasTestFailure::Missing("replacement slot"))?;
     assert_eq!(
         (slot3.page, slot3.left, slot3.top),
@@ -282,15 +282,15 @@ fn evicting_an_idle_resident_invalidates_cached_consolidation_check() -> Result<
     assert!(after_eviction.generation > before_eviction.generation);
     assert_eq!(after_eviction.working_set_count, 3);
     assert!(matches!(
-        atlas.place(key0, &mask_big)?,
+        atlas.place(key0, &mask_big),
         AtlasPlacement::Resident(_)
     ));
     assert!(matches!(
-        atlas.place(key2, &mask_small)?,
+        atlas.place(key2, &mask_small),
         AtlasPlacement::Resident(_)
     ));
     assert!(matches!(
-        atlas.place(key3, &mask_big)?,
+        atlas.place(key3, &mask_big),
         AtlasPlacement::Resident(_)
     ));
     atlas.commit_frame();
@@ -301,15 +301,15 @@ fn evicting_an_idle_resident_invalidates_cached_consolidation_check() -> Result<
     assert_eq!(steady.generation, after_eviction.generation);
     assert_eq!(steady.checked_at_submitted, Some(3));
     assert!(matches!(
-        atlas.place(key0, &mask_big)?,
+        atlas.place(key0, &mask_big),
         AtlasPlacement::Resident(_)
     ));
     assert!(matches!(
-        atlas.place(key2, &mask_small)?,
+        atlas.place(key2, &mask_small),
         AtlasPlacement::Resident(_)
     ));
     assert!(matches!(
-        atlas.place(key3, &mask_big)?,
+        atlas.place(key3, &mask_big),
         AtlasPlacement::Resident(_)
     ));
     atlas.commit_frame();
@@ -318,9 +318,9 @@ fn evicting_an_idle_resident_invalidates_cached_consolidation_check() -> Result<
     host.drawing(5, 4)?;
     atlas.start_frame(&host);
     assert_eq!(atlas.page_count(AtlasFormat::R8), 0);
-    assert!(uploaded(atlas.place(key0, &mask_big)?).is_some());
-    assert!(uploaded(atlas.place(key2, &mask_small)?).is_some());
-    assert!(uploaded(atlas.place(key3, &mask_big)?).is_some());
+    assert!(uploaded(atlas.place(key0, &mask_big)).is_some());
+    assert!(uploaded(atlas.place(key2, &mask_small)).is_some());
+    assert!(uploaded(atlas.place(key3, &mask_big)).is_some());
     atlas.commit_frame();
     assert_eq!(page_sides(&atlas), [2048]);
     Ok(())

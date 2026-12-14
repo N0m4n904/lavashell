@@ -13,9 +13,9 @@ fn lazy_reconciliation_evicts_the_true_least_recently_used_idle_cell()
         key(face, 3, GlyphMaskKind::Grayscale)?,
         key(face, 4, GlyphMaskKind::Grayscale)?,
     );
-    let first_slot = uploaded(atlas.place(first, &gray(16, 8)?)?)
+    let first_slot = uploaded(atlas.place(first, &gray(16, 8)?))
         .ok_or(AtlasTestFailure::Missing("first slot"))?;
-    let second_slot = uploaded(atlas.place(second, &gray(16, 8)?)?)
+    let second_slot = uploaded(atlas.place(second, &gray(16, 8)?))
         .ok_or(AtlasTestFailure::Missing("second slot"))?;
     atlas.commit_frame();
 
@@ -27,7 +27,7 @@ fn lazy_reconciliation_evicts_the_true_least_recently_used_idle_cell()
 
     host.drawing(2, 2)?;
     atlas.start_frame(&host);
-    let third_slot = uploaded(atlas.place(third, &gray(16, 8)?)?)
+    let third_slot = uploaded(atlas.place(third, &gray(16, 8)?))
         .ok_or(AtlasTestFailure::Missing("third slot"))?;
     assert_eq!(
         (third_slot.page, third_slot.left, third_slot.top),
@@ -39,7 +39,7 @@ fn lazy_reconciliation_evicts_the_true_least_recently_used_idle_cell()
 
     host.drawing(3, 2)?;
     atlas.start_frame(&host);
-    let fourth_slot = uploaded(atlas.place(fourth, &gray(16, 8)?)?)
+    let fourth_slot = uploaded(atlas.place(fourth, &gray(16, 8)?))
         .ok_or(AtlasTestFailure::Missing("fourth slot"))?;
     assert_eq!(
         (fourth_slot.page, fourth_slot.left, fourth_slot.top),
@@ -61,27 +61,33 @@ fn non_fitting_idle_cells_are_skipped_without_looping() -> Result<(), AtlasTestF
         key(face, 3, GlyphMaskKind::Grayscale)?,
         key(face, 4, GlyphMaskKind::Grayscale)?,
     );
-    let small_slot = uploaded(atlas.place(small, &gray(16, 4)?)?)
+    let small_slot = uploaded(atlas.place(small, &gray(16, 4)?))
         .ok_or(AtlasTestFailure::Missing("small slot"))?;
-    let tall_slot = uploaded(atlas.place(tall, &gray(16, 12)?)?)
+    let tall_slot = uploaded(atlas.place(tall, &gray(16, 12)?))
         .ok_or(AtlasTestFailure::Missing("tall slot"))?;
     atlas.commit_frame();
 
     host.spare_memory_bytes = Some(0);
     host.drawing(1, 1)?;
     atlas.start_frame(&host);
-    let reused = uploaded(atlas.place(replacement, &gray(16, 12)?)?)
+    let reused = uploaded(atlas.place(replacement, &gray(16, 12)?))
         .ok_or(AtlasTestFailure::Missing("replacement slot"))?;
     assert_eq!(
         (reused.page, reused.left, reused.top),
         (tall_slot.page, tall_slot.left, tall_slot.top)
     );
-    assert!(atlas.place(overflow, &gray(16, 12)?).is_err());
+    let overflow_slot = uploaded(atlas.place(overflow, &gray(16, 12)?))
+        .ok_or(AtlasTestFailure::Missing("overflow slot"))?;
+    assert_eq!(overflow_slot.page, 1);
+    assert_eq!(overflow_slot.page_side, 16);
     assert_eq!(atlas.resident(&small), Some(small_slot));
 
     atlas.start_frame(&host);
     assert_eq!(atlas.resident(&tall), Some(tall_slot));
-    assert!(atlas.place(overflow, &gray(16, 12)?).is_err());
+    let retry_overflow = uploaded(atlas.place(overflow, &gray(16, 12)?))
+        .ok_or(AtlasTestFailure::Missing("retry overflow slot"))?;
+    assert_eq!(retry_overflow.page, 1);
+    assert_eq!(retry_overflow.page_side, 16);
     assert_eq!(atlas.resident(&small), Some(small_slot));
     assert_eq!(atlas.resident(&tall), Some(tall_slot));
     Ok(())
@@ -98,9 +104,9 @@ fn rollback_after_touch_and_lazy_refresh_restores_use_order() -> Result<(), Atla
         key(face, 3, GlyphMaskKind::Grayscale)?,
         key(face, 4, GlyphMaskKind::Grayscale)?,
     );
-    let older_slot = uploaded(atlas.place(older, &gray(16, 8)?)?)
+    let older_slot = uploaded(atlas.place(older, &gray(16, 8)?))
         .ok_or(AtlasTestFailure::Missing("older slot"))?;
-    let newer_slot = uploaded(atlas.place(newer, &gray(16, 8)?)?)
+    let newer_slot = uploaded(atlas.place(newer, &gray(16, 8)?))
         .ok_or(AtlasTestFailure::Missing("newer slot"))?;
     atlas.commit_frame();
 
@@ -113,7 +119,7 @@ fn rollback_after_touch_and_lazy_refresh_restores_use_order() -> Result<(), Atla
     host.drawing(2, 2)?;
     atlas.start_frame(&host);
     assert_eq!(atlas.resident(&older), Some(older_slot));
-    let placed_in_failed = uploaded(atlas.place(evicted_in_failed, &gray(16, 8)?)?)
+    let placed_in_failed = uploaded(atlas.place(evicted_in_failed, &gray(16, 8)?))
         .ok_or(AtlasTestFailure::Missing("failed frame placement"))?;
     assert_eq!(
         (
@@ -126,7 +132,7 @@ fn rollback_after_touch_and_lazy_refresh_restores_use_order() -> Result<(), Atla
 
     atlas.start_frame(&host);
     assert_eq!(atlas.resident(&evicted_in_failed), None);
-    let retry_slot = uploaded(atlas.place(retry_mask, &gray(16, 8)?)?)
+    let retry_slot = uploaded(atlas.place(retry_mask, &gray(16, 8)?))
         .ok_or(AtlasTestFailure::Missing("retry placement"))?;
     assert_eq!(
         (retry_slot.page, retry_slot.left, retry_slot.top),
@@ -149,9 +155,9 @@ fn rollback_after_multi_frame_touch_and_lazy_refresh_keeps_committed_protection(
         key(face, 3, GlyphMaskKind::Grayscale)?,
         key(face, 4, GlyphMaskKind::Grayscale)?,
     );
-    let touched_slot = uploaded(atlas.place(touched_earlier, &gray(16, 8)?)?)
+    let touched_slot = uploaded(atlas.place(touched_earlier, &gray(16, 8)?))
         .ok_or(AtlasTestFailure::Missing("touched slot"))?;
-    let untouched_slot = uploaded(atlas.place(untouched, &gray(16, 8)?)?)
+    let untouched_slot = uploaded(atlas.place(untouched, &gray(16, 8)?))
         .ok_or(AtlasTestFailure::Missing("untouched slot"))?;
     atlas.commit_frame();
 
@@ -164,21 +170,25 @@ fn rollback_after_multi_frame_touch_and_lazy_refresh_keeps_committed_protection(
     host.drawing(2, 1)?;
     atlas.start_frame(&host);
     assert_eq!(atlas.resident(&touched_earlier), Some(touched_slot));
-    assert!(uploaded(atlas.place(replacement, &gray(16, 8)?)?).is_some());
+    assert!(uploaded(atlas.place(replacement, &gray(16, 8)?)).is_some());
 
     atlas.start_frame(&host);
-    let reused = uploaded(atlas.place(replacement, &gray(16, 8)?)?)
+    let reused = uploaded(atlas.place(replacement, &gray(16, 8)?))
         .ok_or(AtlasTestFailure::Missing("replacement slot"))?;
     assert_eq!(
         (reused.page, reused.left, reused.top),
         (untouched_slot.page, untouched_slot.left, untouched_slot.top)
     );
-    assert!(atlas.place(overflow, &gray(16, 8)?).is_err());
+    assert_eq!(
+        atlas.try_place_optional(AtlasMaskKey::Glyph(overflow), &gray(16, 8)?),
+        None
+    );
+    assert!(atlas.contains_mask(&AtlasMaskKey::Glyph(touched_earlier)));
     atlas.commit_frame();
 
     host.drawing(3, 2)?;
     atlas.start_frame(&host);
-    let fourth = uploaded(atlas.place(overflow, &gray(16, 8)?)?)
+    let fourth = uploaded(atlas.place(overflow, &gray(16, 8)?))
         .ok_or(AtlasTestFailure::Missing("fourth slot"))?;
     assert_eq!(
         (fourth.page, fourth.left, fourth.top),
@@ -201,9 +211,9 @@ fn failed_try_place_all_optional_restores_touched_order_after_lazy_refresh()
         key(face, 4, GlyphMaskKind::Grayscale)?,
         key(face, 5, GlyphMaskKind::Grayscale)?,
     );
-    let older_slot = uploaded(atlas.place(older, &gray(16, 8)?)?)
+    let older_slot = uploaded(atlas.place(older, &gray(16, 8)?))
         .ok_or(AtlasTestFailure::Missing("older slot"))?;
-    let newer_slot = uploaded(atlas.place(newer, &gray(16, 8)?)?)
+    let newer_slot = uploaded(atlas.place(newer, &gray(16, 8)?))
         .ok_or(AtlasTestFailure::Missing("newer slot"))?;
     atlas.commit_frame();
 
@@ -235,7 +245,7 @@ fn failed_try_place_all_optional_restores_touched_order_after_lazy_refresh()
     assert!(atlas.contains_mask(&AtlasMaskKey::Glyph(newer)));
 
     let after_slot =
-        uploaded(atlas.place(after, &half_mask)?).ok_or(AtlasTestFailure::Missing("after slot"))?;
+        uploaded(atlas.place(after, &half_mask)).ok_or(AtlasTestFailure::Missing("after slot"))?;
     assert_eq!(
         (after_slot.page, after_slot.left, after_slot.top),
         (older_slot.page, older_slot.left, older_slot.top)
@@ -257,9 +267,9 @@ fn whole_frame_rollback_restores_touches_merged_from_succeeded_try_place_all_opt
         key(face, 3, GlyphMaskKind::Grayscale)?,
         key(face, 4, GlyphMaskKind::Grayscale)?,
     );
-    let older_slot = uploaded(atlas.place(older, &gray(16, 8)?)?)
+    let older_slot = uploaded(atlas.place(older, &gray(16, 8)?))
         .ok_or(AtlasTestFailure::Missing("older slot"))?;
-    let newer_slot = uploaded(atlas.place(newer, &gray(16, 8)?)?)
+    let newer_slot = uploaded(atlas.place(newer, &gray(16, 8)?))
         .ok_or(AtlasTestFailure::Missing("newer slot"))?;
     atlas.commit_frame();
 
@@ -290,7 +300,7 @@ fn whole_frame_rollback_restores_touches_merged_from_succeeded_try_place_all_opt
     assert!(atlas.contains_mask(&older_key));
     assert!(atlas.contains_mask(&AtlasMaskKey::Glyph(newer)));
 
-    let retry_slot = uploaded(atlas.place(retry_mask, &half_mask)?)
+    let retry_slot = uploaded(atlas.place(retry_mask, &half_mask))
         .ok_or(AtlasTestFailure::Missing("retry slot"))?;
     assert_eq!(
         (retry_slot.page, retry_slot.left, retry_slot.top),
@@ -311,11 +321,11 @@ fn commit_frame_handles_interior_dropped_page_gaps() -> Result<(), AtlasTestFail
         key(face, 2, GlyphMaskKind::Grayscale)?,
         key(face, 3, GlyphMaskKind::Grayscale)?,
     );
-    let first_slot = uploaded(atlas.place(first, &gray(16, 16)?)?)
+    let first_slot = uploaded(atlas.place(first, &gray(16, 16)?))
         .ok_or(AtlasTestFailure::Missing("first slot"))?;
-    let middle_slot = uploaded(atlas.place(middle, &gray(16, 16)?)?)
+    let middle_slot = uploaded(atlas.place(middle, &gray(16, 16)?))
         .ok_or(AtlasTestFailure::Missing("middle slot"))?;
-    let last_slot = uploaded(atlas.place(last, &gray(16, 16)?)?)
+    let last_slot = uploaded(atlas.place(last, &gray(16, 16)?))
         .ok_or(AtlasTestFailure::Missing("last slot"))?;
     assert_eq!(
         (first_slot.page, middle_slot.page, last_slot.page),
@@ -376,11 +386,11 @@ fn commit_frame_keeps_active_pages_and_drops_idle_pages_per_format() -> Result<(
         PixelExtent::new(16, 16)?,
         GlyphMaskPixels::Rgba8(vec![[255; 4]; 16 * 16]),
     )?;
-    let r8_kept_slot = uploaded(atlas.place(r8_kept, &gray(16, 16)?)?)
+    let r8_kept_slot = uploaded(atlas.place(r8_kept, &gray(16, 16)?))
         .ok_or(AtlasTestFailure::Missing("r8 kept slot"))?;
-    let r8_dropped_slot = uploaded(atlas.place(r8_dropped, &gray(16, 16)?)?)
+    let r8_dropped_slot = uploaded(atlas.place(r8_dropped, &gray(16, 16)?))
         .ok_or(AtlasTestFailure::Missing("r8 dropped slot"))?;
-    let rgba_kept_slot = uploaded(atlas.place(rgba_kept, &subpixel)?)
+    let rgba_kept_slot = uploaded(atlas.place(rgba_kept, &subpixel))
         .ok_or(AtlasTestFailure::Missing("rgba kept slot"))?;
     atlas.commit_frame();
     assert_eq!(atlas.page_count(AtlasFormat::R8), 2);
@@ -411,7 +421,7 @@ fn commit_frame_keeps_active_pages_and_drops_idle_pages_per_format() -> Result<(
     host.drawing(5, 5)?;
     atlas.start_frame(&host);
     assert_eq!(atlas.resident(&r8_kept), Some(r8_kept_slot));
-    let r8_new_slot = uploaded(atlas.place(r8_new, &gray(16, 16)?)?)
+    let r8_new_slot = uploaded(atlas.place(r8_new, &gray(16, 16)?))
         .ok_or(AtlasTestFailure::Missing("r8 new slot"))?;
     assert_eq!(r8_new_slot.page, 1);
     assert_eq!(atlas.page_count(AtlasFormat::R8), 2);
@@ -428,7 +438,7 @@ fn consolidation_sees_working_set_masks_updated_lazily_by_resident_mask()
 
     for glyph in 0..12 {
         assert!(
-            uploaded(atlas.place(key(face, glyph, GlyphMaskKind::Grayscale)?, &mask)?).is_some()
+            uploaded(atlas.place(key(face, glyph, GlyphMaskKind::Grayscale)?, &mask)).is_some()
         );
     }
     atlas.commit_frame();
@@ -450,7 +460,7 @@ fn consolidation_sees_working_set_masks_updated_lazily_by_resident_mask()
     assert_eq!(atlas.page_count(AtlasFormat::R8), 0);
     for glyph in 0..12 {
         assert!(
-            uploaded(atlas.place(key(face, glyph, GlyphMaskKind::Grayscale)?, &mask)?).is_some()
+            uploaded(atlas.place(key(face, glyph, GlyphMaskKind::Grayscale)?, &mask)).is_some()
         );
     }
     atlas.commit_frame();

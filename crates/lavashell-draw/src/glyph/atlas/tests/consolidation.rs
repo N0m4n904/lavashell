@@ -11,7 +11,7 @@ fn place_square_masks(
     let mut uploaded_count = 0_usize;
     let mut resident_count = 0_usize;
     for glyph in 0..count {
-        match atlas.place(key(face, glyph, GlyphMaskKind::Grayscale)?, &mask)? {
+        match atlas.place(key(face, glyph, GlyphMaskKind::Grayscale)?, &mask) {
             AtlasPlacement::Uploaded(_) => uploaded_count += 1,
             AtlasPlacement::Resident(_) => resident_count += 1,
             AtlasPlacement::LargerThanAPage => {
@@ -160,7 +160,7 @@ fn place_range_masks(
     let mut uploaded_count = 0_usize;
     let mut resident_count = 0_usize;
     for glyph in glyphs {
-        match atlas.place(key(face, glyph, GlyphMaskKind::Grayscale)?, &mask)? {
+        match atlas.place(key(face, glyph, GlyphMaskKind::Grayscale)?, &mask) {
             AtlasPlacement::Uploaded(_) => uploaded_count += 1,
             AtlasPlacement::Resident(_) => resident_count += 1,
             AtlasPlacement::LargerThanAPage => {
@@ -226,5 +226,32 @@ fn tight_spare_memory_for_unfit_single_page_never_retires_live_pages_or_fails_fu
         atlas.commit_frame();
         assert_eq!(page_sides(&atlas), initial_pages);
     }
+    Ok(())
+}
+
+#[test]
+fn retired_pages_credit_consolidation_with_zero_spare_memory_once_frames_finish()
+-> Result<(), AtlasTestFailure> {
+    let face = face()?;
+    let mut host = device(4096, 4);
+    let mut atlas = GlyphAtlas::new(&host);
+
+    assert_eq!(place_square_masks(&mut atlas, face, 12, 200)?, (12, 0));
+    atlas.commit_frame();
+    assert_eq!(page_sides(&atlas), [512, 512, 1024]);
+
+    host.spare_memory_bytes = Some(0);
+    host.drawing(1, 0)?;
+    atlas.start_frame(&host);
+    assert_eq!(place_square_masks(&mut atlas, face, 12, 200)?, (0, 12));
+    atlas.commit_frame();
+    assert_eq!(page_sides(&atlas), [512, 512, 1024]);
+
+    host.drawing(2, 2)?;
+    atlas.start_frame(&host);
+    assert_eq!(atlas.page_count(AtlasFormat::R8), 0);
+    assert_eq!(place_square_masks(&mut atlas, face, 12, 200)?, (12, 0));
+    atlas.commit_frame();
+    assert_eq!(page_sides(&atlas), [1024]);
     Ok(())
 }

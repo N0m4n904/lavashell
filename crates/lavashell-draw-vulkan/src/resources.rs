@@ -22,7 +22,7 @@ impl GrowingBuffer {
     }
 
     pub(crate) fn storage_written_by_copies() -> Self {
-        Self::new(BufferUse::ALL, BufferMemoryKind::DeviceLocal)
+        Self::new(BufferUse::ALL, BufferMemoryKind::GpuOnly)
     }
 
     pub(crate) fn staging() -> Self {

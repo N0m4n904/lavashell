@@ -2,8 +2,8 @@
 use crate::commands::FOREIGN;
 use crate::error::next_step_after;
 use crate::fd::exported_fd;
-use crate::image_memory::{Allocation, ImageMemory, Sharing};
-use crate::memory_type::{MemoryNeeds, find_memory_type};
+use crate::image_memory::{AllocationCandidates, ImageMemory, Sharing};
+use crate::memory_type::{MemoryNeeds, memory_types_for_device};
 use crate::{
     Device, Error, ExtensionSet, Image, ImageFormat, ImageState, PhysicalDevice, QueueFamily,
     ResidentImage,
@@ -470,11 +470,11 @@ unsafe impl ImageMemory for DmaBufExportBacking<'_> {
         &DMA_BUF_EXTENSIONS
     }
 
-    fn allocation(
+    fn allocation_candidates(
         &self,
         device: &Device,
         requirements: impl FnOnce() -> vk::MemoryRequirements,
-    ) -> Result<Allocation, Error> {
+    ) -> Result<AllocationCandidates, Error> {
         let requirements = requirements();
         let needs = match self.access {
             DmaBufAccess::Cpu => MemoryNeeds {
@@ -486,11 +486,9 @@ unsafe impl ImageMemory for DmaBufExportBacking<'_> {
                 MemoryNeeds::preferring_device_local(vk::MemoryPropertyFlags::empty())
             }
         };
-        let memory_type = find_memory_type(device, requirements.memory_type_bits, needs)
-            .ok_or(Error::NoMemoryType)?;
-        Ok(Allocation {
+        Ok(AllocationCandidates {
             size: requirements.size,
-            memory_type,
+            memory_types: memory_types_for_device(device, requirements.memory_type_bits, needs),
         })
     }
 

@@ -25,20 +25,23 @@ impl GlyphAtlas {
             .fold(0_u64, u64::saturating_add)
     }
 
-    pub(super) fn new_page_side_within(
+    fn minimum_page_side(&self, format: AtlasFormat) -> u32 {
+        self.consolidated_side
+            .get(&format)
+            .copied()
+            .unwrap_or(SIDE_HOLDING_MANY_GLYPHS)
+    }
+
+    fn new_page_side_within(
         &self,
         format: AtlasFormat,
         width: u32,
         height: u32,
+        smallest: u32,
         spare_memory_bytes: Option<u64>,
     ) -> Option<u32> {
         let working_area = self.working_set_area(format) + u64::from(width) * u64::from(height);
-        let smallest = width.max(height);
-        let minimum_side = self
-            .consolidated_side
-            .get(&format)
-            .copied()
-            .unwrap_or(SIDE_HOLDING_MANY_GLYPHS);
+        let minimum_side = self.minimum_page_side(format);
         let holding_the_working_set = unclamped_side_for_area(working_area, smallest, minimum_side)
             .map_or(self.largest_page_side, |side| {
                 side.min(self.largest_page_side)
@@ -50,6 +53,16 @@ impl GlyphAtlas {
             .take_while(|&side| side > smallest)
             .chain([smallest])
             .find(|&side| page_bytes(side, format) <= spare_memory_bytes)
+    }
+
+    pub(super) fn mandatory_page_side(&self, format: AtlasFormat, width: u32, height: u32) -> u32 {
+        let smallest = width.max(height);
+        self.new_page_side_within(format, width, height, smallest, self.spare_memory_bytes)
+            .unwrap_or_else(|| {
+                self.minimum_page_side(format)
+                    .min(self.largest_page_side)
+                    .max(smallest)
+            })
     }
 
     pub(super) fn reserved_glyph_page_bytes(&self) -> u64 {
@@ -68,6 +81,6 @@ impl GlyphAtlas {
             Some(spare) => Some(spare.checked_sub(self.reserved_glyph_page_bytes())?),
             None => None,
         };
-        self.new_page_side_within(format, width, height, budget)
+        self.new_page_side_within(format, width, height, width.max(height), budget)
     }
 }

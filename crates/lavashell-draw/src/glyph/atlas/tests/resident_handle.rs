@@ -13,9 +13,9 @@ fn touch_resident_returns_slot_and_protects_from_eviction() -> Result<(), AtlasT
     );
     let half = gray(16, 8)?;
     let first_slot =
-        uploaded(atlas.place(first, &half)?).ok_or(AtlasTestFailure::Missing("first slot"))?;
+        uploaded(atlas.place(first, &half)).ok_or(AtlasTestFailure::Missing("first slot"))?;
     let second_slot =
-        uploaded(atlas.place(second, &half)?).ok_or(AtlasTestFailure::Missing("second slot"))?;
+        uploaded(atlas.place(second, &half)).ok_or(AtlasTestFailure::Missing("second slot"))?;
     let (first_handle, handled_slot) = atlas
         .resident_mask_handle(&AtlasMaskKey::Glyph(first))
         .ok_or(AtlasTestFailure::Missing("first handle"))?;
@@ -31,7 +31,7 @@ fn touch_resident_returns_slot_and_protects_from_eviction() -> Result<(), AtlasT
     host.drawing(2, 2)?;
     atlas.start_frame(&host);
     let third_slot =
-        uploaded(atlas.place(third, &half)?).ok_or(AtlasTestFailure::Missing("third slot"))?;
+        uploaded(atlas.place(third, &half)).ok_or(AtlasTestFailure::Missing("third slot"))?;
     assert_eq!(
         (third_slot.page, third_slot.left, third_slot.top),
         (second_slot.page, second_slot.left, second_slot.top)
@@ -54,7 +54,7 @@ fn stale_handle_misses_after_eviction_and_slab_index_reuse() -> Result<(), Atlas
     );
     let full = gray(16, 16)?;
     let first_slot =
-        uploaded(atlas.place(first, &full)?).ok_or(AtlasTestFailure::Missing("first slot"))?;
+        uploaded(atlas.place(first, &full)).ok_or(AtlasTestFailure::Missing("first slot"))?;
     let (first_handle, handled_slot) = atlas
         .resident_mask_handle(&AtlasMaskKey::Glyph(first))
         .ok_or(AtlasTestFailure::Missing("first handle"))?;
@@ -64,13 +64,13 @@ fn stale_handle_misses_after_eviction_and_slab_index_reuse() -> Result<(), Atlas
     host.spare_memory_bytes = Some(0);
     host.drawing(1, 1)?;
     atlas.start_frame(&host);
-    assert!(uploaded(atlas.place(second, &full)?).is_some());
+    assert!(uploaded(atlas.place(second, &full)).is_some());
     assert_eq!(atlas.touch_resident(first_handle), None);
     atlas.commit_frame();
 
     host.drawing(2, 2)?;
     atlas.start_frame(&host);
-    assert!(uploaded(atlas.place(third, &full)?).is_some());
+    assert!(uploaded(atlas.place(third, &full)).is_some());
     assert_eq!(atlas.touch_resident(first_handle), None);
     let (third_handle, third_slot) = atlas
         .resident_mask_handle(&AtlasMaskKey::Glyph(third))
@@ -92,7 +92,7 @@ fn rolled_back_placement_invalidates_handle_even_after_slab_reuse() -> Result<()
         key(face, 2, GlyphMaskKind::Grayscale)?,
     );
     let full = gray(16, 16)?;
-    let rolled_back_slot = uploaded(atlas.place(rolled_back, &full)?)
+    let rolled_back_slot = uploaded(atlas.place(rolled_back, &full))
         .ok_or(AtlasTestFailure::Missing("rolled back slot"))?;
     let (stale_handle, stale_slot) = atlas
         .resident_mask_handle(&AtlasMaskKey::Glyph(rolled_back))
@@ -102,7 +102,7 @@ fn rolled_back_placement_invalidates_handle_even_after_slab_reuse() -> Result<()
     atlas.start_frame(&host);
     assert_eq!(atlas.touch_resident(stale_handle), None);
 
-    let replacement_slot = uploaded(atlas.place(replacement, &full)?)
+    let replacement_slot = uploaded(atlas.place(replacement, &full))
         .ok_or(AtlasTestFailure::Missing("replacement slot"))?;
     assert_eq!(atlas.touch_resident(stale_handle), None);
     let (replacement_handle, handled_slot) = atlas
@@ -131,9 +131,9 @@ fn rolled_back_eviction_and_touch_preserve_handle_version_and_order() -> Result<
     );
     let half = gray(16, 8)?;
     let first_slot =
-        uploaded(atlas.place(first, &half)?).ok_or(AtlasTestFailure::Missing("first slot"))?;
+        uploaded(atlas.place(first, &half)).ok_or(AtlasTestFailure::Missing("first slot"))?;
     let second_slot =
-        uploaded(atlas.place(second, &half)?).ok_or(AtlasTestFailure::Missing("second slot"))?;
+        uploaded(atlas.place(second, &half)).ok_or(AtlasTestFailure::Missing("second slot"))?;
     let (first_handle, first_handled_slot) = atlas
         .resident_mask_handle(&AtlasMaskKey::Glyph(first))
         .ok_or(AtlasTestFailure::Missing("first handle"))?;
@@ -153,13 +153,13 @@ fn rolled_back_eviction_and_touch_preserve_handle_version_and_order() -> Result<
     host.drawing(2, 2)?;
     atlas.start_frame(&host);
     assert_eq!(atlas.touch_resident(first_handle), Some(first_slot));
-    assert!(uploaded(atlas.place(third, &half)?).is_some());
+    assert!(uploaded(atlas.place(third, &half)).is_some());
     assert_eq!(atlas.touch_resident(second_handle), None);
 
     atlas.start_frame(&host);
     assert_eq!(atlas.touch_resident(second_handle), Some(second_slot));
     let fourth_slot =
-        uploaded(atlas.place(fourth, &half)?).ok_or(AtlasTestFailure::Missing("fourth slot"))?;
+        uploaded(atlas.place(fourth, &half)).ok_or(AtlasTestFailure::Missing("fourth slot"))?;
     assert_eq!(
         (fourth_slot.page, fourth_slot.left, fourth_slot.top),
         (first_slot.page, first_slot.left, first_slot.top)
@@ -181,9 +181,9 @@ fn dropped_pages_outside_working_set_invalidate_handles_safely() -> Result<(), A
     );
     let full = gray(16, 16)?;
     let kept_slot =
-        uploaded(atlas.place(kept, &full)?).ok_or(AtlasTestFailure::Missing("kept slot"))?;
+        uploaded(atlas.place(kept, &full)).ok_or(AtlasTestFailure::Missing("kept slot"))?;
     let dropped_slot =
-        uploaded(atlas.place(dropped, &full)?).ok_or(AtlasTestFailure::Missing("dropped slot"))?;
+        uploaded(atlas.place(dropped, &full)).ok_or(AtlasTestFailure::Missing("dropped slot"))?;
     let (kept_handle, kept_handled_slot) = atlas
         .resident_mask_handle(&AtlasMaskKey::Glyph(kept))
         .ok_or(AtlasTestFailure::Missing("kept handle"))?;

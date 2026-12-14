@@ -32,13 +32,13 @@ fn a_host_buffer_holds_what_the_host_writes_into_it() -> Result<(), TestError> {
 }
 
 #[test]
-fn a_device_local_buffer_refuses_every_host_access() -> Result<(), TestError> {
+fn a_gpu_only_buffer_refuses_every_host_access() -> Result<(), TestError> {
     let uses = BufferUses::new([BufferUse::TransferSource]);
     let device = device()?;
-    let buffer = host_buffer(&device, 16, uses, BufferMemoryKind::DeviceLocal)?;
+    let buffer = host_buffer(&device, 16, uses, BufferMemoryKind::GpuOnly)?;
     assert!(matches!(
         buffer.write(0, &[1, 2, 3, 4]),
-        Err(BufferError::DeviceLocal)
+        Err(BufferError::GpuOnly)
     ));
     Ok(())
 }

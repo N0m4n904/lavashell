@@ -6,10 +6,10 @@ use crate::packing::PackedLeaf;
 use crate::packing::test_support::{NoExternalImages, SurfacePacker};
 use lavashell_draw::{
     AtlasFormat, AtlasMaskKey, AtlasPlacement, ColorPrimaries, DrawError, ExternalAlpha,
-    ExternalColor, ExternalImageId, FramePlanner, FrameSession, GlyphAtlasFull, GlyphFaceId,
-    GlyphMask, GlyphMaskKey, GlyphMaskKind, GlyphMaskPixels, GlyphMasks, GlyphPositioning,
-    GlyphRun, ImageBrush, ImageFilter, ImageSource, OutputColorSpace, OutputHeadroom, Paint,
-    PathData, PixelExtent, PixelRect, PositionedGlyph, PositiveScalar, RetainedLeaf, RunGlyph,
+    ExternalColor, ExternalImageId, FramePlanner, FrameSession, GlyphFaceId, GlyphMask,
+    GlyphMaskKey, GlyphMaskKind, GlyphMaskPixels, GlyphMasks, GlyphPositioning, GlyphRun,
+    ImageBrush, ImageFilter, ImageSource, OutputColorSpace, OutputHeadroom, Paint, PathData,
+    PixelExtent, PixelRect, PositionedGlyph, PositiveScalar, RetainedLeaf, RunGlyph,
     SampledTransfer, ScalarError, SubpixelOrigin, VectorPoint, WorkingColor,
 };
 use lavashell_draw_shaders::shader_codes::ExternalFiltering;
@@ -31,8 +31,6 @@ enum LeafInputTestFailure {
     Draw(#[from] DrawError),
     #[error(transparent)]
     Gpu(#[from] GpuDrawError),
-    #[error(transparent)]
-    AtlasFull(#[from] GlyphAtlasFull),
     #[error(transparent)]
     Scalar(#[from] ScalarError),
     #[error("missing test {0}")]
@@ -264,7 +262,7 @@ fn retained_glyph_leaf_reuses_resident_mask_handle_and_refreshes_after_eviction(
 
     let (replaced_handle, replaced_slot) = packer.run_atlas_frame(|atlas| {
         let mask = solid_glyph_mask(6)?;
-        let AtlasPlacement::Uploaded(slot) = atlas.place(mask_key, &mask)? else {
+        let AtlasPlacement::Uploaded(slot) = atlas.place(mask_key, &mask) else {
             return Err(LeafInputTestFailure::Missing("re-uploaded glyph slot"));
         };
         let (handle, handled_slot) = atlas

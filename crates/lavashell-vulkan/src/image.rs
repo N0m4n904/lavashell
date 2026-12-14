@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::export::ExportableImage;
-use crate::image_memory::{Allocation, ImageMemory, Sharing};
+use crate::image_memory::{Allocation, AllocationCandidates, ImageMemory, Sharing};
 use crate::image_support::check_support;
-use crate::memory_type::{MemoryNeeds, find_memory_type};
+use crate::memory_type::{MemoryNeeds, allocate_from_memory_types, memory_types_for_device};
 use crate::ownership::KeepAlive;
 use crate::swapchain::SwapchainHandle;
 use crate::{Device, Error, ExtensionSet, OpaqueFdExport};
@@ -28,7 +28,7 @@ pub enum ImageFormat {
 
 pub(crate) const OPAQUE_FD_EXTENSIONS: &[&CStr] = &[ash::khr::external_memory_fd::NAME];
 
-pub(crate) struct DeviceLocal;
+struct DevicePreferred;
 
 struct Exported;
 
@@ -68,7 +68,7 @@ struct Memory {
 
 impl Image {
     pub fn new(device: &Arc<Device>, description: &ImageDescription) -> Result<Arc<Self>, Error> {
-        Self::create_described(device, description, &DeviceLocal).map(Arc::new)
+        Self::create_described(device, description, &DevicePreferred).map(Arc::new)
     }
 
     pub fn exportable(
@@ -288,19 +288,22 @@ impl Memory {
             // unsafe function.
             unsafe { device.ash().get_image_memory_requirements(image.raw) }
         };
-        let allocation = backing.allocation(device, requirements)?;
-        let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image.raw);
-        let info = vk::MemoryAllocateInfo::default()
-            .allocation_size(allocation.size)
-            .memory_type_index(allocation.memory_type)
-            .push_next(&mut dedicated);
-        let handle = backing.memory_chain(info, |info| {
-            // SAFETY: ash 0.38 offers vkAllocateMemory only as an unsafe function. The allocation is dedicated to the
-            // live image and fits the memory requirements of the image. An imported file descriptor contains an
-            // allocation of this size and type, as recorded in its `OpaqueFdExport`. Other imported memory has the size
-            // and the memory type that its `ImageMemory::allocation` returned, which the contract of that trait binds
-            // to the allocation.
-            unsafe { device.ash().allocate_memory(info, None) }.map_err(Error::AllocateMemory)
+        let candidates = backing.allocation_candidates(device, requirements)?;
+        let (allocation, handle) = allocate_image_memory(&candidates, |memory_type| {
+            let mut dedicated = vk::MemoryDedicatedAllocateInfo::default().image(image.raw);
+            let info = vk::MemoryAllocateInfo::default()
+                .allocation_size(candidates.size)
+                .memory_type_index(memory_type)
+                .push_next(&mut dedicated);
+            backing.memory_chain(info, |info| {
+                // SAFETY: ash 0.38 offers vkAllocateMemory only as an unsafe function. The allocation is
+                // dedicated to the live image and fits the memory requirements of the image. An imported file
+                // descriptor contains an allocation of this size and type, as recorded in its `OpaqueFdExport`.
+                // Other imported memory has the size and the memory type that its
+                // `ImageMemory::allocation_candidates` returned, which the contract of that trait binds to the
+                // allocation.
+                unsafe { device.ash().allocate_memory(info, None) }.map_err(Error::AllocateMemory)
+            })
         })?;
         device.count_allocated(allocation.size);
         Ok(Self {
@@ -321,8 +324,8 @@ impl Drop for Memory {
     }
 }
 
-// SAFETY: Nothing is imported or chained. The memory type is one that `requirements` allows.
-unsafe impl ImageMemory for DeviceLocal {
+// SAFETY: Nothing is imported or chained. Every returned memory type is one that `requirements` allows.
+unsafe impl ImageMemory for DevicePreferred {
     fn sharing(&self) -> Sharing {
         Sharing::Private
     }
@@ -331,15 +334,16 @@ unsafe impl ImageMemory for DeviceLocal {
         &[]
     }
 
-    fn allocation(
+    fn allocation_candidates(
         &self,
         device: &Device,
         requirements: impl FnOnce() -> vk::MemoryRequirements,
-    ) -> Result<Allocation, Error> {
+    ) -> Result<AllocationCandidates, Error> {
         let requirements = requirements();
-        Ok(Allocation {
+        let needs = MemoryNeeds::preferring_device_local(vk::MemoryPropertyFlags::empty());
+        Ok(AllocationCandidates {
             size: requirements.size,
-            memory_type: device_local(device, &requirements)?,
+            memory_types: memory_types_for_device(device, requirements.memory_type_bits, needs),
         })
     }
 
@@ -362,12 +366,12 @@ unsafe impl ImageMemory for Exported {
         OPAQUE_FD_EXTENSIONS
     }
 
-    fn allocation(
+    fn allocation_candidates(
         &self,
         device: &Device,
         requirements: impl FnOnce() -> vk::MemoryRequirements,
-    ) -> Result<Allocation, Error> {
-        DeviceLocal.allocation(device, requirements)
+    ) -> Result<AllocationCandidates, Error> {
+        DevicePreferred.allocation_candidates(device, requirements)
     }
 
     fn memory_chain(
@@ -392,18 +396,21 @@ unsafe impl ImageMemory for OpaqueFdExport {
         Exported.required_extensions()
     }
 
-    fn allocation(
+    fn allocation_candidates(
         &self,
         _device: &Device,
         requirements: impl FnOnce() -> vk::MemoryRequirements,
-    ) -> Result<Allocation, Error> {
+    ) -> Result<AllocationCandidates, Error> {
         let allocation = self.allocation();
         let requirements = requirements();
         let type_allowed = (requirements.memory_type_bits)
             .checked_shr(allocation.memory_type)
             .is_some_and(|bits| bits & 1 == 1);
         if requirements.size <= allocation.size && type_allowed {
-            Ok(allocation)
+            Ok(AllocationCandidates {
+                size: allocation.size,
+                memory_types: vec![allocation.memory_type],
+            })
         } else {
             Err(Error::ExportedMemoryMismatch)
         }
@@ -451,10 +458,29 @@ fn image_info(extent: vk::Extent2D, usage: vk::ImageUsageFlags) -> vk::ImageCrea
         .initial_layout(vk::ImageLayout::UNDEFINED)
 }
 
-fn device_local(device: &Device, requirements: &vk::MemoryRequirements) -> Result<u32, Error> {
-    let needs = MemoryNeeds {
-        required: vk::MemoryPropertyFlags::DEVICE_LOCAL,
-        preferred: vk::MemoryPropertyFlags::empty(),
-    };
-    find_memory_type(device, requirements.memory_type_bits, needs).ok_or(Error::NoMemoryType)
+fn allocate_image_memory<M>(
+    candidates: &AllocationCandidates,
+    mut allocate: impl FnMut(u32) -> Result<M, Error>,
+) -> Result<(Allocation, M), Error> {
+    let (memory_type, handle) = allocate_from_memory_types(
+        &candidates.memory_types,
+        || Error::NoMemoryType,
+        |memory_type| allocate(memory_type).map(|handle| (memory_type, handle)),
+        |failure| {
+            matches!(
+                failure,
+                Error::AllocateMemory(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+            )
+        },
+    )?;
+    Ok((
+        Allocation {
+            size: candidates.size,
+            memory_type,
+        },
+        handle,
+    ))
 }
+
+#[cfg(test)]
+mod tests;

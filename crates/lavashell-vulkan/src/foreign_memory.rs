@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::commands::FOREIGN;
-use crate::image_memory::{Allocation, ImageMemory, Sharing};
+use crate::image_memory::{AllocationCandidates, ImageMemory, Sharing};
 use crate::memory_type::{MemoryNeeds, find_memory_type};
 use crate::{Device, Error, Image, ImageFormat, ImageState, QueueFamily, ResidentImage};
 use ash::vk;
@@ -150,19 +150,20 @@ unsafe impl<M: ForeignMemory> ImageMemory for Imported<'_, M> {
         M::EXTENSIONS
     }
 
-    fn allocation(
+    fn allocation_candidates(
         &self,
         device: &Device,
         _foreign_memory_reports_its_requirements: impl FnOnce() -> vk::MemoryRequirements,
-    ) -> Result<Allocation, Error> {
+    ) -> Result<AllocationCandidates, Error> {
         let description = self.memory.description();
         let allowed_types = description.memory_type_bits;
         let needs = MemoryNeeds::preferring_device_local(vk::MemoryPropertyFlags::empty());
-        let memory_type =
-            find_memory_type(device, allowed_types, needs).ok_or(Error::NoMemoryType)?;
-        Ok(Allocation {
+        let memory_types = find_memory_type(device, allowed_types, needs)
+            .into_iter()
+            .collect();
+        Ok(AllocationCandidates {
             size: description.allocation_size,
-            memory_type,
+            memory_types,
         })
     }
 

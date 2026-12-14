@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use lavashell_draw::{AtlasFormat, DrawError, GlyphAtlasFull, ImageId, ScalarError};
+use lavashell_draw::{AtlasFormat, DrawError, ImageId, ScalarError};
 use lavashell_error_chain::erased_failure::ErasedFailure;
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use std::num::TryFromIntError;
@@ -29,8 +29,6 @@ pub enum GpuDrawError {
     },
     #[error("{value:?} is larger than the backend can count")]
     TooLarge { value: CountedValue },
-    #[error(transparent)]
-    GlyphAtlasFull(#[from] GlyphAtlasFull),
     #[error("a draw samples the {format:?} atlas page {page}, which the surface does not hold")]
     AtlasPageNotHeld { format: AtlasFormat, page: usize },
     #[error("a draw samples the image {image:?}, which the frame does not hold")]
@@ -90,7 +88,6 @@ impl NamesNextStep for GpuDrawError {
     fn next_step(&self) -> NextStep {
         match self {
             Self::Draw(failure) => failure.next_step(),
-            Self::GlyphAtlasFull(full) => full.next_step(),
             Self::BufferBeyondLimit { .. } => NextStep::ChangeTheScene,
             Self::OutOfRange { .. }
             | Self::TooLarge { .. }

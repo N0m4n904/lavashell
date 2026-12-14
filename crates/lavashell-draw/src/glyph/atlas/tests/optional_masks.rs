@@ -33,7 +33,7 @@ fn optional_r16f_masks_never_starve_r8_or_rgba8_glyph_pages() -> Result<(), Atla
     let optional_key = AtlasMaskKey::Glyph(key(face, 99, GlyphMaskKind::Grayscale)?);
     assert_eq!(atlas.try_place_optional(optional_key, &optional_mask), None);
     assert_eq!(atlas.page_count(AtlasFormat::R16F), 0);
-    let r8 = atlas.place(key(face, 1, GlyphMaskKind::Grayscale)?, &gray(8, 8)?)?;
+    let r8 = atlas.place(key(face, 1, GlyphMaskKind::Grayscale)?, &gray(8, 8)?);
     assert!(uploaded(r8).is_some());
     let subpixel = GlyphMask::new(
         0,
@@ -41,7 +41,7 @@ fn optional_r16f_masks_never_starve_r8_or_rgba8_glyph_pages() -> Result<(), Atla
         PixelExtent::new(8, 8)?,
         GlyphMaskPixels::Rgba8(vec![[255; 4]; 64]),
     )?;
-    let rgba = atlas.place(key(face, 2, GlyphMaskKind::SubpixelRgb)?, &subpixel)?;
+    let rgba = atlas.place(key(face, 2, GlyphMaskKind::SubpixelRgb)?, &subpixel);
     assert!(uploaded(rgba).is_some());
     Ok(())
 }
@@ -113,7 +113,7 @@ fn try_place_all_optional_rolls_back_only_its_own_placements() -> Result<(), Atl
     atlas.start_frame(&next_host);
 
     let earlier_key = key(face, 7, GlyphMaskKind::Grayscale)?;
-    assert!(uploaded(atlas.place(earlier_key, &gray(8, 8)?)?).is_some());
+    assert!(uploaded(atlas.place(earlier_key, &gray(8, 8)?)).is_some());
     assert_eq!(atlas.page_count(AtlasFormat::R8), 1);
 
     let (first_ramp_key, first_ramp_mask) = srgb_ramp_pair([20, 40, 80], [200, 160, 100])?;
@@ -394,5 +394,47 @@ fn try_place_optional_with_rejects_mismatched_rasterized_extent_or_format()
     ));
     assert!(!atlas.contains_mask(&second_key));
     assert_eq!(atlas.page_count(AtlasFormat::R16F), 0);
+    Ok(())
+}
+
+#[test]
+fn mandatory_glyphs_share_standard_page_with_zero_spare_memory_while_optional_declines()
+-> Result<(), AtlasTestFailure> {
+    let face = face()?;
+    let host = Device {
+        largest_image_side: 1024,
+        frames: FramesInFlight::default(),
+        spare_memory_bytes: Some(0),
+    };
+    let mut atlas = GlyphAtlas::new(&host);
+    let mask = gray(10, 10)?;
+    let optional_key = AtlasMaskKey::Glyph(key(face, 99, GlyphMaskKind::Grayscale)?);
+    assert_eq!(atlas.try_place_optional(optional_key.clone(), &mask), None);
+    assert_eq!(
+        atlas.try_reserve_optional(optional_key, AtlasFormat::R8, mask.extent()),
+        OptionalAtlasReservation::NoRoom
+    );
+    assert_eq!(atlas.page_count(AtlasFormat::R8), 0);
+
+    let first = uploaded(atlas.place(key(face, 1, GlyphMaskKind::Grayscale)?, &mask))
+        .ok_or(AtlasTestFailure::Missing("first slot"))?;
+    let second = uploaded(atlas.place(key(face, 2, GlyphMaskKind::Grayscale)?, &mask))
+        .ok_or(AtlasTestFailure::Missing("second slot"))?;
+    assert_eq!(first.page, 0);
+    assert_eq!(second.page, 0);
+    assert_eq!(first.page_side, SIDE_HOLDING_MANY_GLYPHS);
+    assert_eq!(second.page_side, SIDE_HOLDING_MANY_GLYPHS);
+    assert_eq!(atlas.page_count(AtlasFormat::R8), 1);
+
+    let mut tight_atlas = GlyphAtlas::new(&Device {
+        largest_image_side: 1024,
+        frames: FramesInFlight::default(),
+        spare_memory_bytes: Some(50),
+    });
+    let third = uploaded(tight_atlas.place(key(face, 3, GlyphMaskKind::Grayscale)?, &mask))
+        .ok_or(AtlasTestFailure::Missing("third slot"))?;
+    assert_eq!(third.page, 0);
+    assert_eq!(third.page_side, SIDE_HOLDING_MANY_GLYPHS);
+    assert_eq!(tight_atlas.spare_memory_bytes, Some(0));
     Ok(())
 }

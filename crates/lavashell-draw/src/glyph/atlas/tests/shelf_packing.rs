@@ -20,7 +20,7 @@ fn place_uploaded(
     let placement = atlas.place(
         key(face, glyph, GlyphMaskKind::Grayscale)?,
         &gray(width, height)?,
-    )?;
+    );
     uploaded(placement).ok_or(AtlasTestFailure::Missing("uploaded slot"))
 }
 
@@ -69,7 +69,7 @@ fn place_card_window(
             let placement = atlas.place(
                 key(face, spec.glyph, GlyphMaskKind::Grayscale)?,
                 &gray(spec.width, spec.height)?,
-            )?;
+            );
             match placement {
                 AtlasPlacement::Uploaded(_) => on_upload(),
                 AtlasPlacement::Resident(_) => {}

@@ -66,9 +66,9 @@ fn rollback_via_start_frame_after_eviction_and_placement_restores_slab_and_order
     );
     let half = gray(16, 8)?;
     let first_slot =
-        uploaded(atlas.place(first, &half)?).ok_or(AtlasTestFailure::Missing("first slot"))?;
+        uploaded(atlas.place(first, &half)).ok_or(AtlasTestFailure::Missing("first slot"))?;
     let second_slot =
-        uploaded(atlas.place(second, &half)?).ok_or(AtlasTestFailure::Missing("second slot"))?;
+        uploaded(atlas.place(second, &half)).ok_or(AtlasTestFailure::Missing("second slot"))?;
     atlas.commit_frame();
     assert_slab_consistent(&atlas);
 
@@ -81,8 +81,8 @@ fn rollback_via_start_frame_after_eviction_and_placement_restores_slab_and_order
 
     host.drawing(2, 2)?;
     atlas.start_frame(&host);
-    assert!(uploaded(atlas.place(third, &half)?).is_some());
-    assert!(uploaded(atlas.place(fourth, &half)?).is_some());
+    assert!(uploaded(atlas.place(third, &half)).is_some());
+    assert!(uploaded(atlas.place(fourth, &half)).is_some());
     assert!(!atlas.contains_mask(&AtlasMaskKey::Glyph(first)));
     assert!(!atlas.contains_mask(&AtlasMaskKey::Glyph(second)));
 
@@ -94,7 +94,7 @@ fn rollback_via_start_frame_after_eviction_and_placement_restores_slab_and_order
     assert!(atlas.contains_mask(&AtlasMaskKey::Glyph(second)));
 
     let fifth_slot =
-        uploaded(atlas.place(fifth, &half)?).ok_or(AtlasTestFailure::Missing("fifth slot"))?;
+        uploaded(atlas.place(fifth, &half)).ok_or(AtlasTestFailure::Missing("fifth slot"))?;
     assert_eq!(
         (fifth_slot.page, fifth_slot.left, fifth_slot.top),
         (first_slot.page, first_slot.left, first_slot.top)
@@ -119,9 +119,9 @@ fn rollback_after_evicting_and_reinserting_same_key_restores_original_slot_and_s
     );
     let half = gray(16, 8)?;
     let first_slot =
-        uploaded(atlas.place(first, &half)?).ok_or(AtlasTestFailure::Missing("first slot"))?;
+        uploaded(atlas.place(first, &half)).ok_or(AtlasTestFailure::Missing("first slot"))?;
     let second_slot =
-        uploaded(atlas.place(second, &half)?).ok_or(AtlasTestFailure::Missing("second slot"))?;
+        uploaded(atlas.place(second, &half)).ok_or(AtlasTestFailure::Missing("second slot"))?;
     atlas.commit_frame();
     assert_slab_consistent(&atlas);
 
@@ -129,12 +129,12 @@ fn rollback_after_evicting_and_reinserting_same_key_restores_original_slot_and_s
     host.drawing(1, 1)?;
     atlas.start_frame(&host);
     let third_slot =
-        uploaded(atlas.place(third, &half)?).ok_or(AtlasTestFailure::Missing("third slot"))?;
+        uploaded(atlas.place(third, &half)).ok_or(AtlasTestFailure::Missing("third slot"))?;
     assert_eq!(
         (third_slot.page, third_slot.left, third_slot.top),
         (first_slot.page, first_slot.left, first_slot.top)
     );
-    let reinserted_first = uploaded(atlas.place(first, &half)?)
+    let reinserted_first = uploaded(atlas.place(first, &half))
         .ok_or(AtlasTestFailure::Missing("reinserted first slot"))?;
     assert_eq!(
         (
@@ -172,9 +172,9 @@ fn failed_try_place_all_optional_after_eviction_restores_residents_and_recycles_
     );
     let half = gray(16, 8)?;
     let first_slot =
-        uploaded(atlas.place(first, &half)?).ok_or(AtlasTestFailure::Missing("first slot"))?;
+        uploaded(atlas.place(first, &half)).ok_or(AtlasTestFailure::Missing("first slot"))?;
     let second_slot =
-        uploaded(atlas.place(second, &half)?).ok_or(AtlasTestFailure::Missing("second slot"))?;
+        uploaded(atlas.place(second, &half)).ok_or(AtlasTestFailure::Missing("second slot"))?;
     atlas.commit_frame();
 
     host.spare_memory_bytes = Some(0);
@@ -201,7 +201,7 @@ fn failed_try_place_all_optional_after_eviction_restores_residents_and_recycles_
 
     let slab_len_after_rollback = atlas.residents.len();
     let after_slot =
-        uploaded(atlas.place(after, &half)?).ok_or(AtlasTestFailure::Missing("after slot"))?;
+        uploaded(atlas.place(after, &half)).ok_or(AtlasTestFailure::Missing("after slot"))?;
     assert_eq!(
         (after_slot.page, after_slot.left, after_slot.top),
         (first_slot.page, first_slot.left, first_slot.top)
@@ -220,8 +220,8 @@ fn repeated_eviction_and_commit_cycles_recycle_slab_indices_without_unbounded_gr
     let mut host = device(16, 1);
     let mut atlas = GlyphAtlas::new(&host);
     let half = gray(16, 8)?;
-    assert!(uploaded(atlas.place(key(face, 0, GlyphMaskKind::Grayscale)?, &half)?).is_some());
-    assert!(uploaded(atlas.place(key(face, 1, GlyphMaskKind::Grayscale)?, &half)?).is_some());
+    assert!(uploaded(atlas.place(key(face, 0, GlyphMaskKind::Grayscale)?, &half)).is_some());
+    assert!(uploaded(atlas.place(key(face, 1, GlyphMaskKind::Grayscale)?, &half)).is_some());
     atlas.commit_frame();
     assert_slab_consistent(&atlas);
 
@@ -230,8 +230,7 @@ fn repeated_eviction_and_commit_cycles_recycle_slab_indices_without_unbounded_gr
         host.drawing(u64::from(frame), u64::from(frame))?;
         atlas.start_frame(&host);
         assert!(
-            uploaded(atlas.place(key(face, frame + 1, GlyphMaskKind::Grayscale)?, &half)?)
-                .is_some()
+            uploaded(atlas.place(key(face, frame + 1, GlyphMaskKind::Grayscale)?, &half)).is_some()
         );
         atlas.commit_frame();
         assert_slab_consistent(&atlas);
@@ -258,16 +257,16 @@ fn sequential_try_place_all_optional_merges_and_rolls_back_with_outer_frame()
     );
     let half = gray(16, 8)?;
     let first_slot =
-        uploaded(atlas.place(first, &half)?).ok_or(AtlasTestFailure::Missing("first slot"))?;
+        uploaded(atlas.place(first, &half)).ok_or(AtlasTestFailure::Missing("first slot"))?;
     let second_slot =
-        uploaded(atlas.place(second, &half)?).ok_or(AtlasTestFailure::Missing("second slot"))?;
+        uploaded(atlas.place(second, &half)).ok_or(AtlasTestFailure::Missing("second slot"))?;
     atlas.commit_frame();
 
     host.spare_memory_bytes = Some(0);
     host.drawing(1, 1)?;
     atlas.start_frame(&host);
     let third_slot =
-        uploaded(atlas.place(third, &half)?).ok_or(AtlasTestFailure::Missing("third slot"))?;
+        uploaded(atlas.place(third, &half)).ok_or(AtlasTestFailure::Missing("third slot"))?;
     assert_eq!(
         (third_slot.page, third_slot.left, third_slot.top),
         (first_slot.page, first_slot.left, first_slot.top)
@@ -316,10 +315,10 @@ fn drop_pages_outside_the_working_set_trims_trailing_slab_holes() -> Result<(), 
     );
     let full = gray(16, 16)?;
     let first_slot =
-        uploaded(atlas.place(first, &full)?).ok_or(AtlasTestFailure::Missing("first slot"))?;
+        uploaded(atlas.place(first, &full)).ok_or(AtlasTestFailure::Missing("first slot"))?;
     let middle_slot =
-        uploaded(atlas.place(middle, &full)?).ok_or(AtlasTestFailure::Missing("middle slot"))?;
-    assert!(uploaded(atlas.place(last, &full)?).is_some());
+        uploaded(atlas.place(middle, &full)).ok_or(AtlasTestFailure::Missing("middle slot"))?;
+    assert!(uploaded(atlas.place(last, &full)).is_some());
     atlas.commit_frame();
     assert_slab_consistent(&atlas);
     assert_eq!(atlas.residents.len(), 3);
@@ -335,7 +334,7 @@ fn drop_pages_outside_the_working_set_trims_trailing_slab_holes() -> Result<(), 
 
     host.drawing(2, 2)?;
     atlas.start_frame(&host);
-    assert!(uploaded(atlas.place(first, &full)?).is_some());
+    assert!(uploaded(atlas.place(first, &full)).is_some());
     atlas.commit_frame();
     assert_slab_consistent(&atlas);
     assert_eq!(atlas.residents.len(), 1);
@@ -361,11 +360,11 @@ fn retire_format_for_consolidation_frees_and_trims_retired_residents()
         GlyphMaskPixels::Rgba8(vec![[255; 4]; 16 * 16]),
     )?;
     let rgba_key = key(face, 100, GlyphMaskKind::SubpixelRgb)?;
-    let rgba_slot = uploaded(atlas.place(rgba_key, &rgba_mask)?)
+    let rgba_slot = uploaded(atlas.place(rgba_key, &rgba_mask))
         .ok_or(AtlasTestFailure::Missing("rgba slot"))?;
     for glyph in 0..12_u32 {
         assert!(
-            uploaded(atlas.place(key(face, glyph, GlyphMaskKind::Grayscale)?, &r8_mask)?).is_some()
+            uploaded(atlas.place(key(face, glyph, GlyphMaskKind::Grayscale)?, &r8_mask)).is_some()
         );
     }
     atlas.commit_frame();
@@ -397,9 +396,9 @@ fn idle_cell_lazy_refresh_then_start_frame_rollback_restores_slab_and_order()
     );
     let half = gray(16, 8)?;
     let older_slot =
-        uploaded(atlas.place(older, &half)?).ok_or(AtlasTestFailure::Missing("older slot"))?;
+        uploaded(atlas.place(older, &half)).ok_or(AtlasTestFailure::Missing("older slot"))?;
     let newer_slot =
-        uploaded(atlas.place(newer, &half)?).ok_or(AtlasTestFailure::Missing("newer slot"))?;
+        uploaded(atlas.place(newer, &half)).ok_or(AtlasTestFailure::Missing("newer slot"))?;
     atlas.commit_frame();
 
     host.spare_memory_bytes = Some(0);
@@ -412,8 +411,8 @@ fn idle_cell_lazy_refresh_then_start_frame_rollback_restores_slab_and_order()
     host.drawing(2, 2)?;
     atlas.start_frame(&host);
     assert_eq!(atlas.resident(&older), Some(older_slot));
-    let evicting_slot = uploaded(atlas.place(evicting, &half)?)
-        .ok_or(AtlasTestFailure::Missing("evicting slot"))?;
+    let evicting_slot =
+        uploaded(atlas.place(evicting, &half)).ok_or(AtlasTestFailure::Missing("evicting slot"))?;
     assert_eq!(
         (evicting_slot.page, evicting_slot.left, evicting_slot.top),
         (newer_slot.page, newer_slot.left, newer_slot.top)
@@ -426,7 +425,7 @@ fn idle_cell_lazy_refresh_then_start_frame_rollback_restores_slab_and_order()
     assert!(!atlas.contains_mask(&AtlasMaskKey::Glyph(evicting)));
 
     let retry_slot =
-        uploaded(atlas.place(retry, &half)?).ok_or(AtlasTestFailure::Missing("retry slot"))?;
+        uploaded(atlas.place(retry, &half)).ok_or(AtlasTestFailure::Missing("retry slot"))?;
     assert_eq!(
         (retry_slot.page, retry_slot.left, retry_slot.top),
         (older_slot.page, older_slot.left, older_slot.top)

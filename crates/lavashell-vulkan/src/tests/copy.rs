@@ -256,11 +256,11 @@ fn a_buffer_copy_reads_what_an_earlier_copy_wrote_into_its_source() -> Result<()
 }
 
 #[test]
-fn bytes_copied_through_a_device_local_buffer_read_back_unchanged() -> Result<(), TestError> {
+fn bytes_copied_through_a_gpu_only_buffer_read_back_unchanged() -> Result<(), TestError> {
     let device = device()?;
     let (upload, readback) = (transfer_buffer(&device)?, transfer_buffer(&device)?);
     let uses = BufferUses::new([BufferUse::TransferSource, BufferUse::TransferDestination]);
-    let resident = host_buffer(&device, 16, uses, BufferMemoryKind::DeviceLocal)?;
+    let resident = host_buffer(&device, 16, uses, BufferMemoryKind::GpuOnly)?;
     let bytes = (1..=16).collect::<Vec<u8>>();
     upload.write(0, &bytes)?;
     readback.write(0, &[0; 16])?;

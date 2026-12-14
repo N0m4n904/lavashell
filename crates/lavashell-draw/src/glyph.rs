@@ -19,8 +19,8 @@ mod path_raster;
 mod ramp_mask;
 
 pub use atlas::{
-    AtlasFormat, AtlasPlacement, AtlasSlot, GlyphAtlas, GlyphAtlasFull, GlyphAtlasHost,
-    OptionalAtlasPlacement, OptionalAtlasReservation, ResidentHandle,
+    AtlasFormat, AtlasPlacement, AtlasSlot, GlyphAtlas, GlyphAtlasHost, OptionalAtlasPlacement,
+    OptionalAtlasReservation, ResidentHandle,
 };
 pub use drawing::GlyphDrawing;
 pub use mask_keys::{

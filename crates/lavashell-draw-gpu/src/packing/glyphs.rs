@@ -113,7 +113,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             let Some(mask) = rasterized else {
                 return Ok(());
             };
-            match self.atlas.place(key, &mask).map_err(GpuDrawError::from)? {
+            match self.atlas.place(key, &mask) {
                 AtlasPlacement::Uploaded(slot) => {
                     self.stage_mask(slot, &mask)?;
                     slot

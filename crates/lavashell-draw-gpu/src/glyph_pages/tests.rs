@@ -2,9 +2,9 @@
 use super::{AtlasPage, GlyphPages};
 use crate::error::GpuDrawError;
 use lavashell_draw::{
-    AtlasFormat, AtlasPlacement, AtlasSlot, DrawError, FramesInFlight, GlyphAtlas, GlyphAtlasFull,
-    GlyphAtlasHost, GlyphFaceId, GlyphMask, GlyphMaskKey, GlyphMaskKind, GlyphMaskPixels,
-    PixelExtent, PositiveScalar, SubpixelOrigin,
+    AtlasFormat, AtlasPlacement, AtlasSlot, DrawError, FramesInFlight, GlyphAtlas, GlyphAtlasHost,
+    GlyphFaceId, GlyphMask, GlyphMaskKey, GlyphMaskKind, GlyphMaskPixels, PixelExtent,
+    PositiveScalar, SubpixelOrigin,
 };
 
 const LARGEST_PAGE_SIDE: u32 = 256;
@@ -15,8 +15,6 @@ enum PageTestFailure {
     Draw(#[from] DrawError),
     #[error(transparent)]
     Gpu(#[from] GpuDrawError),
-    #[error(transparent)]
-    Full(#[from] GlyphAtlasFull),
     #[error("every glyph face id is used")]
     FaceIdsUsedUp,
     #[error("the atlas placed no new mask")]
@@ -58,7 +56,7 @@ fn place_gray_mask(atlas: &mut GlyphAtlas) -> Result<AtlasSlot, PageTestFailure>
         extent,
         GlyphMaskPixels::R8(vec![255; extent.pixel_count()]),
     )?;
-    match atlas.place(key, &mask)? {
+    match atlas.place(key, &mask) {
         AtlasPlacement::Uploaded(slot) => Ok(slot),
         AtlasPlacement::Resident(_) | AtlasPlacement::LargerThanAPage => {
             Err(PageTestFailure::NotUploaded)

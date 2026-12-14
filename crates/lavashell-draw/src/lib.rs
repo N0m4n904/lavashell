@@ -73,12 +73,12 @@ pub use geometry::{
     pixel_at_or_below,
 };
 pub use glyph::{
-    AtlasFormat, AtlasMaskKey, AtlasPlacement, AtlasSlot, GlyphAtlas, GlyphAtlasFull,
-    GlyphAtlasHost, GlyphDrawing, GlyphFaceId, GlyphMask, GlyphMaskKey, GlyphMaskKind,
-    GlyphMaskPixels, GlyphMasks, GlyphPositioning, GlyphRun, GlyphsShape, MaskPrecision,
-    OptionalAtlasPlacement, OptionalAtlasReservation, PathMaskKey, PathMaskMode, PathMaskSpec,
-    PositionedGlyph, RAMP_SAMPLES, RampEncoding, RampMaskKey, RampMaskSpec, ResidentHandle,
-    RunGlyph, ShadowMaskKey, ShadowMaskPlan, SubpixelOrigin,
+    AtlasFormat, AtlasMaskKey, AtlasPlacement, AtlasSlot, GlyphAtlas, GlyphAtlasHost, GlyphDrawing,
+    GlyphFaceId, GlyphMask, GlyphMaskKey, GlyphMaskKind, GlyphMaskPixels, GlyphMasks,
+    GlyphPositioning, GlyphRun, GlyphsShape, MaskPrecision, OptionalAtlasPlacement,
+    OptionalAtlasReservation, PathMaskKey, PathMaskMode, PathMaskSpec, PositionedGlyph,
+    RAMP_SAMPLES, RampEncoding, RampMaskKey, RampMaskSpec, ResidentHandle, RunGlyph, ShadowMaskKey,
+    ShadowMaskPlan, SubpixelOrigin,
 };
 pub use gradient::{
     GradientExtend, GradientKind, GradientSpec, GradientStop, GradientStops, SweepDirection,

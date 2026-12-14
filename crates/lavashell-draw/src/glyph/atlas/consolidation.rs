@@ -16,12 +16,16 @@ pub(super) struct ConsolidationCheck {
     pub(super) checked_at_submitted: Option<u64>,
     pub(super) working_set_count: usize,
     pub(super) uniform_last_used: bool,
+    pub(super) no_in_flight_reads: bool,
 }
 
 enum ConsolidationOutcome {
     SingleOrEmpty,
     Keep(ConsolidationCheck),
-    Retire(u32),
+    Retire {
+        target_side: u32,
+        reclaimable_bytes: u64,
+    },
 }
 
 fn spare_increased(previous: Option<u64>, current: Option<u64>) -> bool {
@@ -67,6 +71,11 @@ impl GlyphAtlas {
         (rooms, uniform_last_used)
     }
 
+    fn no_in_flight_reads(&self) -> bool {
+        self.last_submitted
+            .is_none_or(|submitted| !self.frames.may_still_read(submitted))
+    }
+
     fn can_skip_consolidation_check(
         &mut self,
         format: AtlasFormat,
@@ -75,6 +84,7 @@ impl GlyphAtlas {
         let generation = self.format_generation.get(&format).copied().unwrap_or(0);
         let first_unfinished = self.frames.first_unfinished();
         let last_submitted = self.last_submitted;
+        let no_in_flight_reads = self.no_in_flight_reads();
         let touches = self
             .last_frame_touches
             .get(&format)
@@ -85,6 +95,7 @@ impl GlyphAtlas {
         };
         if check.generation != generation
             || spare_increased(check.spare_memory_bytes, remaining_spare)
+            || (no_in_flight_reads && !check.no_in_flight_reads)
         {
             return false;
         }
@@ -116,9 +127,17 @@ impl GlyphAtlas {
                 ConsolidationOutcome::Keep(check) => {
                     self.consolidation_checks.extend([(format, check)]);
                 }
-                ConsolidationOutcome::Retire(target_side) => {
+                ConsolidationOutcome::Retire {
+                    target_side,
+                    reclaimable_bytes,
+                } => {
                     if let Some(spare) = &mut remaining_spare {
-                        *spare -= page_bytes(target_side, format);
+                        *spare = spare
+                            .saturating_add(reclaimable_bytes)
+                            .saturating_sub(page_bytes(target_side, format));
+                    }
+                    if let Some(spare) = &mut self.spare_memory_bytes {
+                        *spare = spare.saturating_add(reclaimable_bytes);
                     }
                     self.retire_format_for_consolidation(format, target_side);
                 }
@@ -136,13 +155,21 @@ impl GlyphAtlas {
         };
         let mut live_pages = 0_usize;
         let mut min_page_side = u32::MAX;
+        let mut current_pages_bytes = 0_u64;
         for page in pages.pages.iter().flatten() {
             live_pages += 1;
             min_page_side = min_page_side.min(page.side);
+            current_pages_bytes = current_pages_bytes.saturating_add(page_bytes(page.side, format));
         }
         if live_pages <= 1 {
             return ConsolidationOutcome::SingleOrEmpty;
         }
+        let no_in_flight_reads = self.no_in_flight_reads();
+        let reclaimable_bytes = if no_in_flight_reads {
+            current_pages_bytes
+        } else {
+            0
+        };
         let (rooms, uniform_last_used) = self.working_set_rooms(format);
         let check = ConsolidationCheck {
             generation: self.format_generation.get(&format).copied().unwrap_or(0),
@@ -151,9 +178,19 @@ impl GlyphAtlas {
             checked_at_submitted: self.last_submitted,
             working_set_count: rooms.len(),
             uniform_last_used,
+            no_in_flight_reads,
         };
-        match self.consolidation_target_side(format, min_page_side, &rooms, remaining_spare) {
-            Some(target_side) => ConsolidationOutcome::Retire(target_side),
+        match self.consolidation_target_side(
+            format,
+            min_page_side,
+            &rooms,
+            remaining_spare,
+            reclaimable_bytes,
+        ) {
+            Some(target_side) => ConsolidationOutcome::Retire {
+                target_side,
+                reclaimable_bytes,
+            },
             None => ConsolidationOutcome::Keep(check),
         }
     }
@@ -164,6 +201,7 @@ impl GlyphAtlas {
         min_page_side: u32,
         rooms: &[[u32; 2]],
         remaining_spare: Option<u64>,
+        reclaimable_bytes: u64,
     ) -> Option<u32> {
         if rooms.is_empty() {
             return None;
@@ -180,13 +218,15 @@ impl GlyphAtlas {
             Some(previous) => start_side.max(previous.checked_mul(2)?),
             None => start_side,
         };
-        let budget = match remaining_spare {
-            Some(spare) => Some(self.consolidation_budget(format, spare)?),
-            None => None,
-        };
         let mut candidate = min_candidate;
         while candidate <= self.largest_page_side {
-            if budget.is_some_and(|limit| page_bytes(candidate, format) > limit) {
+            let extra_needed = page_bytes(candidate, format).saturating_sub(reclaimable_bytes);
+            if extra_needed > 0
+                && remaining_spare.is_some_and(|spare| {
+                    self.consolidation_budget(format, spare)
+                        .is_none_or(|limit| extra_needed > limit)
+                })
+            {
                 return None;
             }
             if fits_on_one_page(candidate, rooms) {

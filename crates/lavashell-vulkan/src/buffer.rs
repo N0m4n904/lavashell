@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::Device;
 use crate::error::next_step_after;
-use crate::memory_type::{MemoryNeeds, find_memory_type};
+use crate::memory_type::{MemoryNeeds, allocate_from_memory_types, memory_types_for_device};
 use ash::vk;
 use lavashell_actor::lock_ignoring_poison;
 use lavashell_enum_values::FlagSet;
@@ -17,7 +17,7 @@ enum_with_values! {
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     pub enum BufferMemoryKind {
         HostUpload,
-        DeviceLocal,
+        GpuOnly,
     }
 
     pub(crate) const ALL;
@@ -56,8 +56,8 @@ pub enum BufferError {
     },
     #[error("the host cannot access the buffer while a pending submission uses it")]
     InUse,
-    #[error("the host cannot access a buffer in device-local memory")]
-    DeviceLocal,
+    #[error("the host cannot access a GPU-only buffer")]
+    GpuOnly,
     #[error("the operation needs a buffer with {required:?}, but the buffer has {uses:?}")]
     Use {
         required: BufferUse,
@@ -216,28 +216,18 @@ impl BufferMemoryKind {
     const fn is_host_mapped(self) -> bool {
         match self {
             Self::HostUpload => true,
-            Self::DeviceLocal => false,
+            Self::GpuOnly => false,
         }
     }
 
-    fn memory_type(self, device: &Device, allowed_types: u32) -> Option<u32> {
+    fn memory_needs(self) -> MemoryNeeds {
         let host = vk::MemoryPropertyFlags::HOST_VISIBLE | vk::MemoryPropertyFlags::HOST_COHERENT;
-        let find = |required, preferred| {
-            find_memory_type(
-                device,
-                allowed_types,
-                MemoryNeeds {
-                    required,
-                    preferred,
-                },
-            )
-        };
         match self {
-            Self::HostUpload => find(host, vk::MemoryPropertyFlags::empty()),
-            Self::DeviceLocal => find(
-                vk::MemoryPropertyFlags::DEVICE_LOCAL,
-                vk::MemoryPropertyFlags::empty(),
-            ),
+            Self::HostUpload => MemoryNeeds {
+                required: host,
+                preferred: vk::MemoryPropertyFlags::empty(),
+            },
+            Self::GpuOnly => MemoryNeeds::preferring_device_local(vk::MemoryPropertyFlags::empty()),
         }
     }
 }
@@ -254,7 +244,7 @@ impl NamesNextStep for BufferError {
             | Self::MappedLength(_)
             | Self::Range { .. }
             | Self::InUse
-            | Self::DeviceLocal
+            | Self::GpuOnly
             | Self::Use { .. } => NextStep::ReportTheFailure,
         }
     }
@@ -266,15 +256,16 @@ impl BufferMemory {
         // SAFETY: ash 0.38 offers vkGetBufferMemoryRequirements only as an unsafe function. The buffer belongs to the
         // device.
         let requirements = unsafe { device.ash().get_buffer_memory_requirements(buffer.raw) };
-        let memory_type = (kind.memory_type(device, requirements.memory_type_bits))
-            .ok_or(BufferError::MemoryType(kind))?;
-        let info = vk::MemoryAllocateInfo::default()
-            .allocation_size(requirements.size)
-            .memory_type_index(memory_type);
-        // SAFETY: ash 0.38 offers vkAllocateMemory only as an unsafe function. The device exists as long as its `Arc`.
-        // The memory type is one that the requirements of the buffer allow, and the size is the one they name.
-        let raw =
-            unsafe { device.ash().allocate_memory(&info, None) }.map_err(BufferError::Allocate)?;
+        let candidates =
+            memory_types_for_device(device, requirements.memory_type_bits, kind.memory_needs());
+        let raw = allocate_buffer_memory(&candidates, kind, |memory_type| {
+            let info = vk::MemoryAllocateInfo::default()
+                .allocation_size(requirements.size)
+                .memory_type_index(memory_type);
+            // SAFETY: ash 0.38 offers vkAllocateMemory only as an unsafe function. The device exists as long as its `Arc`.
+            // The memory type is one that the requirements of the buffer allow, and the size is the one they name.
+            unsafe { device.ash().allocate_memory(&info, None) }.map_err(BufferError::Allocate)
+        })?;
         device.count_allocated(requirements.size);
         Ok(Self {
             device: device.clone(),
@@ -299,7 +290,7 @@ impl BufferMemory {
 impl Mapping {
     fn range(&self, offset: usize, length: usize) -> Result<*mut u8, BufferError> {
         (self.host.as_ref())
-            .ok_or(BufferError::DeviceLocal)?
+            .ok_or(BufferError::GpuOnly)?
             .range(offset, length)
     }
 }
@@ -337,5 +328,62 @@ impl Drop for BufferMemory {
         // memory unmaps it, and the mapping is dropped with the buffer.
         unsafe { self.device.ash().free_memory(self.raw, None) };
         self.device.count_freed(self.size);
+    }
+}
+
+fn allocate_buffer_memory<M>(
+    candidates: &[u32],
+    kind: BufferMemoryKind,
+    allocate: impl FnMut(u32) -> Result<M, BufferError>,
+) -> Result<M, BufferError> {
+    allocate_from_memory_types(
+        candidates,
+        || BufferError::MemoryType(kind),
+        allocate,
+        |failure| {
+            matches!(
+                failure,
+                BufferError::Allocate(vk::Result::ERROR_OUT_OF_DEVICE_MEMORY)
+            )
+        },
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn allocate_buffer_memory_falls_back_only_on_out_of_device_memory() {
+        let mut tried = Vec::new();
+        let fallback = allocate_buffer_memory(&[1, 3], BufferMemoryKind::GpuOnly, |memory_type| {
+            tried.push(memory_type);
+            if memory_type == 1 {
+                Err(BufferError::Allocate(
+                    vk::Result::ERROR_OUT_OF_DEVICE_MEMORY,
+                ))
+            } else {
+                Ok(memory_type)
+            }
+        });
+        assert_eq!(tried, vec![1, 3]);
+        assert!(matches!(fallback, Ok(3)));
+
+        let mut stopped = Vec::new();
+        let host_oom = allocate_buffer_memory(&[1, 3], BufferMemoryKind::GpuOnly, |memory_type| {
+            stopped.push(memory_type);
+            Err::<u32, BufferError>(BufferError::Allocate(vk::Result::ERROR_OUT_OF_HOST_MEMORY))
+        });
+        assert_eq!(stopped, vec![1]);
+        assert!(matches!(
+            host_oom,
+            Err(BufferError::Allocate(vk::Result::ERROR_OUT_OF_HOST_MEMORY))
+        ));
+
+        let missing = allocate_buffer_memory(&[], BufferMemoryKind::GpuOnly, Ok);
+        assert!(matches!(
+            missing,
+            Err(BufferError::MemoryType(BufferMemoryKind::GpuOnly))
+        ));
     }
 }

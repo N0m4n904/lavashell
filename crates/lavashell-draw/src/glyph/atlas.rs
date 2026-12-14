@@ -3,7 +3,6 @@ use super::{AtlasMaskKey, GlyphMask, GlyphMaskKey, GlyphMaskPixels};
 use crate::fast_hash::FastHashBuilder;
 use crate::{FramesInFlight, PixelExtent};
 use lavashell_enum_values::enum_with_values;
-use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use std::collections::{BTreeMap, HashMap};
 use unsubmitted::UnsubmittedChanges;
 
@@ -66,19 +65,6 @@ pub trait GlyphAtlasHost {
     fn spare_memory_bytes(&self) -> Option<u64>;
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
-#[error(
-    "the {masks_in_frame} glyph masks of one frame fill all {pages} atlas pages of the surface, \
-     and the device has {spare_memory_bytes} bytes spare for another page of {page_bytes}"
-)]
-pub struct GlyphAtlasFull {
-    pub format: AtlasFormat,
-    pub pages: usize,
-    pub masks_in_frame: usize,
-    pub page_bytes: u64,
-    pub spare_memory_bytes: u64,
-}
-
 #[derive(Debug)]
 pub struct GlyphAtlas {
     largest_page_side: u32,
@@ -119,12 +105,6 @@ impl AtlasFormat {
             Self::R16F => 2,
             Self::Rgba16F => 8,
         }
-    }
-}
-
-impl NamesNextStep for GlyphAtlasFull {
-    fn next_step(&self) -> NextStep {
-        NextStep::ChangeTheScene
     }
 }
 
@@ -211,38 +191,24 @@ impl GlyphAtlas {
         self.resident_mask(&AtlasMaskKey::Glyph(*key))
     }
 
-    pub fn place(
-        &mut self,
-        key: GlyphMaskKey,
-        mask: &GlyphMask,
-    ) -> Result<AtlasPlacement, GlyphAtlasFull> {
+    pub fn place(&mut self, key: GlyphMaskKey, mask: &GlyphMask) -> AtlasPlacement {
         let key = AtlasMaskKey::Glyph(key);
         if let Some(slot) = self.resident_mask(&key) {
-            return Ok(AtlasPlacement::Resident(slot));
+            return AtlasPlacement::Resident(slot);
         }
         let (width, height) = (mask.extent().width(), mask.extent().height());
         if width > self.largest_page_side || height > self.largest_page_side {
-            return Ok(AtlasPlacement::LargerThanAPage);
+            return AtlasPlacement::LargerThanAPage;
         }
         let format = AtlasFormat::of(mask.pixels());
         self.keep_pages_before_change(format);
         let cell = if let Some(cell) = self.existing_or_idle_cell(format, width, height) {
             cell
         } else {
-            let side = self
-                .new_page_side_within(format, width, height, self.spare_memory_bytes)
-                .ok_or_else(|| {
-                    self.full(
-                        format,
-                        width.max(height),
-                        self.spare_memory_bytes.unwrap_or(0),
-                    )
-                })?;
+            let side = self.mandatory_page_side(format, width, height);
             self.allocate_new_page(format, side, width, height)
         };
-        Ok(AtlasPlacement::Uploaded(
-            self.record_placement(key, format, cell, mask),
-        ))
+        AtlasPlacement::Uploaded(self.record_placement(key, format, cell, mask))
     }
 
     fn existing_or_idle_cell(
@@ -264,7 +230,7 @@ impl GlyphAtlas {
         height: u32,
     ) -> Cell {
         if let Some(spare_memory_bytes) = &mut self.spare_memory_bytes {
-            *spare_memory_bytes -= page_bytes(side, format);
+            *spare_memory_bytes = spare_memory_bytes.saturating_sub(page_bytes(side, format));
         }
         self.mark_format_changed(format);
         self.pages
@@ -339,23 +305,6 @@ impl GlyphAtlas {
         self.slots.extend([(key, resident_index)]);
         self.mark_format_changed(format);
         slot
-    }
-
-    fn full(
-        &self,
-        format: AtlasFormat,
-        smallest_page_side: u32,
-        spare_memory_bytes: u64,
-    ) -> GlyphAtlasFull {
-        GlyphAtlasFull {
-            format,
-            pages: self.page_count(format),
-            masks_in_frame: (self.residents.iter().flatten())
-                .filter(|entry| entry.mask.last_used == self.frames.drawing())
-                .count(),
-            page_bytes: page_bytes(smallest_page_side, format),
-            spare_memory_bytes,
-        }
     }
 }
 

@@ -9,6 +9,12 @@ pub(crate) struct Allocation {
     pub memory_type: u32,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct AllocationCandidates {
+    pub size: vk::DeviceSize,
+    pub memory_types: Vec<u32>,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Sharing {
     Private,
@@ -35,12 +41,13 @@ impl Sharing {
 
 /// # Safety
 /// For [`Sharing::Import`], the structure chained by `memory_chain` imports one live allocation of that handle type.
-/// `allocation` returns the size of that allocation and a memory type that the driver reports for it. For an image in
-/// an external format, `image_chain` chains the external format that the driver reports for the allocation. When
-/// `tiling` returns a tiling other than `vk::ImageTiling::OPTIMAL`, the implementer has verified format, extent,
-/// usage, tiling and handle-type support on the physical device, and `image_chain` chains every tiling structure the
-/// specification requires (for `vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT`, a modifier list or explicit modifier
-/// layout). Every chained structure lives through the call that receives the chain.
+/// `allocation_candidates` returns the size of that allocation and the single memory type that the driver reports for
+/// it. For non-import backings, every memory type in `allocation_candidates` is allowed by the image's requirements.
+/// For an image in an external format, `image_chain` chains the external format that the driver reports for the
+/// allocation. When `tiling` returns a tiling other than `vk::ImageTiling::OPTIMAL`, the implementer has verified
+/// format, extent, usage, tiling and handle-type support on the physical device, and `image_chain` chains every tiling
+/// structure the specification requires (for `vk::ImageTiling::DRM_FORMAT_MODIFIER_EXT`, a modifier list or explicit
+/// modifier layout). Every chained structure lives through the call that receives the chain.
 pub(crate) unsafe trait ImageMemory {
     fn sharing(&self) -> Sharing;
 
@@ -50,11 +57,11 @@ pub(crate) unsafe trait ImageMemory {
 
     fn required_extensions(&self) -> &'static [&'static CStr];
 
-    fn allocation(
+    fn allocation_candidates(
         &self,
         device: &Device,
         requirements: impl FnOnce() -> vk::MemoryRequirements,
-    ) -> Result<Allocation, Error>;
+    ) -> Result<AllocationCandidates, Error>;
 
     fn memory_chain(
         &self,
