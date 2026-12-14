@@ -13,7 +13,7 @@ use lavashell_draw::{
 use lavashell_ids::SurfaceKey;
 use lavashell_platform::{FrameOutcome, SurfaceAlpha};
 use lavashell_test_vulkan::HeadlessWindow;
-use lavashell_vulkan::{Fit, Presented, RenderTarget};
+use lavashell_vulkan::{Fit, Presented, QueuedTarget};
 use std::sync::Arc;
 
 const SURFACE: PixelSize = PixelSize {
@@ -69,7 +69,7 @@ fn drawn_frames_pipeline_without_waiting_on_the_first_frame() -> Result<(), Test
     let first = draw_empty_frame(&mut gpu, &mut target, backend.as_mut())?;
     assert_eq!(first, FrameOutcome::Shown);
     assert_eq!(frames_in_flight(&target), 1);
-    assert!(!gpu.device().is_lost());
+    assert!(!gpu.is_lost());
     Ok(())
 }
 
@@ -88,10 +88,10 @@ fn checking_for_a_frame_slot_drains_completed_frames_without_blocking() -> Resul
         .ok_or(TestError::Missing("active swapchain"))?;
     assert_eq!(chain.frames.len(), 1);
     if let Some(oldest) = chain.frames.front() {
-        oldest.wait()?;
+        gpu.queue_mut().wait_for_submission(oldest)?;
     }
     assert_eq!(
-        chain.frame_slot(backend.max_frames_in_flight())?,
+        chain.frame_slot(gpu.queue_mut(), backend.max_frames_in_flight())?,
         FrameSlot::Ready
     );
     assert!(chain.frames.is_empty());
@@ -115,7 +115,7 @@ fn a_frame_that_fails_before_submission_leaves_no_frame_in_flight() -> Result<()
         Err(Error::DrawFrame(DrawError::TransformOverflow))
     ));
     assert_eq!(frames_in_flight(&target), 0);
-    assert!(!gpu.device().is_lost());
+    assert!(!gpu.is_lost());
     let next = draw_empty_frame(&mut gpu, &mut target, backend.as_mut())?;
     assert_eq!(next, FrameOutcome::Shown);
     assert_eq!(frames_in_flight(&target), 1);
@@ -226,14 +226,14 @@ fn a_swapchain_replaced_before_presenting_is_not_retained() -> Result<(), TestEr
 
 struct UnsupportedSurfaceBackend(Box<PresentingBackend>);
 
-impl CanvasBackend<RenderTarget> for UnsupportedSurfaceBackend {
+impl CanvasBackend<QueuedTarget<'_>> for UnsupportedSurfaceBackend {
     fn pass_timing(&self) -> Result<(), UntimedPasses> {
         self.0.pass_timing()
     }
 
     fn execute_plan(
         &mut self,
-        target: &mut RenderTarget,
+        target: &mut QueuedTarget<'_>,
         plan: &ExecutionPlan,
     ) -> Result<CompletedFrame, DrawError> {
         self.0.execute_plan(target, plan)
@@ -244,7 +244,7 @@ impl CanvasBackend<RenderTarget> for UnsupportedSurfaceBackend {
     }
 }
 
-impl SurfaceBackend<RenderTarget, vk::SurfaceFormatKHR> for UnsupportedSurfaceBackend {
+impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR> for UnsupportedSurfaceBackend {
     fn surface_encoding(&self, _: vk::SurfaceFormatKHR) -> Option<OutputColorSpace> {
         None
     }
@@ -268,7 +268,7 @@ fn replace_with_unpresented_chain(
         .drawn_key()
         .cloned()
         .ok_or(TestError::Missing("presented swapchain key"))?;
-    let replacement = target.current_chain(backend, resized)?;
+    let replacement = target.current_chain(gpu.queue_mut(), backend, resized)?;
     target.chain = Some(replacement);
     assert_eq!(
         target.retired.as_ref().map(|chain| chain.key.clone()),
@@ -333,9 +333,10 @@ fn an_out_of_date_present_keeps_the_retired_swapchain_alive() -> Result<(), Test
         .chain
         .take()
         .ok_or(TestError::Missing("replacement swapchain"))?;
-    let completion = Arc::new(gpu.device().signal()?);
+    let completion = Arc::new(gpu.queue_mut().signal()?);
     let outcome = target.complete_present(
         &mut chain,
+        gpu.queue_mut(),
         Ok((Presented::OutOfDate, completion)),
         Fit::Optimal,
         None,
@@ -376,6 +377,7 @@ fn a_present_error_keeps_the_retired_swapchain_alive() -> Result<(), TestError> 
         .ok_or(TestError::Missing("replacement swapchain"))?;
     let failed = target.complete_present(
         &mut chain,
+        gpu.queue_mut(),
         Err(lavashell_vulkan::Error::Present(
             vk::Result::ERROR_SURFACE_LOST_KHR,
         )),

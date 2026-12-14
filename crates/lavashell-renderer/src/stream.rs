@@ -81,8 +81,6 @@ pub trait Completions {
     type Completion;
     type Error: std::error::Error + MultipleFailures + 'static;
 
-    fn completion(&self) -> Result<Self::Completion, Self::Error>;
-
     fn status(&self, completion: &Self::Completion) -> Result<CompletionStatus, Self::Error>;
 }
 
@@ -119,7 +117,9 @@ pub trait ImportHandBack: FrameImporter {
         imports: &[Rc<Self::Import>],
     ) -> Result<Option<<Self::Frame as ProducedFrame>::ReleaseFence>, Self::Error>;
 
-    fn poll(&mut self) -> Result<(), Self::Error>;
+    fn completion(&self, gpu: &mut Self::Gpu) -> Result<Self::Completion, Self::Error>;
+
+    fn poll(&mut self, gpu: &mut Self::Gpu) -> Result<(), Self::Error>;
 }
 
 pub struct BoundImport<I> {

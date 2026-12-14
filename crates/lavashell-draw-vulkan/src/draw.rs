@@ -8,7 +8,6 @@ use crate::frame_path::{
 };
 use crate::frame_root::FrameRoot;
 use crate::frame_slots::{FrameBindings, FrameCompletion, FrameSlot, FrameSlots, FrameTimer};
-use crate::generation_releases::GenerationReleases;
 use crate::glyph_pages::mask_staging;
 use crate::instance_buffer::{DeviceInstanceSpace, reserve_space};
 use crate::level_generation::{GeneratedLevels, RecordedPasses};
@@ -33,8 +32,8 @@ use lavashell_error_chain::erased_failure::ErasedFailure;
 use lavashell_ids::IdCounter;
 use lavashell_vulkan::ExternalSampling;
 use lavashell_vulkan::{
-    BoundExternalImage, Commands, Device, ExternalBindings, GpuTimer, Recorded, Recording,
-    SpanEdge, TimestampClock,
+    BoundExternalImage, Commands, Device, DeviceQueue, ExternalBindings, GpuTimer, Recorded,
+    Recording, SpanEdge, TimestampClock,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -48,7 +47,6 @@ pub(crate) struct DrawResources {
     frame: FrameData,
     frame_ids: IdCounter,
     images: UploadedImages,
-    releases: GenerationReleases,
     blank: BlankTexture,
     last_submitted: Option<Instant>,
 }
@@ -131,7 +129,6 @@ impl DrawResources {
             pass_clock,
             frame_ids: IdCounter::default(),
             images: UploadedImages::default(),
-            releases: GenerationReleases::default(),
             last_submitted: None,
         })
     }
@@ -158,12 +155,13 @@ impl DrawResources {
         plan: &ExecutionPlan,
         surface: &mut SurfaceFrame<'_>,
         mut root: FrameRoot<'_>,
+        queue: &mut DeviceQueue,
         completion: FrameCompletion,
     ) -> Result<DrawnFrame, DrawError> {
         let start = ThreadCpuStamp::now();
         self.routing.start_frame(&mut self.pipelines);
-        self.releases.join_finished()?;
-        surface.slots.reclaim_finished()?;
+        queue.poll_retired();
+        surface.slots.reclaim_finished(queue)?;
         let progress = surface.slots.progress()?;
         let resident = *surface.resident;
         let packed_surface = surface.start_packing(&self.device, progress)?;
@@ -193,7 +191,8 @@ impl DrawResources {
             )
             .map_err(VulkanDrawError::from)?;
         let externals = bound_externals(root.external.bindings(), &self.frame.external_uses)?;
-        let mut submission = self.prepare_submission(plan, surface, &root, (path, promotion))?;
+        let mut submission =
+            self.prepare_submission(plan, surface, &root, queue, (path, promotion))?;
         let uploaded_bytes = self.frame.uploaded_bytes() + submission.images.level_staged_bytes();
         let drawn =
             FrameId::numbered((self.frame_ids.next_id()).map_err(VulkanDrawError::NumberFrame)?);
@@ -219,7 +218,7 @@ impl DrawResources {
         };
         let frame = self.record(plan, surface, &mut root, inputs)?;
         let submitting = Instant::now();
-        let submitted = root.submit(frame.recorded)?;
+        let submitted = root.submit(queue, frame.recorded)?;
         let frame_interval = (self.last_submitted.replace(submitting))
             .map(|prev| submitting.saturating_duration_since(prev));
         *surface.resident = path.next_resident(root.target.keeps_its_pixels());
@@ -228,7 +227,7 @@ impl DrawResources {
         (surface.images.held_mut()).commit_frame(submission.images.images(), progress);
         surface.space.commit_frame();
         let submitted_at = ThreadCpuStamp::now();
-        (surface.slots).finish(submitted, submission.slot, completion)?;
+        (surface.slots).finish(queue, submitted, submission.slot, completion)?;
         let submitted_until_finished =
             (completion == FrameCompletion::Awaited).then(|| submitting.elapsed());
         self.routing.frame_submitted(
@@ -243,9 +242,6 @@ impl DrawResources {
         );
         let generated_passes = (submission.generated.as_ref())
             .map_or_else(RecordedPasses::default, GeneratedLevels::recorded);
-        if let Some(generated) = submission.generated {
-            self.releases.release_once_finished(generated)?;
-        }
         let metrics = FrameMetrics {
             pass_count: frame.passes + generated_passes.passes,
             draw_calls: frame.draws + generated_passes.draws,
@@ -266,6 +262,7 @@ impl DrawResources {
         plan: &ExecutionPlan,
         surface: &mut SurfaceFrame<'_>,
         root: &FrameRoot<'_>,
+        queue: &mut DeviceQueue,
         (path, promotion): (FramePath, RootPromotion),
     ) -> Result<PreparedSubmission, DrawError> {
         let (images, image_copies) = self.images.prepare(
@@ -302,9 +299,10 @@ impl DrawResources {
             offscreen,
             &self.frame.steps,
         )?;
-        let (commands, mut slot) = surface
-            .slots
-            .take(&self.device, &self.pipelines.shapes().sets)?;
+        let (commands, mut slot) =
+            surface
+                .slots
+                .take(&self.device, queue, &self.pipelines.shapes().sets)?;
         let space = reserve_space(surface.space, &self.device, self.frame.space_bytes())?;
         let bindings = slot.bind(
             &self.device,
@@ -325,7 +323,7 @@ impl DrawResources {
             space,
             copies,
         );
-        let generated = images.generate_levels(&self.device, &self.pipelines)?;
+        let generated = images.generate_levels(&self.device, queue, &self.pipelines)?;
         Ok(PreparedSubmission {
             images,
             generated,

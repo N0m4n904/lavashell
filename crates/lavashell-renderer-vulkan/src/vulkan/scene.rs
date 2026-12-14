@@ -4,6 +4,7 @@ use super::{CompletedScene, Completion, SceneImage, VulkanRenderer};
 use crate::Error;
 use lavashell_core::prelude::ScaledViewport;
 use lavashell_renderer::CompletionStatus;
+use lavashell_vulkan::DeviceQueue;
 use std::time::Duration;
 
 pub struct SceneCompletion(Option<Completion>);
@@ -13,10 +14,12 @@ impl SceneCompletion {
         Self(None)
     }
 
-    pub fn status(&self) -> Result<CompletionStatus, Error> {
+    pub fn status(&self, queue: &mut DeviceQueue) -> Result<CompletionStatus, Error> {
         self.0
             .as_ref()
-            .map_or(Ok(CompletionStatus::Complete), Completion::status)
+            .map_or(Ok(CompletionStatus::Complete), |completion| {
+                completion.status(queue)
+            })
     }
 }
 

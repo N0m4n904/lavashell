@@ -50,24 +50,29 @@ pub(super) fn clear_value(color: [u8; 4]) -> vk::ClearColorValue {
 }
 
 pub(super) fn read_back(
+    queue: &mut DeviceQueue,
     mut recording: Recording,
     image: &Arc<Image>,
 ) -> Result<Vec<u8>, TestError> {
     let readback = HostReadback::new(recording.device(), 64)?;
     readback.record_image(&mut recording, image, whole()?)?;
-    let _commands: Commands = recording.finish()?.submit()?.reclaim()?;
+    let submitted = recording.finish()?.submit(queue)?;
+    let _commands: Commands = queue.wait_for(submitted)?;
     readback.read()
 }
 
 #[test]
 fn a_readback_returns_the_color_of_the_last_clear_in_the_same_layout() -> Result<(), TestError> {
-    let device = device()?;
+    let mut device = device()?;
     let image = image(&device, vk::Format::R8G8B8A8_UNORM, TRANSFER)?;
     let mut recording = Commands::new(&device)?.record()?;
     recording.discard(&image, vk::ImageLayout::GENERAL)?;
     recording.clear(&image, clear_value(RED))?;
     recording.clear(&image, clear_value(GREEN))?;
-    assert_eq!(read_back(recording, &image)?, GREEN.repeat(16));
+    assert_eq!(
+        read_back(&mut device.queue, recording, &image)?,
+        GREEN.repeat(16)
+    );
     Ok(())
 }
 
@@ -96,7 +101,7 @@ pub(super) fn region(x: u32, y: u32, width: u32, height: u32) -> Result<CopyRegi
 #[test]
 fn rows_written_into_an_image_from_a_buffer_read_back_into_a_buffer_unchanged()
 -> Result<(), TestError> {
-    let device = device()?;
+    let mut device = device()?;
     let image = image(&device, vk::Format::R8G8B8A8_UNORM, TRANSFER)?;
     let rows = region(0, 1, 4, 2)?;
     let uploaded = (0..32).collect::<Vec<u8>>();
@@ -108,7 +113,8 @@ fn rows_written_into_an_image_from_a_buffer_read_back_into_a_buffer_unchanged()
     recording.discard(&image, vk::ImageLayout::GENERAL)?;
     recording.copy_buffer_to_image(&upload, &image, rows)?;
     readback.record_image(&mut recording, &image, rows)?;
-    let _commands: Commands = recording.finish()?.submit()?.reclaim()?;
+    let submitted = recording.finish()?.submit(&mut device.queue)?;
+    let _commands: Commands = device.queue.wait_for(submitted)?;
     assert_eq!(readback.read()?, uploaded);
     Ok(())
 }
@@ -116,7 +122,7 @@ fn rows_written_into_an_image_from_a_buffer_read_back_into_a_buffer_unchanged()
 #[test]
 fn one_channel_rows_from_two_offsets_of_one_buffer_land_where_each_copy_names()
 -> Result<(), TestError> {
-    let device = device()?;
+    let mut device = device()?;
     let image = image(&device, vk::Format::R8_UNORM, TRANSFER)?;
     let uploaded = (1..=12).collect::<Vec<u8>>();
     let uses = BufferUses::new([BufferUse::TransferSource]);
@@ -129,7 +135,8 @@ fn one_channel_rows_from_two_offsets_of_one_buffer_land_where_each_copy_names()
     recording.copy_buffer_range_to_image(&upload, 0, &image, region(0, 0, 4, 1)?)?;
     recording.copy_buffer_range_to_image(&upload, 4, &image, region(1, 2, 2, 2)?)?;
     readback.record_image(&mut recording, &image, whole()?)?;
-    let _commands: Commands = recording.finish()?.submit()?.reclaim()?;
+    let submitted = recording.finish()?.submit(&mut device.queue)?;
+    let _commands: Commands = device.queue.wait_for(submitted)?;
     let expected = [[1, 2, 3, 4], [0; 4], [0, 5, 6, 0], [0, 7, 8, 0]].concat();
     assert_eq!(readback.read()?, expected);
     Ok(())
@@ -218,7 +225,7 @@ fn range_copy(
 
 #[test]
 fn a_buffer_copy_moves_each_range_to_its_destination_offset() -> Result<(), TestError> {
-    let device = device()?;
+    let mut device = device()?;
     let (source, destination) = (transfer_buffer(&device)?, transfer_buffer(&device)?);
     source.write(0, &(1..=16).collect::<Vec<u8>>())?;
     destination.write(0, &[0; 16])?;
@@ -228,9 +235,10 @@ fn a_buffer_copy_moves_each_range_to_its_destination_offset() -> Result<(), Test
         &destination,
         &[range_copy(0, 12, 4)?, range_copy(8, 2, 3)?],
     )?;
-    let _commands: Commands = recording.finish()?.submit()?.reclaim()?;
+    let submitted = recording.finish()?.submit(&mut device.queue)?;
+    let _commands: Commands = device.queue.wait_for(submitted)?;
     assert_eq!(
-        read_buffer(&device, &destination, 16)?,
+        read_buffer(&device.device, &mut device.queue, &destination, 16)?,
         [0, 0, 9, 10, 11, 0, 0, 0, 0, 0, 0, 0, 1, 2, 3, 4]
     );
     Ok(())
@@ -238,7 +246,7 @@ fn a_buffer_copy_moves_each_range_to_its_destination_offset() -> Result<(), Test
 
 #[test]
 fn a_buffer_copy_reads_what_an_earlier_copy_wrote_into_its_source() -> Result<(), TestError> {
-    let device = device()?;
+    let mut device = device()?;
     let (first, second, third) = (
         transfer_buffer(&device)?,
         transfer_buffer(&device)?,
@@ -250,14 +258,18 @@ fn a_buffer_copy_reads_what_an_earlier_copy_wrote_into_its_source() -> Result<()
     let mut recording = Commands::new(&device)?.record()?;
     recording.copy_buffer(&first, &second, &[range_copy(0, 0, 16)?])?;
     recording.copy_buffer(&second, &third, &[range_copy(4, 0, 4)?])?;
-    let _commands: Commands = recording.finish()?.submit()?.reclaim()?;
-    assert_eq!(read_buffer(&device, &third, 4)?, [5, 6, 7, 8]);
+    let submitted = recording.finish()?.submit(&mut device.queue)?;
+    let _commands: Commands = device.queue.wait_for(submitted)?;
+    assert_eq!(
+        read_buffer(&device.device, &mut device.queue, &third, 4)?,
+        [5, 6, 7, 8]
+    );
     Ok(())
 }
 
 #[test]
 fn bytes_copied_through_a_gpu_only_buffer_read_back_unchanged() -> Result<(), TestError> {
-    let device = device()?;
+    let mut device = device()?;
     let (upload, readback) = (transfer_buffer(&device)?, transfer_buffer(&device)?);
     let uses = BufferUses::new([BufferUse::TransferSource, BufferUse::TransferDestination]);
     let resident = host_buffer(&device, 16, uses, BufferMemoryKind::GpuOnly)?;
@@ -267,8 +279,12 @@ fn bytes_copied_through_a_gpu_only_buffer_read_back_unchanged() -> Result<(), Te
     let mut recording = Commands::new(&device)?.record()?;
     recording.copy_buffer(&upload, &resident, &[range_copy(0, 0, 16)?])?;
     recording.copy_buffer(&resident, &readback, &[range_copy(0, 0, 16)?])?;
-    let _commands: Commands = recording.finish()?.submit()?.reclaim()?;
-    assert_eq!(read_buffer(&device, &readback, 16)?, bytes);
+    let submitted = recording.finish()?.submit(&mut device.queue)?;
+    let _commands: Commands = device.queue.wait_for(submitted)?;
+    assert_eq!(
+        read_buffer(&device.device, &mut device.queue, &readback, 16)?,
+        bytes
+    );
     Ok(())
 }
 

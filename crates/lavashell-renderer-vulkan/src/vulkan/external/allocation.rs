@@ -3,8 +3,8 @@ use crate::Error;
 use ash::vk;
 use lavashell_draw::{ColorPrimaries, ExternalAlpha, ExternalColor, SampledTransfer};
 use lavashell_vulkan::{
-    BoundExternalImage, Commands, Device, ExternalRelease, ExternalSampler, ExternalSampling,
-    HeldImage, ImageView, ImportedImage, LentRelease, Recorded, Recording, Submitted,
+    BoundExternalImage, Commands, Device, DeviceQueue, ExternalRelease, ExternalSampler,
+    ExternalSampling, HeldImage, ImageView, ImportedImage, LentRelease, Recording, Submitted,
 };
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -43,12 +43,18 @@ impl Allocation {
         })
     }
 
-    pub fn acquire(&self, lent: LentRelease) -> Result<(Submitted, HeldImage), Error> {
+    pub fn acquire(
+        &self,
+        queue: &mut DeviceQueue,
+        lent: LentRelease,
+    ) -> Result<(Submitted, HeldImage), Error> {
         let mut recording = self.recording().map_err(Error::AcquireScene)?;
         let held = (recording.acquire(&self.image, lent, vk::ImageLayout::GENERAL))
             .map_err(Error::AcquireScene)?;
-        let submitted =
-            (recording.finish().and_then(Recorded::submit)).map_err(Error::AcquireScene)?;
+        let submitted = (recording
+            .finish()
+            .and_then(|recorded| recorded.submit(queue)))
+        .map_err(Error::AcquireScene)?;
         Ok((submitted, held))
     }
 

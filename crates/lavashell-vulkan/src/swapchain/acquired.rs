@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{Fit, SwapchainHandle};
+use crate::device_queue::retirement::RetirementWork;
 use crate::sync::Fence;
 use crate::{
-    Device, Error, Image, ImageState, QueueFamily, Recorded, Semaphore, Status, Submission,
-    Submitted,
+    Device, DeviceQueue, Error, Image, ImageState, QueueFamily, Recorded, Semaphore, Status,
+    Submission, Submitted,
 };
 use ash::vk;
 use std::sync::Arc;
@@ -17,13 +18,20 @@ pub(super) struct FrameSemaphores {
     pub(super) finished: Arc<Semaphore>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum AcquiredState {
+    Acquired,
+    Submitted,
+    Presented,
+}
+
 pub struct AcquiredImage {
     pub(super) index: u32,
     pub(super) fit: Fit,
     pub(super) image: Arc<Image>,
     pub(super) semaphores: FrameSemaphores,
     pub(super) owner: Arc<SwapchainHandle>,
-    pub(super) drop_waits: bool,
+    pub(super) state: AcquiredState,
 }
 
 pub struct FinishedDrawing {
@@ -76,20 +84,23 @@ impl AcquiredImage {
 
 impl Drop for AcquiredImage {
     fn drop(&mut self) {
-        let device = self.owner.device();
-        if !self.drop_waits || device.is_lost() {
-            return;
-        }
-        if let Err(signal_error) = device.signal().and_then(|signal| signal.wait())
-            && !signal_error.is_device_lost()
-            && let Err(idle_error) = device.wait_idle()
-            && !idle_error.is_device_lost()
-        {
-            log::error!(
-                "an unpresented swapchain image is dropped before the work on it finished: \
-                 {signal_error}; waiting for the device to become idle failed: {idle_error}"
-            );
-        }
+        let pending_semaphore = match self.state {
+            AcquiredState::Presented => return,
+            AcquiredState::Acquired => Arc::clone(&self.semaphores.ready),
+            AcquiredState::Submitted => Arc::clone(&self.semaphores.finished),
+        };
+        let index = self.index;
+        let owner = Arc::clone(&self.owner);
+        let owner_for_release = Arc::clone(&self.owner);
+        let semaphores = self.semaphores.clone();
+        let device = Arc::clone(self.owner.device());
+        device.retire(RetirementWork::ConsumeSemaphore {
+            semaphore: pending_semaphore,
+            on_complete: Some(Box::new(move |queue| {
+                owner_for_release.release_image(queue, index);
+            })),
+            payload: Box::new((semaphores, owner)),
+        });
     }
 }
 
@@ -109,10 +120,14 @@ impl FinishedDrawing {
 }
 
 impl Recorded {
-    pub fn submit_for_presentation(self, image: AcquiredImage) -> Result<FinishedDrawing, Error> {
+    pub fn submit_for_presentation(
+        self,
+        queue: &mut DeviceQueue,
+        mut image: AcquiredImage,
+    ) -> Result<FinishedDrawing, Error> {
         // SAFETY: `image` is consumed by the drawing returned here, so no other batch waits on its ready semaphore or
         // signals its finished semaphore.
-        let drawing = unsafe { self.submit_drawing_of(&image) }?;
+        let drawing = unsafe { self.submit_drawing_of(queue, &mut image) }?;
         Ok(FinishedDrawing {
             image,
             drawing: Some(drawing),
@@ -123,7 +138,8 @@ impl Recorded {
     /// No other batch was or will be submitted with `image`.
     pub(crate) unsafe fn submit_drawing_of(
         self,
-        image: &AcquiredImage,
+        queue: &mut DeviceQueue,
+        image: &mut AcquiredImage,
     ) -> Result<Submitted, Error> {
         match self.final_state(&image.image) {
             None => return Err(Error::ForeignObject),
@@ -135,20 +151,26 @@ impl Recorded {
         // SAFETY: The acquisition that returned `image` signals its ready semaphore. Only this batch waits on it, as the
         // caller guarantees that no other batch is submitted with `image`. The swapchain gives a finished semaphore to an acquired image only while it
         // is unsignaled and does not have a pending operation. `FinishedDrawing` holds both semaphores until the frame completes.
-        unsafe {
+        let submitted = unsafe {
             self.submit_batch(
+                queue,
                 &waits,
                 &[vk::PipelineStageFlags::COLOR_ATTACHMENT_OUTPUT],
                 &signals,
             )
-        }
+        }?;
+        image.state = AcquiredState::Submitted;
+        Ok(submitted)
     }
 }
 
 impl FrameInFlight {
-    pub(super) fn release_completed_drawing(&mut self) -> Result<Status, Error> {
+    pub(super) fn release_completed_drawing(
+        &mut self,
+        queue: &mut DeviceQueue,
+    ) -> Result<Status, Error> {
         if let Some(completion) = &self.completion {
-            if completion.status()? == Status::Pending {
+            if completion.status(queue)? == Status::Pending {
                 return Ok(Status::Pending);
             }
             self.completion = None;
@@ -157,9 +179,9 @@ impl FrameInFlight {
         Ok(Status::Complete)
     }
 
-    pub(super) fn status(&mut self) -> Result<Status, Error> {
-        if self.release_completed_drawing()? == Status::Complete
-            && self.presented.status()? == Status::Complete
+    pub(super) fn status(&mut self, queue: &mut DeviceQueue) -> Result<Status, Error> {
+        if self.release_completed_drawing(queue)? == Status::Complete
+            && queue.fence_status(&self.presented)? == Status::Complete
         {
             Ok(Status::Complete)
         } else {

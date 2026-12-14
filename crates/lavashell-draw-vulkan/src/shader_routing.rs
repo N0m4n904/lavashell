@@ -8,7 +8,7 @@ use crate::shader_calibration::{CalibrationStore, ProbeReply, ProbeRequest, Stor
 use lavashell_draw_gpu::{CostTable, PieceRouting, WorkloadTracker};
 use lavashell_draw_shaders::Partition;
 use lavashell_vulkan::ShaderProbes;
-use probe_link::ProbeLink;
+use probe_link::{ProbeLink, merge_probe_cache};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -51,13 +51,17 @@ struct AppFramePace {
     recent_intervals: RecentDurations,
 }
 
+struct PendingPartitionSwitch {
+    partition: Arc<Partition>,
+    keys: HashSet<PipelineKey>,
+}
+
 enum CalibrationState {
     BeforeAFinishedFrame,
     Probing(ProbeLink),
     Calibrated {
-        link: Option<ProbeLink>,
         costs: CostTable,
-        pending_prebuild: Option<HashSet<PipelineKey>>,
+        pending_switch: Option<PendingPartitionSwitch>,
     },
 }
 
@@ -172,9 +176,8 @@ impl ShaderRouting {
             (Some(StoredCalibration { costs, .. }), ShaderProbes::Allowed) => Some(Calibration {
                 store,
                 state: CalibrationState::Calibrated {
-                    link: None,
                     costs,
-                    pending_prebuild: None,
+                    pending_switch: None,
                 },
                 workloads: HashMap::new(),
                 app_frame_pace: AppFramePace::default(),
@@ -240,8 +243,10 @@ impl ShaderRouting {
         self.compiler =
             (self.compiler.take()).and_then(|compiler| compiler.adopt_replies(pipelines));
         let previous_members = self.partition.members();
-        self.calibration = (self.calibration.take())
-            .and_then(|calibration| calibration.take_replies(pipelines, &mut self.partition));
+        let compiler = self.compiler.as_ref();
+        self.calibration = (self.calibration.take()).and_then(|calibration| {
+            calibration.take_replies(pipelines, compiler, &mut self.partition)
+        });
         if self.partition.members() != previous_members
             && let Some(store) = &mut self.drawn_pipelines
         {
@@ -257,14 +262,6 @@ impl ShaderRouting {
     }
 
     pub(crate) fn request_compile(&mut self, pipelines: &Pipelines, keys: Vec<PipelineKey>) {
-        let pending_prebuild = (self.calibration.as_ref()).and_then(Calibration::pending_prebuild);
-        let keys = match pending_prebuild {
-            Some(pending) => keys
-                .into_iter()
-                .filter(|key| !pending.contains(key))
-                .collect(),
-            None => keys,
-        };
         self.compiler =
             (self.compiler.take()).and_then(|compiler| compiler.request(pipelines, keys));
     }
@@ -279,7 +276,7 @@ impl ShaderRouting {
             self.compiler =
                 (self.compiler.take()).and_then(|compiler| compiler.prebuild(pipelines, keys));
         }
-        let compiler = self.compiler.as_ref();
+        let compiler = &mut self.compiler;
         self.calibration = (self.calibration.take()).and_then(|calibration| {
             calibration.request(pipelines, &self.partition, compiler, submitted)
         });
@@ -287,21 +284,13 @@ impl ShaderRouting {
 }
 
 impl Calibration {
-    const fn pending_prebuild(&self) -> Option<&HashSet<PipelineKey>> {
-        match &self.state {
-            CalibrationState::Calibrated {
-                pending_prebuild, ..
-            } => pending_prebuild.as_ref(),
-            CalibrationState::BeforeAFinishedFrame | CalibrationState::Probing(_) => None,
-        }
-    }
-
     fn take_replies(
         mut self,
         pipelines: &mut Pipelines,
+        compiler: Option<&AsyncCompiler>,
         partition: &mut Arc<Partition>,
     ) -> Option<Self> {
-        let (state, changed) = self.state.take_replies(pipelines, partition)?;
+        let (state, changed) = self.state.take_replies(pipelines, compiler, partition)?;
         if let CalibrationState::Calibrated { costs, .. } = &state {
             self.app_frame_pace.clear();
             if changed {
@@ -315,7 +304,7 @@ impl Calibration {
         mut self,
         pipelines: &Pipelines,
         partition: &Partition,
-        compiler: Option<&AsyncCompiler>,
+        compiler: &mut Option<AsyncCompiler>,
         submitted: SubmittedFrame<'_>,
     ) -> Option<Self> {
         if matches!(
@@ -355,50 +344,67 @@ impl CalibrationState {
     fn take_replies(
         self,
         pipelines: &mut Pipelines,
+        compiler: Option<&AsyncCompiler>,
         partition: &mut Arc<Partition>,
     ) -> Option<(Self, bool)> {
-        let (mut link, mut costs, mut pending_prebuild) = match self {
-            Self::BeforeAFinishedFrame | Self::Calibrated { link: None, .. } => {
-                return Some((self, false));
+        match self {
+            Self::Probing(link) => {
+                let Ok(replies) = link.replies.take_arrived() else {
+                    link.stop();
+                    return None;
+                };
+                let mut measured = None;
+                for reply in replies {
+                    let ProbeReply::Calibrated {
+                        costs,
+                        pipeline_bytes,
+                        built_pipelines,
+                    } = reply;
+                    merge_probe_cache(pipelines, &pipeline_bytes, built_pipelines);
+                    measured = Some(costs);
+                }
+                if let Some(costs) = measured {
+                    link.stop();
+                    Some((
+                        Self::Calibrated {
+                            costs,
+                            pending_switch: None,
+                        },
+                        true,
+                    ))
+                } else {
+                    Some((Self::Probing(link), false))
+                }
             }
-            Self::Probing(link) => (link, None, None),
             Self::Calibrated {
-                link: Some(link),
                 costs,
-                pending_prebuild,
-            } => (link, Some(costs), pending_prebuild),
-        };
-        let Ok(replies) = link.replies.take_arrived() else {
-            link.stop();
-            return None;
-        };
-        let changed = !replies.is_empty();
-        for reply in replies {
-            match reply {
-                ProbeReply::Calibrated(measured) => {
-                    link.keep_built_pipelines();
-                    costs = Some(measured);
+                pending_switch: Some(pending),
+            } => {
+                if compiler
+                    .is_some_and(|active| pending.keys.iter().any(|&key| active.is_in_flight(key)))
+                {
+                    let state = Self::Calibrated {
+                        costs,
+                        pending_switch: Some(pending),
+                    };
+                    return Some((state, false));
                 }
-                ProbeReply::Prebuilt {
-                    partition: cheaper,
-                    pipelines: prebuilt,
-                } => {
-                    link.keep_built_pipelines();
-                    pipelines.adopt(prebuilt);
-                    *partition = cheaper;
-                    pending_prebuild = None;
+                let all_built = pending.keys.iter().all(|&key| pipelines.is_built(key));
+                if all_built {
+                    *partition = pending.partition;
                 }
+                let state = Self::Calibrated {
+                    costs,
+                    pending_switch: None,
+                };
+                Some((state, all_built))
             }
+            Self::BeforeAFinishedFrame
+            | Self::Calibrated {
+                pending_switch: None,
+                ..
+            } => Some((self, false)),
         }
-        let state = match costs {
-            Some(costs) => Self::Calibrated {
-                link: Some(link),
-                costs,
-                pending_prebuild,
-            },
-            None => Self::Probing(link),
-        };
-        Some((state, changed))
     }
 
     fn tick_or_wait(
@@ -426,11 +432,11 @@ impl CalibrationState {
         pipelines: &Pipelines,
         partition: &Partition,
         workloads: &HashMap<TargetFormat, WorkloadTracker>,
-        compiler: Option<&AsyncCompiler>,
+        compiler: &mut Option<AsyncCompiler>,
         progress: FrameProgress,
         app_frame_pace: &AppFramePace,
     ) -> Option<Self> {
-        let compiling = compiler.is_some_and(AsyncCompiler::has_in_flight);
+        let compiling = compiler.as_ref().is_some_and(AsyncCompiler::has_in_flight);
         match self {
             Self::BeforeAFinishedFrame if progress.finished_a_frame => {
                 let link = ProbeLink::start(pipelines)?;
@@ -438,9 +444,8 @@ impl CalibrationState {
             }
             Self::Probing(link) => Self::tick_or_wait(link, compiling, app_frame_pace, progress),
             Self::Calibrated {
-                link,
                 costs,
-                pending_prebuild: None,
+                pending_switch: None,
             } if progress.evaluates => {
                 let mut combined = WorkloadTracker::default();
                 for workload in workloads.values() {
@@ -448,35 +453,38 @@ impl CalibrationState {
                 }
                 let Some(cheaper) = costs.cheaper_partition(partition, &combined) else {
                     return Some(Self::Calibrated {
-                        link,
                         costs,
-                        pending_prebuild: None,
+                        pending_switch: None,
                     });
                 };
-                let mut seen = HashSet::new();
-                let keys: Vec<PipelineKey> = (workloads.iter())
-                    .flat_map(|(&format, workload)| {
-                        let cheaper = &cheaper;
-                        workload.drawn().map(move |drawn| {
-                            let group = cheaper.group_of(drawn.needs);
-                            PipelineKey::Draw(drawn.brushing, drawn.route, group, format)
-                        })
-                    })
-                    .filter(|key| {
-                        !pipelines.is_built(*key)
-                            && !compiler.is_some_and(|pending| pending.is_in_flight(*key))
-                            && seen.insert(*key)
-                    })
-                    .collect();
-                let prebuild = ProbeRequest::Prebuild {
-                    partition: Arc::new(cheaper),
-                    keys,
-                };
-                let link = link.or_else(|| ProbeLink::start(pipelines))?;
-                link.send(prebuild, |link| Self::Calibrated {
-                    link: Some(link),
+                let mut required = HashSet::new();
+                let mut to_prebuild = Vec::new();
+                for (&format, workload) in workloads {
+                    for drawn in workload.drawn() {
+                        let group = cheaper.group_of(drawn.needs);
+                        let key = PipelineKey::Draw(drawn.brushing, drawn.route, group, format);
+                        if !pipelines.is_built(key) && required.insert(key) {
+                            to_prebuild.push(key);
+                        }
+                    }
+                }
+                if !to_prebuild.is_empty() {
+                    *compiler = compiler
+                        .take()
+                        .and_then(|active| active.prebuild(pipelines, to_prebuild));
+                    if compiler.is_none() {
+                        return Some(Self::Calibrated {
+                            costs,
+                            pending_switch: None,
+                        });
+                    }
+                }
+                Some(Self::Calibrated {
                     costs,
-                    pending_prebuild: Some(seen),
+                    pending_switch: Some(PendingPartitionSwitch {
+                        partition: Arc::new(cheaper),
+                        keys: required,
+                    }),
                 })
             }
             Self::BeforeAFinishedFrame | Self::Calibrated { .. } => Some(self),

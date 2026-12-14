@@ -75,7 +75,8 @@ impl SceneImages {
         let Some(mailbox) = &mut self.mailbox else {
             return Ok(());
         };
-        (mailbox.poll(SceneCompletion::status)).map_err(StateError::SceneCompletion)?;
+        (mailbox.poll(|completion| completion.status(gpu.queue_mut())))
+            .map_err(StateError::SceneCompletion)?;
         if now >= self.source.next_deadline() && mailbox.can_publish() {
             let produced = match self.source.produce(gpu, now, scaled_viewport) {
                 Ok(produced) => {
@@ -84,7 +85,7 @@ impl SceneImages {
                 }
                 Err(error) => {
                     let error = StateError::ProduceScene(error);
-                    if !gpu.device().is_lost() && error.next_step() == NextStep::ChangeTheScene {
+                    if !gpu.queue_mut().is_lost() && error.next_step() == NextStep::ChangeTheScene {
                         if !std::mem::replace(&mut self.rejected, true) {
                             log::error!(
                                 "cannot advance the embedded scene: {}",
@@ -99,7 +100,8 @@ impl SceneImages {
             if let Some(pending) = produced {
                 (mailbox.publish(pending.scene, pending.completion))
                     .map_err(StateError::PublishScene)?;
-                (mailbox.poll(SceneCompletion::status)).map_err(StateError::SceneCompletion)?;
+                (mailbox.poll(|completion| completion.status(gpu.queue_mut())))
+                    .map_err(StateError::SceneCompletion)?;
             }
         }
         Ok(())

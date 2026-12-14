@@ -58,7 +58,7 @@ use lavashell_test_draw_reference::{
 use lavashell_test_vulkan::{
     DebugMessenger, TestDeviceError, open_test_device, open_test_device_reporting_render_area_tiles,
 };
-use lavashell_vulkan::{Device, DeviceFeature, Features, OfferedDevice, RenderTarget};
+use lavashell_vulkan::{Device, DeviceFeature, DeviceQueue, Features, OfferedDevice, QueuedTarget};
 use std::error::Error;
 use std::iter::successors;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -149,22 +149,19 @@ enum_with_values! {
     const ALL;
 }
 
-type TestBackend = Box<dyn SurfaceBackend<RenderTarget, vk::SurfaceFormatKHR>>;
+type TestBackend = Box<dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR>>;
 
 struct TestDevice {
     dual_source: DualSourceBlending,
     render_areas: RenderAreas,
-    device: Arc<Device>,
-    messenger: DebugMessenger,
     backend: TestBackend,
     reader: TargetReader,
+    queue: DeviceQueue,
+    device: Arc<Device>,
+    messenger: DebugMessenger,
 }
 
 static SHARED: Mutex<Option<TestDevice>> = Mutex::new(None);
-
-fn open_device(features: Features) -> Result<(Arc<Device>, DebugMessenger), VulkanTestFailure> {
-    Ok(open_test_device(features)?)
-}
 
 impl TestDevice {
     fn new(
@@ -179,28 +176,36 @@ impl TestDevice {
             DeviceFeature::SamplerYcbcrConversion,
             DeviceFeature::RobustBufferAccess,
         ]));
-        let (device, messenger) = match render_areas {
-            RenderAreas::Reported => open_device(features)?,
+        let (device, queue, messenger) = match render_areas {
+            RenderAreas::Reported => open_test_device(features)?,
             RenderAreas::ForcedTo32By16Tiles => {
                 open_test_device_reporting_render_area_tiles::<32, 16>(features)?
             }
         };
         let mut registered = programs::program_registrations();
         lavashell_draw_vulkan::register::register(&mut registered);
-        let backend = select_backend::<dyn SurfaceBackend<RenderTarget, vk::SurfaceFormatKHR>>(
-            &registered,
-            &offered(Arc::clone(&device)),
-        )?
+        let backend = select_backend::<
+            dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR>,
+        >(&registered, &offered(Arc::clone(&device)))?
         .value;
         let reader = TargetReader::new(&device)?;
         Ok(Self {
             dual_source,
             render_areas,
-            device,
-            messenger,
             backend,
             reader,
+            queue,
+            device,
+            messenger,
         })
+    }
+
+    fn paired_target(
+        &mut self,
+        extent: PixelExtent,
+        space: OutputColorSpace,
+    ) -> Result<PairedTarget, VulkanTestFailure> {
+        PairedTarget::new(&self.device, &mut self.queue, &self.reader, extent, space)
     }
 
     fn require_no_reported_errors(&self) -> Result<(), VulkanTestFailure> {
@@ -327,11 +332,12 @@ impl Parity {
 
 fn draw_on_target(
     backend: &mut TestBackend,
+    queue: &mut DeviceQueue,
     target: &mut PairedTarget,
     scene: FrameSceneRef<'_>,
 ) -> Result<(ExecutionPlan, DrawnFrame), VulkanTestFailure> {
     let plan = FramePlanner::default().plan(scene)?;
-    let drawn = target.draw(backend, &plan)?;
+    let drawn = target.draw(backend, queue, &plan)?;
     Ok((plan, drawn))
 }
 
@@ -340,14 +346,10 @@ fn draw_planned(
     scene: FrameSceneRef<'_>,
     space: OutputColorSpace,
 ) -> Result<(ExecutionPlan, DrawnFrame), VulkanTestFailure> {
-    let mut target = PairedTarget::new(
-        &test_device.device,
-        &test_device.reader,
-        scene.extent(),
-        space,
-    )?;
-    let drawn = draw_on_target(&mut test_device.backend, &mut target, scene);
-    target.retire(&mut test_device.backend);
+    let mut target = test_device.paired_target(scene.extent(), space)?;
+    let TestDevice { backend, queue, .. } = test_device;
+    let drawn = draw_on_target(backend, queue, &mut target, scene);
+    target.retire(backend);
     drawn
 }
 
@@ -372,7 +374,12 @@ fn parity_on_target(
     target: &mut PairedTarget,
     scene: FrameSceneRef<'_>,
 ) -> Result<Parity, VulkanTestFailure> {
-    let (plan, drawn) = draw_on_target(&mut test_device.backend, target, scene)?;
+    let (plan, drawn) = draw_on_target(
+        &mut test_device.backend,
+        &mut test_device.queue,
+        target,
+        scene,
+    )?;
     parity_of_drawn(scene, &plan, &drawn)
 }
 
@@ -400,12 +407,7 @@ fn on_target<Tested>(
     extent: PixelExtent,
     test: impl FnOnce(&mut TestDevice, &mut PairedTarget) -> Result<Tested, VulkanTestFailure>,
 ) -> Result<Tested, VulkanTestFailure> {
-    let mut target = PairedTarget::new(
-        &test_device.device,
-        &test_device.reader,
-        extent,
-        PARITY_SPACE,
-    )?;
+    let mut target = test_device.paired_target(extent, PARITY_SPACE)?;
     let tested = test(test_device, &mut target);
     target.retire(&mut test_device.backend);
     tested
@@ -479,8 +481,8 @@ fn max_scaled_working_error(drawn: &WorkingImage, reference: &WorkingImage) -> f
 fn store_selects_reference_for_a_host_target_while_a_device_is_offered()
 -> Result<(), VulkanTestFailure> {
     without_shared_test_device(|| {
-        let (device, _device_messages) =
-            open_device(Features::new([DeviceFeature::RobustBufferAccess]))?;
+        let (device, _queue, _device_messages) =
+            open_test_device(Features::new([DeviceFeature::RobustBufferAccess]))?;
         let selected =
             select_backend::<dyn CanvasBackend<HostTarget>>(&registered(), &offered(device))?;
         assert_eq!(
@@ -507,19 +509,17 @@ fn store_selects_reference_when_the_machine_does_not_offer_a_device()
 fn store_selects_vulkan_for_a_render_target_only_when_a_device_is_offered()
 -> Result<(), VulkanTestFailure> {
     without_shared_test_device(|| {
-        let (device, _device_messages) =
-            open_device(Features::new([DeviceFeature::RobustBufferAccess]))?;
-        let selected = select_backend::<dyn SurfaceBackend<RenderTarget, vk::SurfaceFormatKHR>>(
-            &registered(),
-            &offered(device),
-        )?;
+        let (device, _queue, _device_messages) =
+            open_test_device(Features::new([DeviceFeature::RobustBufferAccess]))?;
+        let selected = select_backend::<
+            dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR>,
+        >(&registered(), &offered(device))?;
         assert_eq!(selected.name, BACKEND_NAME, "{:?}", selected.passed_over);
         Ok(())
     })?;
-    let without_device = select_backend::<dyn SurfaceBackend<RenderTarget, vk::SurfaceFormatKHR>>(
-        &registered(),
-        &Store::default(),
-    );
+    let without_device = select_backend::<
+        dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR>,
+    >(&registered(), &Store::default());
     assert!(matches!(
         without_device,
         Err(SelectionError::NoneAvailable { failures }) if failures.is_empty()
@@ -540,11 +540,10 @@ fn feature_not_enabled(failure: &DrawError) -> Option<DeviceFeature> {
 fn store_refuses_vulkan_for_a_render_target_on_a_device_without_robust_buffer_access()
 -> Result<(), VulkanTestFailure> {
     without_shared_test_device(|| {
-        let (device, _device_messages) = open_device(Features::default())?;
-        let selected = select_backend::<dyn SurfaceBackend<RenderTarget, vk::SurfaceFormatKHR>>(
-            &registered(),
-            &offered(device),
-        );
+        let (device, _queue, _device_messages) = open_test_device(Features::default())?;
+        let selected = select_backend::<
+            dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR>,
+        >(&registered(), &offered(device));
         assert!(matches!(
             selected,
             Err(SelectionError::NoneAvailable { failures }) if failures

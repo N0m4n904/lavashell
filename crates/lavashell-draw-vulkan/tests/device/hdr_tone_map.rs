@@ -132,19 +132,26 @@ fn draw_both_outputs(
     let vulkan = with_test_device(
         |TestDevice {
              device,
+             queue,
              backend,
              reader,
              ..
          }| {
-            let mut held =
-                HeldTarget::new(device, reader, extent, target_output_of(space), [0.0; 4])?;
+            let mut held = HeldTarget::new(
+                device,
+                queue,
+                reader,
+                extent,
+                target_output_of(space),
+                [0.0; 4],
+            )?;
             let bound = encoded.bound(device)?;
             let frame = held.draw(|target| {
                 target.bind_external(image.clone(), bound);
-                backend.execute_plan(target, &plan)
+                backend.execute_plan(&mut target.on(queue), &plan)
             })??;
             assert!(frame.metrics.draw_calls > 0);
-            let pixels = held.pixels();
+            let pixels = held.pixels(queue);
             held.retire(backend);
             pixels
         },

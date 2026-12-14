@@ -24,7 +24,7 @@ fn with_srgb_swapchain_target(
     let messenger = DebugMessenger::new(&instance)?;
     let surface = Surface::new(&instance, Arc::new(HeadlessWindow))?;
     let (physical, queue_family) = sole_graphics_device(&instance)?;
-    let device = Device::create(
+    let (device, mut queue) = Device::create(
         physical,
         &DeviceRequest {
             queue_family,
@@ -56,12 +56,14 @@ fn with_srgb_swapchain_target(
         composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
         present_mode: vk::PresentModeKHR::FIFO,
     };
-    let mut swapchain = Swapchain::new(&device, &surface, request, None)?;
-    let Acquisition::Image(acquired) = swapchain.acquire()? else {
+    let mut swapchain = Swapchain::new(&mut queue, &surface, request, None)?;
+    let Acquisition::Image(acquired) = swapchain.acquire(&mut queue)? else {
         return Err(DeviceTestFailure::Missing("an image of the swapchain"));
     };
     let mut target = RenderTarget::presenting(SurfaceKey::unique(), acquired, format.color_space);
     let checked = check(&device, &mut target);
+    drop((target, swapchain));
+    queue.wait_until_idle()?;
     assert_eq!(messenger.errors(), Vec::<String>::new());
     checked
 }

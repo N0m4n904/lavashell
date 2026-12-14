@@ -14,8 +14,8 @@ use lavashell_test_vulkan::open_test_device;
 use lavashell_test_vulkan_readback::{ImageContents, ReadableImageRequest, Reader};
 use lavashell_vulkan::{
     Buffer, BufferDescription, BufferMemoryKind, BufferUse, BufferUses, Commands, CopyExtent,
-    CopyRegion, Device, DeviceFeature, Features, Framebuffer, Image, ImageDescription, ImageView,
-    PipelineCache, SampledLayout, ShaderStage,
+    CopyRegion, Device, DeviceFeature, DeviceQueue, Features, Framebuffer, Image, ImageDescription,
+    ImageView, PipelineCache, SampledLayout, ShaderStage,
 };
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
@@ -232,7 +232,7 @@ fn assert_matching_outputs(
 }
 
 fn verify_convolve_case(
-    device: &Arc<Device>,
+    queue: &mut DeviceQueue,
     pipelines: &Pipelines,
     reader: &mut Reader,
     format: TargetFormat,
@@ -240,6 +240,7 @@ fn verify_convolve_case(
     edge: BlurEdgeMode,
     (radius, sigma): (u32, f32),
 ) -> Result<(), DeviceTestFailure> {
+    let device = &Arc::clone(queue.device());
     let color_format = format.color_format();
     let pass = pipelines.shapes().blur_pass_for(format);
     let extent = vk::Extent2D {
@@ -334,19 +335,20 @@ fn verify_convolve_case(
         BlurStep::Convolve2d,
     )?;
 
-    let commands = recording.finish()?.submit()?.reclaim()?;
-    readable_separable.hand_back(separable_held, commands.record()?)?;
-    readable_combined.hand_back(combined_held, Commands::new(device)?.record()?)?;
+    let submitted = recording.finish()?.submit(queue)?;
+    let commands = queue.wait_for(submitted)?;
+    readable_separable.hand_back(queue, separable_held, commands.record()?)?;
+    readable_combined.hand_back(queue, combined_held, Commands::new(device)?.record()?)?;
 
-    let separable_bytes = reader.read_held_image(&readable_separable)?;
-    let combined_bytes = reader.read_held_image(&readable_combined)?;
+    let separable_bytes = reader.read_held_image(&readable_separable, queue)?;
+    let combined_bytes = reader.read_held_image(&readable_combined, queue)?;
     assert_matching_outputs(format, edge, radius, &separable_bytes, &combined_bytes)
 }
 
 #[test]
 fn convolve_2d_matches_separable_rows_and_columns_on_interior_and_edges()
 -> Result<(), DeviceTestFailure> {
-    let (device, messenger) = open_test_device(Features::new([
+    let (device, mut queue, messenger) = open_test_device(Features::new([
         DeviceFeature::DualSourceBlending,
         DeviceFeature::RobustBufferAccess,
     ]))?;
@@ -372,7 +374,7 @@ fn convolve_2d_matches_separable_rows_and_columns_on_interior_and_edges()
         for edge in BlurEdgeMode::ALL {
             for case in [(2_u32, 1.2_f32), (3_u32, 1.6_f32)] {
                 verify_convolve_case(
-                    &device,
+                    &mut queue,
                     &pipelines,
                     &mut reader,
                     format,
@@ -384,6 +386,7 @@ fn convolve_2d_matches_separable_rows_and_columns_on_interior_and_edges()
         }
     }
 
+    queue.wait_until_idle()?;
     assert_eq!(messenger.errors(), Vec::<String>::new());
     Ok(())
 }

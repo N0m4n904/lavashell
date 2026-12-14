@@ -17,8 +17,9 @@ fn calibrated_reply_merges_probe_pipelines_into_the_renderer_cache() -> Result<(
     let device = open_test_device()?;
     let renderer_cache = PipelineCache::new(&device, None)?;
     let mut pipelines = Pipelines::new(&renderer_cache, &ProgramLayer::default())?;
-    let copied = renderer_cache.copied()?;
-    let mut probe_pipelines = pipelines.sharing_shapes(copied.cache());
+    let (sibling_device, sibling_queue) = device.create_sibling()?;
+    let sibling_cache = PipelineCache::new(&sibling_device, None)?;
+    let mut probe_pipelines = Pipelines::new(&sibling_cache, &ProgramLayer::default())?;
     let key = PipelineKey::Draw(
         Brushing::Shape,
         BlendRoute::SingleSource(BlendMode::SrcOver),
@@ -26,7 +27,10 @@ fn calibrated_reply_merges_probe_pipelines_into_the_renderer_cache() -> Result<(
         TargetFormat::Rgba8Srgb,
     );
     probe_pipelines.prepare([key])?;
-    let built_by_worker = copied.cache().pipelines_built();
+    let built_by_worker = sibling_cache.pipelines_built();
+    let pipeline_bytes = sibling_cache.bytes()?;
+    drop((probe_pipelines, sibling_cache, sibling_device));
+    sibling_queue.retire_device();
     assert_ne!(built_by_worker, 0);
     assert_eq!(renderer_cache.pipelines_built(), 0);
 
@@ -38,7 +42,6 @@ fn calibrated_reply_merges_probe_pipelines_into_the_renderer_cache() -> Result<(
     let (replies_tx, replies_rx) = mailbox();
     let probe_link = ProbeLink {
         cancelled: Arc::new(AtomicBool::new(false)),
-        built_pipelines: copied,
         requests: Some(requests_tx),
         replies: replies_rx,
         handle: None,
@@ -48,7 +51,11 @@ fn calibrated_reply_merges_probe_pipelines_into_the_renderer_cache() -> Result<(
     calibration.state = CalibrationState::Probing(probe_link);
 
     let costs = smaller_groups_much_faster()?;
-    let Ok(()) = replies_tx.deliver(ProbeReply::Calibrated(costs)) else {
+    let Ok(()) = replies_tx.deliver(ProbeReply::Calibrated {
+        costs,
+        pipeline_bytes,
+        built_pipelines: built_by_worker,
+    }) else {
         return Err(DeviceTestFailure::Missing("open reply mailbox"));
     };
 
@@ -60,9 +67,12 @@ fn calibrated_reply_merges_probe_pipelines_into_the_renderer_cache() -> Result<(
             .calibration
             .as_ref()
             .map(|calibration| &calibration.state),
-        Some(CalibrationState::Calibrated { .. })
+        Some(CalibrationState::Calibrated {
+            pending_switch: None,
+            ..
+        })
     ));
     assert!(measured.take().is_some());
-    assert!(requests_rx.take_arrived().is_ok());
+    assert!(requests_rx.take_arrived().is_err());
     Ok(())
 }

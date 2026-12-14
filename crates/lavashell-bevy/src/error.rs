@@ -75,6 +75,10 @@ pub enum Error {
     SceneBridgeMissing,
     #[error("scene export is not installed in the render sub-app")]
     ExportsMissing,
+    #[error("the shared Vulkan queue is not installed in the render sub-app")]
+    SharedQueueMissing,
+    #[error("the shared Vulkan queue is already borrowed")]
+    SharedQueueInUse,
     #[error("Bevy renders pipelined, so the overlay and the scene export cannot share its queue")]
     PipelinedRendering,
 }

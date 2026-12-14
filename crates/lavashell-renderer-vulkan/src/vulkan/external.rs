@@ -13,8 +13,8 @@ use allocation::Allocation;
 pub(crate) use allocation::SCENE_COLOR;
 use lavashell_renderer::FailureList;
 use lavashell_vulkan::{
-    BoundExternalImage, ExportableImage, ExternalRelease, HeldImage, Image, LentRelease,
-    PendingReturn, Recording, ReleaseLender, Status, Submitted,
+    BoundExternalImage, DeviceQueue, ExportableImage, ExternalRelease, HeldImage, Image,
+    LentRelease, PendingReturn, Recording, ReleaseLender, Status, Submitted,
 };
 pub use release::{CompletedRelease, PendingRelease, ReleaseProgress};
 use std::rc::Rc;
@@ -27,11 +27,12 @@ pub struct ExternalImage {
 
 impl ExternalImage {
     pub fn release(
+        queue: &mut DeviceQueue,
         recording: Recording,
         image: ExportableImage,
         lender: Arc<dyn ReleaseLender>,
     ) -> Result<Self, Error> {
-        let completed = PendingRelease::submit(recording, image, lender)?.wait()?;
+        let completed = PendingRelease::submit(queue, recording, image, lender)?.wait(queue)?;
         Ok(completed.image)
     }
 }
@@ -64,18 +65,23 @@ struct Released {
 }
 
 impl Released {
-    fn status(&self) -> Result<Status, lavashell_vulkan::Error> {
+    fn status(&self, queue: &mut DeviceQueue) -> Result<Status, lavashell_vulkan::Error> {
         Ok(
-            match (self.acquired.status()?, self.handed_back.status()?) {
+            match (
+                self.acquired.status(queue)?,
+                self.handed_back.status(queue)?,
+            ) {
                 (Status::Complete, Status::Complete) => Status::Complete,
                 _ => Status::Pending,
             },
         )
     }
 
-    fn reclaim(self) -> Result<(), Error> {
-        let acquired = self.acquired.reclaim().map_err(Error::ReleaseSceneStatus)?;
-        let handed_back = (self.handed_back.finish()).map_err(Error::ReleaseSceneStatus)?;
+    fn reclaim(self, queue: &mut DeviceQueue) -> Result<(), Error> {
+        let acquired = queue
+            .wait_for(self.acquired)
+            .map_err(Error::ReleaseSceneStatus)?;
+        let handed_back = (self.handed_back.finish(queue)).map_err(Error::ReleaseSceneStatus)?;
         self.allocation.returned([acquired, handed_back]);
         Ok(())
     }
@@ -101,17 +107,18 @@ impl Imports {
         self.allocations.clear();
     }
 
-    fn drop_finished(&mut self) -> Result<(), Error> {
+    fn drop_finished(&mut self, queue: &mut DeviceQueue) -> Result<(), Error> {
         let mut failures = FailureList::default();
         failures.add(finish_completed(
             &mut self.evicted,
+            queue,
             |evicted| &evicted.completion,
-            Evicted::finish,
+            |evicted, _| evicted.finish(),
         ));
         for released in std::mem::take(&mut self.released) {
-            match released.status() {
+            match released.status(queue) {
                 Ok(Status::Pending) => self.released.push(released),
-                Ok(Status::Complete) => failures.add(released.reclaim()),
+                Ok(Status::Complete) => failures.add(released.reclaim(queue)),
                 Err(error) => {
                     self.released.push(released);
                     failures.push(Error::ReleaseSceneStatus(error));
@@ -141,24 +148,28 @@ pub(super) struct Lease {
 
 impl Drop for Lease {
     fn drop(&mut self) {
-        if let Some(leased) = self.leased.take() {
-            let _dropped_after_the_renderer = self.hand_back.defer(leased);
+        if let Some(leased) = self.leased.take()
+            && let Err(leased) = self.hand_back.defer(leased)
+        {
+            drop(leased);
         }
     }
 }
 
 impl VulkanRenderer {
     pub fn poll_scene_imports(&mut self) -> Result<(), Error> {
+        self.queue.poll_retired();
         let queued = self.imported.queued.take_deferred();
         let mut failures = FailureList::default();
         failures.add(self.hand_back(queued));
-        failures.add(self.imported.drop_finished());
+        failures.add(self.imported.drop_finished(&mut self.queue));
         failures.add(self.evict_dropped());
         failures.into_result()
     }
 
     fn hand_back(&mut self, queued: Vec<Leased>) -> Result<(), Error> {
         let imports = &mut self.imported;
+        let queue = &mut self.queue;
         let mut failures = FailureList::default();
         let unreleased = std::mem::take(&mut imports.unreleased);
         for Leased {
@@ -168,7 +179,7 @@ impl VulkanRenderer {
         } in unreleased.into_iter().chain(queued)
         {
             let handed_back = match allocation.recording() {
-                Ok(recording) => held.release(recording),
+                Ok(recording) => held.release(queue, recording),
                 Err(error) => Err((Box::new(held), error)),
             };
             match handed_back {
@@ -202,7 +213,7 @@ impl VulkanRenderer {
             return Ok(());
         }
         let allocations = dropped.into_iter().map(|imported| imported.allocation);
-        match Completion::after_submitted(&self.device) {
+        match Completion::after_submitted(&mut self.queue) {
             Ok(completion) => {
                 imports.evicted.push(Evicted {
                     completion,
@@ -225,7 +236,7 @@ impl VulkanRenderer {
     ) -> Result<PendingScene, Error> {
         self.poll_scene_imports()?;
         let allocation = self.imported_allocation(external.lent.release())?;
-        let (acquired, held) = allocation.acquire(external.lent)?;
+        let (acquired, held) = allocation.acquire(&mut self.queue, external.lent)?;
         let bound = allocation.bound(&held);
         let lease = Lease {
             leased: Some(Leased {

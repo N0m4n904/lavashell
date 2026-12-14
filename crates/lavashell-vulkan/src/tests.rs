@@ -4,7 +4,7 @@ use ash::vk;
 use lavashell_enum_values::FlagSet;
 use lavashell_test_ash::{DebugMessenger, SoleDeviceError, SpirvValError};
 use std::ffi::CStr;
-use std::num::{NonZeroU32, TryFromIntError};
+use std::num::TryFromIntError;
 use std::ops::Deref;
 use std::sync::{Arc, Mutex, PoisonError};
 
@@ -23,6 +23,7 @@ mod render_target;
 mod resident_image;
 mod robust_buffer_access;
 mod swapchain;
+mod timer;
 
 const EXTERNAL: [&std::ffi::CStr; 2] = [
     ash::khr::external_memory_fd::NAME,
@@ -30,7 +31,7 @@ const EXTERNAL: [&std::ffi::CStr; 2] = [
 ];
 
 #[derive(Debug, thiserror::Error)]
-enum TestError {
+pub(crate) enum TestError {
     #[error(transparent)]
     Vulkan(#[from] Error),
     #[error(transparent)]
@@ -122,7 +123,7 @@ fn validate_with_spirv_val(shader: &ValidatedShaderWords) -> Result<(), SpirvVal
     lavashell_test_ash::validate_spirv_words(shader.words())
 }
 
-struct RequireNoReportedErrors(InstanceMessages);
+pub(crate) struct RequireNoReportedErrors(InstanceMessages);
 
 impl Drop for RequireNoReportedErrors {
     fn drop(&mut self) {
@@ -134,9 +135,10 @@ impl Drop for RequireNoReportedErrors {
     }
 }
 
-struct ValidatedDevice {
-    device: Arc<Device>,
-    _errors: RequireNoReportedErrors,
+pub(crate) struct ValidatedDevice {
+    pub(crate) device: Arc<Device>,
+    pub(crate) queue: DeviceQueue,
+    pub(crate) errors: RequireNoReportedErrors,
 }
 
 impl Deref for ValidatedDevice {
@@ -147,7 +149,7 @@ impl Deref for ValidatedDevice {
     }
 }
 
-fn validated_instance(
+pub(crate) fn validated_instance(
     api_version: u32,
     extensions: &[&'static CStr],
 ) -> Result<(Arc<Instance>, RequireNoReportedErrors), TestError> {
@@ -163,20 +165,22 @@ fn validated_instance(
 }
 
 fn validated_device(
-    create: impl FnOnce(PhysicalDevice<'_>, u32) -> Result<Arc<Device>, Error>,
+    create: impl FnOnce(PhysicalDevice<'_>, u32) -> Result<(Arc<Device>, DeviceQueue), Error>,
 ) -> Result<ValidatedDevice, TestError> {
     validated_device_through(vk::API_VERSION_1_2, create)
 }
 
 fn validated_device_through(
     api_version: u32,
-    create: impl FnOnce(PhysicalDevice<'_>, u32) -> Result<Arc<Device>, Error>,
+    create: impl FnOnce(PhysicalDevice<'_>, u32) -> Result<(Arc<Device>, DeviceQueue), Error>,
 ) -> Result<ValidatedDevice, TestError> {
     let (instance, errors) = validated_instance(api_version, &[])?;
     let (physical, queue_family) = sole_graphics_device(&instance)?;
+    let (device, queue) = create(physical, queue_family)?;
     Ok(ValidatedDevice {
-        device: create(physical, queue_family)?,
-        _errors: errors,
+        device,
+        queue,
+        errors,
     })
 }
 
@@ -187,7 +191,7 @@ fn device() -> Result<ValidatedDevice, TestError> {
     )
 }
 
-fn device_with(
+pub(crate) fn device_with(
     extensions: &[&'static CStr],
     features: Features,
 ) -> Result<ValidatedDevice, TestError> {
@@ -279,6 +283,7 @@ fn a_device_enables_the_requested_features_that_the_physical_device_supports()
 
 fn released_red(
     producer: &Arc<Device>,
+    queue: &mut DeviceQueue,
     exportable: ExportableImage,
 ) -> Result<ExternalRelease, TestError> {
     let mut recording = Commands::new(producer)?.record()?;
@@ -287,7 +292,7 @@ fn released_red(
         float32: [1.0, 0.0, 0.0, 1.0],
     };
     recording.clear(&exportable, red)?;
-    let (release, commands) = exportable.release(recording)?.finish()?;
+    let (release, commands) = exportable.release(queue, recording)?.finish(queue)?;
     assert!(Arc::ptr_eq(commands.device(), producer));
     Ok(release)
 }
@@ -319,14 +324,16 @@ fn lent(release: ExternalRelease, lender: &Arc<TakenBack>) -> LentRelease {
 #[test]
 fn a_lent_release_dropped_before_it_is_acquired_goes_back_to_its_lender_once()
 -> Result<(), TestError> {
-    let producer = device()?;
+    let mut producer = device()?;
     let lender = Arc::new(TakenBack::default());
-    let release = released_red(&producer, Image::exportable(&producer, &description())?)?;
+    let exportable = Image::exportable(&producer, &description())?;
+    let release = released_red(&producer.device, &mut producer.queue, exportable)?;
     drop(lent(release, &lender));
     let mut recording = Commands::new(&producer)?.record()?;
     let exportable = recording.reacquire(lender.only_release()?)?;
-    drop(recording.finish()?.submit()?.reclaim()?);
-    released_red(&producer, exportable).map(drop)
+    let submitted = recording.finish()?.submit(&mut producer.queue)?;
+    drop(producer.queue.wait_for(submitted)?);
+    released_red(&producer.device, &mut producer.queue, exportable).map(drop)
 }
 
 #[test]
@@ -359,10 +366,10 @@ fn an_opaque_fd_exported_under_another_driver_of_the_same_device_is_refused_on_i
 
 #[test]
 fn a_cleared_image_is_released_imported_by_another_device_and_returned() -> Result<(), TestError> {
-    let producer = device()?;
-    let consumer = device()?;
+    let mut producer = device()?;
+    let mut consumer = device()?;
     let exportable = Image::exportable(&producer, &description())?;
-    let release = released_red(&producer, exportable)?;
+    let release = released_red(&producer.device, &mut producer.queue, exportable)?;
     assert_eq!(release.description(), description());
     let imported = ImportedImage::new(&consumer, &release)?;
     let mut recording = Commands::new(&consumer)?.record()?;
@@ -373,51 +380,57 @@ fn a_cleared_image_is_released_imported_by_another_device_and_returned() -> Resu
         QueueFamily::Device,
     );
     recording.transition(&held, sampled)?;
-    let commands = (held.release(recording))
+    let commands = (held.release(&mut consumer.queue, recording))
         .map_err(|(_unreleased_image, error)| error)?
-        .finish()?;
+        .finish(&mut consumer.queue)?;
     assert!(Arc::ptr_eq(commands.device(), &consumer));
     let mut recording = Commands::new(&producer)?.record()?;
     let exportable = recording.reacquire(lender.only_release()?)?;
     recording.transition(&exportable, sampled)?;
-    let commands = recording.finish()?.submit()?.reclaim()?;
+    let submitted = recording.finish()?.submit(&mut producer.queue)?;
+    let commands = producer.queue.wait_for(submitted)?;
     assert!(Arc::ptr_eq(commands.device(), &producer));
-    released_red(&producer, exportable).map(drop)
+    released_red(&producer.device, &mut producer.queue, exportable).map(drop)
 }
 
 #[test]
 fn a_held_image_is_released_by_a_recording_other_than_the_one_that_acquired_it()
 -> Result<(), TestError> {
-    let producer = device()?;
-    let consumer = device()?;
-    let release = released_red(&producer, Image::exportable(&producer, &description())?)?;
+    let mut producer = device()?;
+    let mut consumer = device()?;
+    let exportable = Image::exportable(&producer, &description())?;
+    let release = released_red(&producer.device, &mut producer.queue, exportable)?;
     let imported = ImportedImage::new(&consumer, &release)?;
     let mut acquiring = Commands::new(&consumer)?.record()?;
     let lender = Arc::new(TakenBack::default());
     let held = acquiring.acquire(&imported, lent(release, &lender), vk::ImageLayout::GENERAL)?;
-    let acquired = acquiring.finish()?.submit()?.reclaim()?;
-    let _released_by_the_consumer = (held.release(acquired.record()?))
+    let submitted = acquiring.finish()?.submit(&mut consumer.queue)?;
+    let acquired = consumer.queue.wait_for(submitted)?;
+    let _released_by_the_consumer = (held.release(&mut consumer.queue, acquired.record()?))
         .map_err(|(_unreleased_image, error)| error)?
-        .finish()?;
+        .finish(&mut consumer.queue)?;
     let mut recording = Commands::new(&producer)?.record()?;
     let exportable = recording.reacquire(lender.only_release()?)?;
-    drop(recording.finish()?.submit()?.reclaim()?);
-    released_red(&producer, exportable).map(drop)
+    let submitted = recording.finish()?.submit(&mut producer.queue)?;
+    drop(producer.queue.wait_for(submitted)?);
+    released_red(&producer.device, &mut producer.queue, exportable).map(drop)
 }
 
 #[test]
 fn a_held_image_is_not_released_while_a_copy_of_its_resident_binds_it() -> Result<(), TestError> {
-    let producer = device()?;
-    let consumer = device()?;
-    let release = released_red(&producer, Image::exportable(&producer, &description())?)?;
+    let mut producer = device()?;
+    let mut consumer = device()?;
+    let exportable = Image::exportable(&producer, &description())?;
+    let release = released_red(&producer.device, &mut producer.queue, exportable)?;
     let imported = ImportedImage::new(&consumer, &release)?;
     let mut acquiring = Commands::new(&consumer)?.record()?;
     let lent = lent(release, &Arc::default());
     let held = acquiring.acquire(&imported, lent, vk::ImageLayout::GENERAL)?;
-    let acquired = acquiring.finish()?.submit()?.reclaim()?;
+    let submitted = acquiring.finish()?.submit(&mut consumer.queue)?;
+    let acquired = consumer.queue.wait_for(submitted)?;
     let _bound = Arc::clone(held.resident());
     assert!(matches!(
-        held.release(acquired.record()?),
+        held.release(&mut consumer.queue, acquired.record()?),
         Err((_, Error::HeldImageBound))
     ));
     Ok(())
@@ -425,15 +438,24 @@ fn a_held_image_is_not_released_while_a_copy_of_its_resident_binds_it() -> Resul
 
 #[test]
 fn a_release_of_another_image_is_not_acquired() -> Result<(), TestError> {
-    let producer = device()?;
+    let mut producer = device()?;
     let consumer = device()?;
-    let released = || released_red(&producer, Image::exportable(&producer, &description())?);
-    let imported = ImportedImage::new(&consumer, &released()?)?;
+    let first = released_red(
+        &producer.device,
+        &mut producer.queue,
+        Image::exportable(&producer.device, &description())?,
+    )?;
+    let imported = ImportedImage::new(&consumer, &first)?;
+    let second = released_red(
+        &producer.device,
+        &mut producer.queue,
+        Image::exportable(&producer.device, &description())?,
+    )?;
     let mut recording = Commands::new(&consumer)?.record()?;
     assert!(matches!(
         recording.acquire(
             &imported,
-            lent(released()?, &Arc::default()),
+            lent(second, &Arc::default()),
             vk::ImageLayout::GENERAL
         ),
         Err(Error::ForeignRelease)
@@ -463,91 +485,18 @@ fn a_recording_refuses_images_it_knows_nothing_about() -> Result<(), TestError> 
     Ok(())
 }
 
-fn timer(device: &Arc<Device>, spans: NonZeroU32) -> Result<Arc<GpuTimer>, TestError> {
-    Ok(Arc::new(GpuTimer::new(&device.timestamp_clock()?, spans)?))
-}
-
-#[test]
-fn a_timer_reads_the_time_of_each_span_its_recording_stamped_again_after_a_reset()
--> Result<(), TestError> {
-    let device = device()?;
-    let timer = timer(&device, NonZeroU32::MIN.saturating_add(1))?;
-    let mut commands = Commands::new(&device)?;
-    for _ in 0..2 {
-        let mut recording = commands.record()?;
-        recording.reset_timer(&timer)?;
-        for span in 0..2 {
-            recording.stamp_timer(&timer, span, SpanEdge::Start)?;
-            recording.stamp_timer(&timer, span, SpanEdge::End)?;
-        }
-        let (reclaimed, span_times) = recording.finish()?.submit()?.reclaim_timed(&timer)?;
-        assert!(matches!(
-            span_times.as_slice(),
-            [SpanTime::Elapsed(_), SpanTime::Elapsed(_)]
-        ));
-        commands = reclaimed;
-    }
-    Ok(())
-}
-
-#[test]
-fn a_timer_reads_only_through_a_submission_that_reset_it_and_only_the_spans_it_stamped()
--> Result<(), TestError> {
-    let device = device()?;
-    let timer = timer(&device, NonZeroU32::MIN.saturating_add(1))?;
-    let untimed = Commands::new(&device)?.record()?.finish()?.submit()?;
-    assert!(matches!(
-        untimed.reclaim_timed(&timer),
-        Err(Error::TimerNotReset)
-    ));
-    let mut recording = Commands::new(&device)?.record()?;
-    recording.reset_timer(&timer)?;
-    recording.stamp_timer(&timer, 0, SpanEdge::Start)?;
-    recording.stamp_timer(&timer, 0, SpanEdge::End)?;
-    recording.stamp_timer(&timer, 1, SpanEdge::Start)?;
-    let (_commands, span_times) = recording.finish()?.submit()?.reclaim_timed(&timer)?;
-    assert!(matches!(
-        span_times.as_slice(),
-        [SpanTime::Elapsed(_), SpanTime::Unstamped]
-    ));
-    Ok(())
-}
-
-#[test]
-fn a_recording_stamps_only_the_spans_of_a_timer_it_reset_and_each_edge_once()
--> Result<(), TestError> {
-    let device = device()?;
-    let timer = timer(&device, NonZeroU32::MIN)?;
-    let mut recording = Commands::new(&device)?.record()?;
-    assert!(matches!(
-        recording.stamp_timer(&timer, 0, SpanEdge::Start),
-        Err(Error::TimerNotReset)
-    ));
-    recording.reset_timer(&timer)?;
-    assert!(matches!(
-        recording.stamp_timer(&timer, 1, SpanEdge::Start),
-        Err(Error::TimerSpan { span: 1, .. })
-    ));
-    recording.stamp_timer(&timer, 0, SpanEdge::Start)?;
-    assert!(matches!(
-        recording.stamp_timer(&timer, 0, SpanEdge::Start),
-        Err(Error::TimerStampedTwice {
-            span: 0,
-            edge: SpanEdge::Start
-        })
-    ));
-    Ok(())
-}
-
 #[test]
 fn a_signal_completes_after_the_work_before_it() -> Result<(), TestError> {
-    let device = device()?;
-    let signal = device.signal()?;
-    signal.wait()?;
-    assert_eq!(signal.status()?, Status::Complete);
-    let exported = device.signal_sync_fd()?;
-    exported.submission.wait()?;
-    assert_eq!(exported.submission.status()?, Status::Complete);
+    let mut device = device()?;
+    let signal = device.queue.signal()?;
+    device.queue.wait_for_submission(&signal)?;
+    assert_eq!(signal.status(&mut device.queue)?, Status::Complete);
+    let exported = device.queue.signal_sync_fd()?;
+    device.queue.wait_for_submission(&exported.submission)?;
+    assert_eq!(
+        exported.submission.status(&mut device.queue)?,
+        Status::Complete
+    );
     Ok(())
 }
 

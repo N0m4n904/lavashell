@@ -3,7 +3,7 @@ use crate::debug_messenger::DebugMessenger;
 use crate::test_device::{TestDeviceError, open_test_device};
 use ash::vk;
 use lavashell_actor::lock_ignoring_poison;
-use lavashell_vulkan::{Device, Features, HostDevice, HostInstance, KeepAlive};
+use lavashell_vulkan::{Device, DeviceQueue, Features, HostDevice, HostInstance, KeepAlive};
 use std::sync::{Arc, Mutex};
 
 static REPORTED_GRANULARITIES: Mutex<Vec<ReportedGranularity>> = Mutex::new(Vec::new());
@@ -20,8 +20,8 @@ struct RegisteredDevice {
 
 pub fn open_test_device_reporting_render_area_tiles<const WIDTH: u32, const HEIGHT: u32>(
     features: Features,
-) -> Result<(Arc<Device>, DebugMessenger), TestDeviceError> {
-    let (owned, messenger) = open_test_device(features)?;
+) -> Result<(Arc<Device>, DeviceQueue, DebugMessenger), TestDeviceError> {
+    let (owned, owned_queue, messenger) = open_test_device(features)?;
     let tables = owned.ash();
     lock_ignoring_poison(&REPORTED_GRANULARITIES).push(ReportedGranularity {
         device: tables.handle(),
@@ -57,12 +57,13 @@ pub fn open_test_device_reporting_render_area_tiles<const WIDTH: u32, const HEIG
         features: owned.features(),
         keep_alive: registered(owned),
     };
+    owned_queue.retire_device();
     // SAFETY: The handles come from the owned device and its instance, which `keep_alive` holds until the borrowed
     // device drops, so they stay valid as long as it exists. They describe that device with the extensions and
-    // features it was created with. The owned device is never returned, so every use of its queue goes through the
-    // borrowed device, which serializes it.
-    let borrowed = unsafe { Device::borrow(host) };
-    Ok((borrowed, messenger))
+    // features it was created with. `owned_queue` is retired right above and never used again, so every use of the
+    // queue goes through the returned `DeviceQueue`, which serializes it.
+    let (borrowed, borrowed_queue) = unsafe { Device::borrow(host) };
+    Ok((borrowed, borrowed_queue, messenger))
 }
 
 fn registered(owned: Arc<Device>) -> KeepAlive {

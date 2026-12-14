@@ -2,18 +2,20 @@
 mod probing;
 
 use super::probe_scenes::{PROBE_FRAME, PROBE_SIDE, ProbeScene, ProbeSize};
+use crate::error::BackendStep;
 use crate::frame_slots::FrameCompletion;
 use crate::output_encode::OutputTexels;
-use crate::pipelines::PipelineKey;
+use crate::pipelines::Pipelines;
 use crate::surface_state::created;
 use crate::{VulkanDrawBackend, VulkanDrawError};
 use ash::vk;
 use lavashell_actor::{Actor, Closed, Flow, Merge, MergeEffect, Sender};
-use lavashell_draw::{DrawError, ExecutionPlan};
+use lavashell_draw::{DrawError, ExecutionPlan, ProgramLayer};
 use lavashell_draw_gpu::CostTable;
-use lavashell_draw_shaders::Partition;
 use lavashell_error_chain::message_chain;
-use lavashell_vulkan::{Commands, Device, GraphicsPipeline, Image, ImageDescription, RenderTarget};
+use lavashell_vulkan::{
+    Commands, Device, DeviceQueue, Image, ImageDescription, PipelineCache, RenderTarget,
+};
 use probing::{FrameTiming, ProbeFrame, Probing};
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
@@ -23,26 +25,19 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 pub(crate) enum ProbeRequest {
-    Tick {
-        gpu_headroom: Option<Duration>,
-    },
-    Prebuild {
-        partition: Arc<Partition>,
-        keys: Vec<PipelineKey>,
-    },
+    Tick { gpu_headroom: Option<Duration> },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum ProbeRequestKind {
     Tick,
-    Prebuild,
 }
 
 pub(crate) enum ProbeReply {
-    Calibrated(CostTable),
-    Prebuilt {
-        partition: Arc<Partition>,
-        pipelines: Vec<(PipelineKey, Arc<GraphicsPipeline>)>,
+    Calibrated {
+        costs: CostTable,
+        pipeline_bytes: Vec<u8>,
+        built_pipelines: u64,
     },
 }
 
@@ -77,14 +72,22 @@ struct ProbeSession {
     plans: HashMap<ProbeScene, (ProbeSize, ExecutionPlan)>,
 }
 
+struct OpenedProbe {
+    session: ProbeSession,
+    backend: VulkanDrawBackend,
+    queue: DeviceQueue,
+}
+
 enum ProbeSessionState {
-    Unstarted,
-    Active(Box<ProbeSession>),
+    Unstarted {
+        device: Arc<Device>,
+        cache_bytes: Vec<u8>,
+    },
+    Active(Box<OpenedProbe>),
     Finished,
 }
 
 pub(crate) struct ProbeWorker {
-    backend: VulkanDrawBackend,
     session: ProbeSessionState,
     replies: Sender<ProbeReply>,
     cancelled: Arc<AtomicBool>,
@@ -96,7 +99,6 @@ impl Merge for ProbeRequest {
     fn effect(&self) -> MergeEffect<Self::Key> {
         MergeEffect::Overwrites(match self {
             Self::Tick { .. } => ProbeRequestKind::Tick,
-            Self::Prebuild { .. } => ProbeRequestKind::Prebuild,
         })
     }
 }
@@ -109,7 +111,10 @@ impl Merge for ProbeReply {
     }
 }
 
-fn probe_target(device: &Arc<Device>) -> Result<RenderTarget, VulkanDrawError> {
+fn probe_target(
+    device: &Arc<Device>,
+    queue: &mut DeviceQueue,
+) -> Result<RenderTarget, VulkanDrawError> {
     let image = created(Image::new(
         device,
         &ImageDescription {
@@ -124,9 +129,9 @@ fn probe_target(device: &Arc<Device>) -> Result<RenderTarget, VulkanDrawError> {
     let mut recording = created(Commands::new(device).and_then(Commands::record))?;
     created(recording.discard(&image, PROBE_RESTING))?;
     let (submitted, target) = created((recording.finish()).and_then(|recorded| {
-        recorded.submit_as_render_target(&image, PROBE_RESTING, PROBE_COLOR_SPACE)
+        recorded.submit_as_render_target(queue, &image, PROBE_RESTING, PROBE_COLOR_SPACE)
     }))?;
-    drop(created(submitted.reclaim())?);
+    drop(created(queue.wait_for(submitted))?);
     Ok(target)
 }
 
@@ -157,11 +162,11 @@ fn clock_floor(device: &Arc<Device>) -> Result<Duration, ProbeFailure> {
 }
 
 impl ProbeSession {
-    fn new(device: &Arc<Device>) -> Result<Self, ProbeFailure> {
+    fn new(device: &Arc<Device>, queue: &mut DeviceQueue) -> Result<Self, ProbeFailure> {
         let clock_floor = clock_floor(device)?;
         Ok(Self {
             probing: Probing::new(clock_floor),
-            target: probe_target(device).map_err(DrawError::from)?,
+            target: probe_target(device, queue).map_err(DrawError::from)?,
             plans: HashMap::new(),
         })
     }
@@ -169,6 +174,7 @@ impl ProbeSession {
     fn draw(
         &mut self,
         backend: &mut VulkanDrawBackend,
+        queue: &mut DeviceQueue,
         frame: ProbeFrame,
     ) -> Result<FrameTiming, ProbeFailure> {
         backend.route_by(Arc::new(frame.partition()));
@@ -182,7 +188,8 @@ impl ProbeSession {
             }
             Entry::Vacant(missing) => &missing.insert((size, scene.plan(size)?)).1,
         };
-        let drawn = backend.draw_frame(&mut self.target, plan, FrameCompletion::Awaited)?;
+        let drawn = backend.draw_frame(&mut self.target, queue, plan, FrameCompletion::Awaited)?;
+        queue.poll_retired();
         let wall = drawn.submitted_until_finished;
         match drawn.completed.timings {
             Ok(timings) => (timings.finished.iter())
@@ -207,72 +214,138 @@ impl ProbeSession {
 
 impl ProbeWorker {
     pub(crate) const fn start(
-        backend: VulkanDrawBackend,
+        device: Arc<Device>,
+        cache_bytes: Vec<u8>,
         replies: Sender<ProbeReply>,
         cancelled: Arc<AtomicBool>,
     ) -> Self {
         Self {
-            backend,
-            session: ProbeSessionState::Unstarted,
+            session: ProbeSessionState::Unstarted {
+                device,
+                cache_bytes,
+            },
             replies,
             cancelled,
         }
     }
 
     fn should_stop(&self) -> bool {
-        self.cancelled.load(Ordering::Acquire) || self.backend.resources.device.is_lost()
+        let queue_lost = match &self.session {
+            ProbeSessionState::Active(opened) => opened.queue.is_lost(),
+            ProbeSessionState::Unstarted { .. } | ProbeSessionState::Finished => false,
+        };
+        self.cancelled.load(Ordering::Acquire) || queue_lost
     }
 
     fn ensure_session(&mut self) -> Result<(), ProbeFailure> {
-        if matches!(self.session, ProbeSessionState::Unstarted) {
-            let started = ProbeSession::new(&self.backend.resources.device)?;
-            self.session = ProbeSessionState::Active(Box::new(started));
-        }
+        let ProbeSessionState::Unstarted { .. } = &self.session else {
+            return Ok(());
+        };
+        let ProbeSessionState::Unstarted {
+            device,
+            cache_bytes,
+        } = std::mem::replace(&mut self.session, ProbeSessionState::Finished)
+        else {
+            return Ok(());
+        };
+        let (sibling_device, mut sibling_queue) = device
+            .create_sibling()
+            .map_err(VulkanDrawError::at(BackendStep::CreatePipelines))
+            .map_err(DrawError::from)?;
+        let sibling_cache = PipelineCache::new(&sibling_device, Some(&cache_bytes))
+            .map_err(VulkanDrawError::at(BackendStep::CreatePipelines))
+            .map_err(DrawError::from)?;
+        let sibling_pipelines =
+            Pipelines::new(&sibling_cache, &ProgramLayer::default()).map_err(DrawError::from)?;
+        let backend = VulkanDrawBackend::probing(sibling_pipelines).map_err(DrawError::from)?;
+        let session = ProbeSession::new(&sibling_device, &mut sibling_queue)?;
+        self.session = ProbeSessionState::Active(Box::new(OpenedProbe {
+            session,
+            backend,
+            queue: sibling_queue,
+        }));
         Ok(())
+    }
+
+    fn retire_session(&mut self) {
+        if !matches!(self.session, ProbeSessionState::Active(_)) {
+            return;
+        }
+        if let ProbeSessionState::Active(opened) =
+            std::mem::replace(&mut self.session, ProbeSessionState::Finished)
+        {
+            let OpenedProbe {
+                session,
+                mut backend,
+                queue,
+            } = *opened;
+            backend.retire_surface(session.target.key());
+            drop(session);
+            drop(backend);
+            queue.retire_device();
+        }
     }
 
     fn probe_once(&mut self, gpu_headroom: Option<Duration>) -> Result<Flow, ProbeFailure> {
         if self.should_stop() {
+            self.retire_session();
             return Ok(Flow::Stop);
         }
         self.ensure_session()?;
-        let ProbeSessionState::Active(session) = &mut self.session else {
+        let ProbeSessionState::Active(opened) = &mut self.session else {
             return Ok(Flow::Continue);
         };
-        session.probing.observe_gpu_headroom(gpu_headroom);
-        let Some(frame) = session.probing.next_frame() else {
+        opened.session.probing.observe_gpu_headroom(gpu_headroom);
+        let Some(frame) = opened.session.probing.next_frame() else {
             return Ok(Flow::Continue);
         };
-        let time = session.draw(&mut self.backend, frame)?;
-        let Some(table) = session.probing.record(time)? else {
+        let time = opened
+            .session
+            .draw(&mut opened.backend, &mut opened.queue, frame)?;
+        let Some(costs) = opened.session.probing.record(time)? else {
             return Ok(Flow::Continue);
         };
-        if let ProbeSessionState::Active(finished) =
+        let ProbeSessionState::Active(finished) =
             std::mem::replace(&mut self.session, ProbeSessionState::Finished)
-        {
-            self.backend.retire_surface(finished.target.key());
-        }
-        self.replies.deliver(ProbeReply::Calibrated(table))?;
-        Ok(Flow::Continue)
-    }
-
-    fn prebuild(
-        &mut self,
-        partition: Arc<Partition>,
-        keys: Vec<PipelineKey>,
-    ) -> Result<Flow, ProbeFailure> {
-        for &key in &keys {
-            if self.should_stop() {
-                return Ok(Flow::Stop);
+        else {
+            return Ok(Flow::Stop);
+        };
+        let OpenedProbe {
+            session,
+            mut backend,
+            queue,
+        } = *finished;
+        backend.retire_surface(session.target.key());
+        let cache = backend.pipelines().cache();
+        let built_pipelines = cache.pipelines_built();
+        let pipeline_bytes = match cache.bytes() {
+            Ok(bytes) => bytes,
+            Err(failure) => {
+                if !failure.is_device_lost() {
+                    log::warn!(
+                        "the draw backend does not keep the pipelines built during shader \
+                         calibration in its pipeline cache; the cause: {}",
+                        message_chain(&failure)
+                    );
+                }
+                Vec::new()
             }
-            self.backend.pipelines_mut().prepare([key])?;
-        }
-        let pipelines = self.backend.pipelines().built(keys);
-        self.replies.deliver(ProbeReply::Prebuilt {
-            partition,
-            pipelines,
+        };
+        drop(session);
+        drop(backend);
+        queue.retire_device();
+        self.replies.deliver(ProbeReply::Calibrated {
+            costs,
+            pipeline_bytes,
+            built_pipelines,
         })?;
-        Ok(Flow::Continue)
+        Ok(Flow::Stop)
+    }
+}
+
+impl Drop for ProbeWorker {
+    fn drop(&mut self) {
+        self.retire_session();
     }
 }
 
@@ -283,7 +356,6 @@ impl Actor for ProbeWorker {
     fn handle(&mut self, input: ProbeRequest) -> Result<Flow, ProbeFailure> {
         match input {
             ProbeRequest::Tick { gpu_headroom } => self.probe_once(gpu_headroom),
-            ProbeRequest::Prebuild { partition, keys } => self.prebuild(partition, keys),
         }
     }
 }

@@ -11,7 +11,9 @@ use lavashell_test_draw_reference::from_f16_bits;
 use lavashell_test_vulkan_readback::{
     ImageContents, ReadableImageRequest, ReadableTarget, Reader, TargetRest,
 };
-use lavashell_vulkan::{ColorFormat, Device, ExternalBindings, OfferedDevice, RenderTarget};
+use lavashell_vulkan::{
+    ColorFormat, Device, DeviceQueue, ExternalBindings, OfferedDevice, QueuedTarget,
+};
 
 const WORKING_FORMAT: ColorFormat = ColorFormat::R16G16B16A16Sfloat;
 
@@ -69,6 +71,7 @@ impl CapturingBackend {
     fn drawn_twin(
         &mut self,
         device: &Arc<Device>,
+        queue: &mut DeviceQueue,
         extent: vk::Extent2D,
         external: &ExternalBindings,
         plan: &ExecutionPlan,
@@ -91,25 +94,26 @@ impl CapturingBackend {
                     usage: TWIN_USAGE,
                     contents: ImageContents::Cleared([0.0; 4]),
                 };
-                twin.insert(reader.target(device, &request, WORKING_COLOR_SPACE, RESTING)?)
+                twin.insert(reader.target(device, queue, &request, WORKING_COLOR_SPACE, RESTING)?)
             }
         };
         let _twin_frame: CompletedFrame = twin.draw(|target| {
             for (id, image) in external {
                 target.bind_external(id.clone(), image.clone());
             }
-            presenting.execute_plan(target, plan)
+            presenting.execute_plan(&mut target.on(queue), plan)
         })??;
-        working_of(reader, twin, extent)
+        working_of(reader, queue, twin, extent)
     }
 }
 
 fn working_of(
     reader: &mut Reader,
+    queue: &mut DeviceQueue,
     twin: &ReadableTarget,
     extent: vk::Extent2D,
 ) -> Result<WorkingImage, TestError> {
-    let bytes = reader.read(twin)?;
+    let bytes = reader.read(twin, queue)?;
     let (texels, _partial_texel) = bytes.as_chunks::<8>();
     let pixels = (texels.iter())
         .map(
@@ -136,23 +140,24 @@ fn working_of(
     Ok(WorkingImage::from_pixels(extent, pixels)?)
 }
 
-impl CanvasBackend<RenderTarget> for CapturingBackend {
+impl CanvasBackend<QueuedTarget<'_>> for CapturingBackend {
     fn pass_timing(&self) -> Result<(), UntimedPasses> {
         self.presenting.pass_timing()
     }
 
     fn execute_plan(
         &mut self,
-        target: &mut RenderTarget,
+        queued: &mut QueuedTarget<'_>,
         plan: &ExecutionPlan,
     ) -> Result<CompletedFrame, CanvasError> {
+        let (target, queue) = queued.parts_mut();
         let external = target.take_external_bindings();
-        let twin = self.drawn_twin(target.device(), target.extent(), &external, plan);
+        let twin = self.drawn_twin(target.device(), queue, target.extent(), &external, plan);
         *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(twin);
         for (id, image) in external {
             target.bind_external(id, image);
         }
-        self.presenting.execute_plan(target, plan)
+        self.presenting.execute_plan(&mut target.on(queue), plan)
     }
 
     fn retire(&mut self, surface: &SurfaceKey) {
@@ -160,7 +165,7 @@ impl CanvasBackend<RenderTarget> for CapturingBackend {
     }
 }
 
-impl SurfaceBackend<RenderTarget, vk::SurfaceFormatKHR> for CapturingBackend {
+impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR> for CapturingBackend {
     fn surface_encoding(&self, format: vk::SurfaceFormatKHR) -> Option<OutputColorSpace> {
         self.presenting.surface_encoding(format)
     }

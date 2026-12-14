@@ -2,8 +2,8 @@
 #![forbid(unsafe_code)]
 use ash::vk;
 use lavashell_test_vulkan::{
-    DebugMessenger, ExternalEncoding, ForeignProducer, ForeignProducerError, TestDeviceError,
-    open_test_device, upload_external_image,
+    ExternalEncoding, ForeignProducer, ForeignProducerError, TestDeviceError, open_test_device,
+    upload_external_image,
 };
 use lavashell_vulkan::{Device, Error, Features, ForeignMemory, ForeignSampling, ResidentImage};
 use std::sync::Arc;
@@ -38,7 +38,7 @@ const RED_TEXELS: [u8; 16] = [
 fn on_test_device(
     test: impl FnOnce(&Arc<Device>) -> Result<(), ProducerTestFailure>,
 ) -> Result<(), ProducerTestFailure> {
-    let (device, messenger): (Arc<Device>, DebugMessenger) = open_test_device(Features::default())?;
+    let (device, _queue, messenger) = open_test_device(Features::default())?;
     test(&device)?;
     let errors = messenger.errors();
     if errors.is_empty() {

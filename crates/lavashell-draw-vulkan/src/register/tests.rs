@@ -2,7 +2,7 @@
 use super::{register, start_backend};
 use crate::frame_slots::FrameCompletion;
 use crate::pipelines::{PipelineKey, TargetFormat};
-use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device};
+use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
 use ash::vk;
 use lavashell_draw::{
     BlendMode, Clip, ClipShape, ClipSide, CornerRadii, DrawError, ExecutionPlan, FramePlanner,
@@ -81,7 +81,7 @@ const fn shape_key(group: ShaderGroup) -> PipelineKey {
 #[test]
 fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_restart()
 -> Result<(), RegisterTestError> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let mut registered = Store::default();
     register(&mut registered);
     let rect = rect_plan()?;
@@ -103,10 +103,11 @@ fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_r
         .clone();
 
     let mut first = start_backend(&registered, &first_offered, &device)?;
-    let mut target = create_render_target(&device, EXTENT)?;
-    let first_rect = first.draw_frame(&mut target, &rect, FrameCompletion::Awaited)?;
+    let mut target = create_render_target(&device, &mut queue, EXTENT)?;
+    let first_rect = first.draw_frame(&mut target, &mut queue, &rect, FrameCompletion::Awaited)?;
     assert!(first_rect.submitted_until_finished.is_some());
-    let first_clipped = first.draw_frame(&mut target, &clipped, FrameCompletion::Awaited)?;
+    let first_clipped =
+        first.draw_frame(&mut target, &mut queue, &clipped, FrameCompletion::Awaited)?;
     assert!(first_clipped.submitted_until_finished.is_some());
     first.retire_surface(target.key());
     let manifest = first_recorded
@@ -133,22 +134,36 @@ fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_r
     assert!(!second.pipelines().is_built(rects_key));
     assert!(!second.pipelines().is_built(clipped_key));
 
-    let mut second_target = create_render_target(&device, EXTENT)?;
-    let frame_one = second.draw_frame(&mut second_target, &rect, FrameCompletion::Awaited)?;
+    let mut second_target = create_render_target(&device, &mut queue, EXTENT)?;
+    let frame_one = second.draw_frame(
+        &mut second_target,
+        &mut queue,
+        &rect,
+        FrameCompletion::Awaited,
+    )?;
     assert!(frame_one.submitted_until_finished.is_some());
     assert!(second.pipelines().is_built(rects_key));
     assert!(!second.pipelines().is_built(clipped_key));
     let built_after_frame_one = second_cache.pipelines_built();
 
     while !second.pipelines().is_built(clipped_key) {
-        let drawn = second.draw_frame(&mut second_target, &rect, FrameCompletion::Awaited)?;
+        let drawn = second.draw_frame(
+            &mut second_target,
+            &mut queue,
+            &rect,
+            FrameCompletion::Awaited,
+        )?;
         assert!(drawn.submitted_until_finished.is_some());
     }
     assert_eq!(second_cache.pipelines_built(), built_after_frame_one + 1);
     let built_before_clipped = second_cache.pipelines_built();
 
-    let frame_clipped =
-        second.draw_frame(&mut second_target, &clipped, FrameCompletion::Awaited)?;
+    let frame_clipped = second.draw_frame(
+        &mut second_target,
+        &mut queue,
+        &clipped,
+        FrameCompletion::Awaited,
+    )?;
     assert!(frame_clipped.submitted_until_finished.is_some());
     second.retire_surface(second_target.key());
     assert_eq!(second_cache.pipelines_built(), built_before_clipped);

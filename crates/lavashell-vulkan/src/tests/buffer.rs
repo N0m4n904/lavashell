@@ -23,10 +23,10 @@ fn upload_buffer(device: &Arc<Device>, size: u64) -> Result<Arc<Buffer>, TestErr
 
 #[test]
 fn a_host_buffer_holds_what_the_host_writes_into_it() -> Result<(), TestError> {
-    let device = device()?;
+    let mut device = device()?;
     let buffer = upload_buffer(&device, 16)?;
     buffer.write(4, &[1, 2, 3, 4])?;
-    let held = read_buffer(&device, &buffer, 16)?;
+    let held = read_buffer(&device.device, &mut device.queue, &buffer, 16)?;
     assert_eq!(held.get(4..8), Some([1, 2, 3, 4].as_slice()));
     Ok(())
 }
@@ -84,7 +84,7 @@ fn a_buffer_fails_without_a_use() -> Result<(), TestError> {
 
 #[test]
 fn a_host_access_fails_while_a_pending_submission_uses_the_buffer() -> Result<(), TestError> {
-    let device = device()?;
+    let mut device = device()?;
     let image = image(
         &device,
         vk::Format::R8G8B8A8_UNORM,
@@ -94,9 +94,9 @@ fn a_host_access_fails_while_a_pending_submission_uses_the_buffer() -> Result<()
     let mut recording = Commands::new(&device)?.record()?;
     recording.discard(&image, vk::ImageLayout::GENERAL)?;
     recording.copy_buffer_to_image(&buffer, &image, whole()?)?;
-    let submitted = recording.finish()?.submit()?;
+    let submitted = recording.finish()?.submit(&mut device.queue)?;
     assert!(matches!(buffer.write(0, &[1]), Err(BufferError::InUse)));
-    let _commands: Commands = submitted.reclaim()?;
+    let _commands: Commands = device.queue.wait_for(submitted)?;
     buffer.write(0, &[1])?;
     Ok(())
 }
@@ -185,19 +185,27 @@ fn an_upload_fails_from_a_buffer_without_the_transfer_source_use() -> Result<(),
 }
 
 #[test]
-fn the_device_counts_the_memory_of_buffers_and_images_while_they_live() -> Result<(), TestError> {
-    let device = device()?;
-    let before = device.memory_in_use();
+fn a_dropped_submission_retires_its_buffer_and_image_once_the_queue_completes()
+-> Result<(), TestError> {
+    let mut device = device()?;
     let buffer = upload_buffer(&device, 64)?;
     let image = image(
         &device,
         vk::Format::R8G8B8A8_UNORM,
-        vk::ImageUsageFlags::TRANSFER_SRC,
+        vk::ImageUsageFlags::TRANSFER_DST,
     )?;
-    let living = device.memory_in_use();
-    assert_eq!(living.allocations, before.allocations + 2);
-    assert!(living.bytes >= before.bytes + 64 + 4 * 4 * 4, "{living:?}");
+    let weak_buffer = Arc::downgrade(&buffer);
+    let weak_image = Arc::downgrade(&image);
+    let mut recording = Commands::new(&device)?.record()?;
+    recording.discard(&image, vk::ImageLayout::GENERAL)?;
+    recording.copy_buffer_to_image(&buffer, &image, whole()?)?;
+    let submitted = recording.finish()?.submit(&mut device.queue)?;
     drop((buffer, image));
-    assert_eq!(device.memory_in_use(), before);
+    assert!(weak_buffer.upgrade().is_some());
+    assert!(weak_image.upgrade().is_some());
+    drop(submitted);
+    device.queue.wait_until_idle()?;
+    assert!(weak_buffer.upgrade().is_none());
+    assert!(weak_image.upgrade().is_none());
     Ok(())
 }

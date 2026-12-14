@@ -2,7 +2,7 @@
 use super::{PipelineKey, Pipelines, ProgramWords, TargetFormat};
 use crate::output_encode::OutputTexels;
 use crate::test_device::{
-    DeviceTestFailure, create_render_target, open_test_device, open_test_device_with,
+    DeviceTestFailure, create_render_target, open_test_device_and_queue, open_test_device_with,
 };
 use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
@@ -165,7 +165,7 @@ fn a_device_without_dual_source_blending_gets_no_dual_source_pipeline()
 #[test]
 fn a_frame_of_one_solid_rect_parses_only_the_program_it_draws_with() -> Result<(), DeviceTestFailure>
 {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let mut backend = VulkanDrawBackend::with_stores(
         &PipelineCache::new(&device, None)?,
         &ProgramLayer::default(),
@@ -186,8 +186,8 @@ fn a_frame_of_one_solid_rect_parses_only_the_program_it_draws_with() -> Result<(
         width: extent.width(),
         height: extent.height(),
     };
-    let mut target = create_render_target(&device, size)?;
-    let _completed = backend.execute_plan(&mut target, &plan)?;
+    let mut target = create_render_target(&device, &mut queue, size)?;
+    let _completed = backend.execute_plan(&mut target.on(&mut queue), &plan)?;
     let pipelines = &backend.resources.pipelines;
     let source_over = BlendRoute::SingleSource(BlendMode::SrcOver);
     let rects = MenuGroup::Rects.group();

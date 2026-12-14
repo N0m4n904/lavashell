@@ -2,7 +2,7 @@
 use super::{SIDE, gradient, read_working, readable_working_target, rounded, solid};
 use crate::VulkanDrawBackend;
 use crate::pipelines::Pipelines;
-use crate::test_device::{DeviceTestFailure, open_test_device};
+use crate::test_device::{DeviceTestFailure, open_test_device_and_queue};
 use lavashell_draw::{
     Clip, ClipShape, ClipSide, FillRule, FramePlanner, FrameSession, PathCommand, PathContour,
     PathData, PixelExtent, PixelRect, PositiveScalar, ProgramLayer, RetainedLeaf, RoundedRect,
@@ -16,7 +16,7 @@ use std::sync::Arc;
 #[test]
 fn outside_drop_shadow_and_exact_containment_match_under_full_and_specialized_partitions()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
     let mut backend =
         VulkanDrawBackend::probing(Pipelines::new(&cache, &ProgramLayer::default())?)?;
@@ -72,12 +72,12 @@ fn outside_drop_shadow_and_exact_containment_match_under_full_and_specialized_pa
     });
     let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
     let mut reader = Reader::new(&device)?;
-    let mut target = readable_working_target(&device, &mut reader)?;
+    let mut target = readable_working_target(&device, &mut queue, &mut reader)?;
     backend.route_by(Arc::new(Partition::full()));
-    let full = read_working(&mut backend, &mut reader, &mut target, &plan);
+    let full = read_working(&mut backend, &mut queue, &mut reader, &mut target, &plan);
     let checked = full.and_then(|full| {
         backend.route_by(Arc::new(Partition::specialized()));
-        let specialized = read_working(&mut backend, &mut reader, &mut target, &plan)?;
+        let specialized = read_working(&mut backend, &mut queue, &mut reader, &mut target, &plan)?;
         assert_eq!(specialized, full);
         Ok(())
     });

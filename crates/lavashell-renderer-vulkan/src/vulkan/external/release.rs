@@ -3,8 +3,8 @@
 use super::ExternalImage;
 use crate::Error;
 use lavashell_vulkan::{
-    Commands, ExportableImage, LentRelease, PendingExternalRelease, Recording, ReleaseLender,
-    Status,
+    Commands, DeviceQueue, ExportableImage, LentRelease, PendingExternalRelease, Recording,
+    ReleaseLender, Status,
 };
 use std::sync::Arc;
 
@@ -25,23 +25,24 @@ pub enum ReleaseProgress {
 
 impl PendingRelease {
     pub fn submit(
+        queue: &mut DeviceQueue,
         recording: Recording,
         image: ExportableImage,
         lender: Arc<dyn ReleaseLender>,
     ) -> Result<Self, Error> {
-        let release = (image.release(recording)).map_err(Error::ExportScene)?;
+        let release = (image.release(queue, recording)).map_err(Error::ExportScene)?;
         Ok(Self { release, lender })
     }
 
-    pub fn poll(self) -> Result<ReleaseProgress, Error> {
-        match self.release.status().map_err(Error::ExportScene)? {
+    pub fn poll(self, queue: &mut DeviceQueue) -> Result<ReleaseProgress, Error> {
+        match self.release.status(queue).map_err(Error::ExportScene)? {
             Status::Pending => Ok(ReleaseProgress::Pending(self)),
-            Status::Complete => self.wait().map(ReleaseProgress::Complete),
+            Status::Complete => self.wait(queue).map(ReleaseProgress::Complete),
         }
     }
 
-    pub fn wait(self) -> Result<CompletedRelease, Error> {
-        let (release, commands) = self.release.finish().map_err(Error::ExportScene)?;
+    pub fn wait(self, queue: &mut DeviceQueue) -> Result<CompletedRelease, Error> {
+        let (release, commands) = self.release.finish(queue).map_err(Error::ExportScene)?;
         let image = ExternalImage {
             lent: LentRelease::new(release, self.lender),
         };

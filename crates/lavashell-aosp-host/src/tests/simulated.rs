@@ -326,12 +326,16 @@ impl ForeignImports for Simulated {
 
     fn release(
         importer: &mut ForeignImporter,
+        _: &mut VulkanRenderer,
         imports: &[Rc<ForeignImport>],
     ) -> Result<Option<OwnedFd>, ReleaseError> {
         importer.release(imports)
     }
 
-    fn completion(importer: &ForeignImporter) -> Result<Completion, RendererError> {
+    fn completion(
+        importer: &ForeignImporter,
+        _: &mut VulkanRenderer,
+    ) -> Result<Completion, RendererError> {
         importer.completion()
     }
 
@@ -339,7 +343,7 @@ impl ForeignImports for Simulated {
         completion.status()
     }
 
-    fn poll(importer: &mut ForeignImporter) -> Result<(), RendererError> {
+    fn poll(importer: &mut ForeignImporter, _: &mut VulkanRenderer) -> Result<(), RendererError> {
         importer.poll()
     }
 

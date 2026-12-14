@@ -3,7 +3,7 @@ use crate::debug_messenger::{DebugMessenger, DebugMessengerError};
 use crate::test_device::{TestDeviceError, sole_graphics_device};
 use ash::vk;
 use lavashell_vulkan::{
-    DMA_BUF_EXTENSIONS, Device, DeviceRequest, DmaBufAccess, DmaBufError, DmaBufPlan,
+    DMA_BUF_EXTENSIONS, Device, DeviceQueue, DeviceRequest, DmaBufAccess, DmaBufError, DmaBufPlan,
     DrmRenderNode, Error, Features, Instance, InstanceRequest,
 };
 use rustix::fs::fstatfs;
@@ -221,6 +221,7 @@ impl Drop for StagedImport {
 
 pub struct DmaBufGpuWriter {
     device: Arc<Device>,
+    device_queue: DeviceQueue,
     queue: vk::Queue,
     command_pool: vk::CommandPool,
     submissions: Vec<ImportedSubmission>,
@@ -242,7 +243,7 @@ impl DmaBufGpuWriter {
                 ash::khr::external_semaphore_fd::NAME,
             ])
             .collect();
-        let device = Device::create(
+        let (device, device_queue) = Device::create(
             physical,
             &DeviceRequest {
                 queue_family,
@@ -251,6 +252,8 @@ impl DmaBufGpuWriter {
             },
         )?;
         // SAFETY: `device` was created with queue 0 in `queue_family`; ash exposes `get_device_queue` only as unsafe.
+        // `DmaBufGpuWriter` owns `device_queue` exclusively so every raw queue call is serialized with `self.device_queue`
+        // behind `&mut self`.
         let queue = unsafe { device.ash().get_device_queue(device.queue_family(), 0) };
         let pool_info = vk::CommandPoolCreateInfo::default()
             .queue_family_index(device.queue_family())
@@ -260,6 +263,7 @@ impl DmaBufGpuWriter {
             .map_err(DmaBufWriteError::GraphicsCall)?;
         Ok(Self {
             device,
+            device_queue,
             queue,
             command_pool,
             submissions: Vec::new(),
@@ -421,8 +425,9 @@ impl DmaBufGpuWriter {
         let submit_info = vk::SubmitInfo::default()
             .command_buffers(&command_buffers)
             .signal_semaphores(&signal_semaphores);
-        // SAFETY: every submitted handle moves into `self.submissions` right below and stays live until `Drop` waits
-        // for device idle.
+        // SAFETY: `&mut self` serializes access to `self.queue` with `self.device_queue` because `DmaBufGpuWriter`
+        // owns `device_queue` exclusively. Every submitted handle moves into `self.submissions` right below and stays
+        // live until `Drop` waits for queue idle.
         unsafe {
             self.device
                 .ash()
@@ -560,30 +565,23 @@ impl DmaBufGpuWriter {
 
 impl Drop for DmaBufGpuWriter {
     fn drop(&mut self) {
-        if let Err(error) = self.device.wait_idle() {
+        if let Err(error) = self.device_queue.wait_until_idle() {
             log::error!("cannot wait for guest graphics device idle on drop: {error}");
         }
+        let device = self.device.ash();
         for submission in self.submissions.drain(..) {
-            // SAFETY: `wait_idle` finished above, so `command_buffer` is no longer in use.
-            unsafe {
-                self.device
-                    .ash()
-                    .free_command_buffers(self.command_pool, &[submission.command_buffer]);
-            }
-            // SAFETY: `wait_idle` finished above, so `fence` is no longer in use.
-            unsafe { self.device.ash().destroy_fence(submission.fence, None) };
-            // SAFETY: `wait_idle` finished above, so `semaphore` is no longer in use.
-            unsafe {
-                self.device
-                    .ash()
-                    .destroy_semaphore(submission.semaphore, None);
-            }
-            // SAFETY: `wait_idle` finished above, so `image` is no longer in use.
-            unsafe { self.device.ash().destroy_image(submission.image, None) };
-            // SAFETY: `wait_idle` finished above and `image` was destroyed above.
+            // SAFETY: `wait_until_idle` finished above, so `command_buffer` is no longer in use.
+            unsafe { device.free_command_buffers(self.command_pool, &[submission.command_buffer]) };
+            // SAFETY: `wait_until_idle` finished above, so `fence` is no longer in use.
+            unsafe { device.destroy_fence(submission.fence, None) };
+            // SAFETY: `wait_until_idle` finished above, so `semaphore` is no longer in use.
+            unsafe { device.destroy_semaphore(submission.semaphore, None) };
+            // SAFETY: `wait_until_idle` finished above, so `image` is no longer in use.
+            unsafe { device.destroy_image(submission.image, None) };
+            // SAFETY: `wait_until_idle` finished above and `image` was destroyed above.
             unsafe { self.device.ash().free_memory(submission.memory, None) };
         }
-        // SAFETY: all command buffers were freed above and `wait_idle` finished.
+        // SAFETY: all command buffers were freed above and `wait_until_idle` finished.
         unsafe {
             self.device
                 .ash()

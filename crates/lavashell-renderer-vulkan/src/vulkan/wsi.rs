@@ -7,8 +7,8 @@ use lavashell_draw::{DrawError, SurfaceHistory, narrow_f64_to_f32};
 use lavashell_ids::SurfaceKey;
 use lavashell_platform::{FrameOutcome, PresentationFeedback, SurfaceAlpha, SurfaceContents};
 use lavashell_vulkan::{
-    Chromaticity, Device, ExtensionSet, MasteringDisplay, Status, Submission, Swapchain,
-    SwapchainRequest, Window,
+    Chromaticity, Device, DeviceQueue, ExtensionSet, MasteringDisplay, Status, Submission,
+    Swapchain, SwapchainRequest, Window,
 };
 use std::collections::VecDeque;
 use std::mem;
@@ -182,6 +182,7 @@ impl SurfaceTarget {
 
     fn create_chain(
         &self,
+        queue: &mut DeviceQueue,
         backend: &PresentingBackend,
         size: PixelSize,
         old: Option<&Chain>,
@@ -214,7 +215,7 @@ impl SurfaceTarget {
             present_mode: vk::PresentModeKHR::FIFO,
         };
         let replaced = old.map(|old| &old.swapchain);
-        let mut swapchain = Swapchain::new(&self.device, &self.surface, request, replaced)
+        let mut swapchain = Swapchain::new(queue, &self.surface, request, replaced)
             .map_err(Error::CreateSwapchain)?;
         if selected.info.profile == OutputProfile::Hdr10
             && self.device.contains(ash::ext::hdr_metadata::NAME)
@@ -222,10 +223,10 @@ impl SurfaceTarget {
         {
             let display = mastering_display(metadata).map_err(Error::HdrMetadataRange)?;
             swapchain
-                .set_mastering_display(&display)
+                .set_mastering_display(queue, &display)
                 .map_err(Error::SetHdrMetadata)?;
         }
-        let refresh_cycle = match swapchain.refresh_cycle_duration() {
+        let refresh_cycle = match swapchain.refresh_cycle_duration(queue) {
             Ok(refresh) => refresh,
             Err(error) => {
                 log::warn!("cannot read the refresh cycle duration of the swapchain: {error}");
@@ -250,11 +251,15 @@ impl SurfaceTarget {
 }
 
 impl Chain {
-    fn frame_slot(&mut self, backend_limit: Option<usize>) -> Result<FrameSlot, Error> {
+    fn frame_slot(
+        &mut self,
+        queue: &mut DeviceQueue,
+        backend_limit: Option<usize>,
+    ) -> Result<FrameSlot, Error> {
         while let Some(oldest) = self.frames.front()
-            && oldest.status().map_err(Error::WaitFrame)? == Status::Complete
+            && oldest.status(queue).map_err(Error::WaitFrame)? == Status::Complete
         {
-            let _completed = self.frames.pop_front();
+            drop(self.frames.pop_front());
         }
         let limit = frame_slot_limit(self.depth, backend_limit);
         if self.frames.len() < limit {
@@ -264,7 +269,7 @@ impl Chain {
         }
     }
 
-    fn refresh_if_changed(&mut self, frame_refresh: Option<Duration>) {
+    fn refresh_if_changed(&mut self, queue: &mut DeviceQueue, frame_refresh: Option<Duration>) {
         if !self.swapchain.supports_display_timing() {
             return;
         }
@@ -273,7 +278,7 @@ impl Chain {
             Some(known) if Some(known) != frame_refresh => {
                 self.known_frame_refresh = frame_refresh;
                 if frame_refresh != self.refresh_cycle {
-                    match self.swapchain.refresh_cycle_duration() {
+                    match self.swapchain.refresh_cycle_duration(queue) {
                         Ok(refresh) => self.refresh_cycle = refresh,
                         Err(error) => log::warn!(
                             "cannot update the refresh cycle duration of the swapchain: {error}"
@@ -287,11 +292,12 @@ impl Chain {
 
     fn take_presentation_feedback(
         &mut self,
+        queue: &mut DeviceQueue,
     ) -> Result<Vec<PresentationFeedback>, lavashell_vulkan::Error> {
         if self.presentations.is_empty() {
             return Ok(Vec::new());
         }
-        let timings = self.swapchain.take_past_presentation_timings()?;
+        let timings = self.swapchain.take_past_presentation_timings(queue)?;
         if timings.is_empty() {
             return Ok(Vec::new());
         }

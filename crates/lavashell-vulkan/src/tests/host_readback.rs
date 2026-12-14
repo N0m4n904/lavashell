@@ -4,7 +4,7 @@ use crate::memory_type::{MemoryNeeds, find_memory_type};
 use std::num::NonZeroU64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum HostReadbackStep {
+pub(crate) enum HostReadbackStep {
     CreateBuffer,
     AllocateMemory,
     BindMemory,
@@ -204,13 +204,15 @@ impl HostReadback {
 
 pub(super) fn read_buffer(
     device: &Arc<Device>,
+    queue: &mut DeviceQueue,
     buffer: &Arc<Buffer>,
     size: u64,
 ) -> Result<Vec<u8>, TestError> {
     let readback = HostReadback::new(device, size)?;
     let mut recording = Commands::new(device)?.record()?;
     readback.record_buffer(&mut recording, buffer);
-    let _idle_commands: Commands = recording.finish()?.submit()?.reclaim()?;
+    let submitted = recording.finish()?.submit(queue)?;
+    let _idle_commands: Commands = queue.wait_for(submitted)?;
     readback.read()
 }
 

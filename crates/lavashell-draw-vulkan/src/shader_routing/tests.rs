@@ -10,7 +10,7 @@ use super::*;
 use crate::frame_slots::FrameCompletion;
 use crate::pipelines::WORKING_FORMAT;
 use crate::shader_calibration::{CalibrationKey, CalibrationStore};
-use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device};
+use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
 use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
@@ -30,7 +30,9 @@ use lavashell_test_draw_reference::from_f16_bits;
 use lavashell_test_vulkan_readback::{
     ImageContents, ReadableImageRequest, ReadableTarget, Reader, TargetRest,
 };
-use lavashell_vulkan::{Device, MeasuredShaderCalibration, PipelineCache, RenderTarget};
+use lavashell_vulkan::{
+    Device, DeviceQueue, MeasuredShaderCalibration, PipelineCache, RenderTarget,
+};
 use std::num::NonZeroU64;
 use std::time::Duration;
 
@@ -229,23 +231,29 @@ const READABLE_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
 
 fn awaited(
     backend: &mut VulkanDrawBackend,
+    queue: &mut DeviceQueue,
     target: &mut RenderTarget,
     plan: &ExecutionPlan,
 ) -> Result<(), DeviceTestFailure> {
-    let drawn = backend.draw_frame(target, plan, FrameCompletion::Awaited)?;
+    let drawn = backend.draw_frame(target, queue, plan, FrameCompletion::Awaited)?;
     assert!(drawn.submitted_until_finished.is_some());
     Ok(())
 }
 
-fn drawn(backend: &mut VulkanDrawBackend, plan: &ExecutionPlan) -> Result<(), DeviceTestFailure> {
-    let mut target = create_render_target(&backend.resources.device, SIDE_EXTENT)?;
-    let drawn = awaited(backend, &mut target, plan);
+fn drawn(
+    backend: &mut VulkanDrawBackend,
+    queue: &mut DeviceQueue,
+    plan: &ExecutionPlan,
+) -> Result<(), DeviceTestFailure> {
+    let mut target = create_render_target(&backend.resources.device, queue, SIDE_EXTENT)?;
+    let drawn = awaited(backend, queue, &mut target, plan);
     backend.retire_surface(target.key());
     drawn
 }
 
 fn readable_working_target(
     device: &Arc<Device>,
+    queue: &mut DeviceQueue,
     reader: &mut Reader,
 ) -> Result<ReadableTarget, DeviceTestFailure> {
     let request = ReadableImageRequest {
@@ -255,17 +263,18 @@ fn readable_working_target(
         contents: ImageContents::Discarded,
     };
     let resting = TargetRest::Kept(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-    Ok(reader.target(device, &request, WORKING_SPACE, resting)?)
+    Ok(reader.target(device, queue, &request, WORKING_SPACE, resting)?)
 }
 
 fn read_working(
     backend: &mut VulkanDrawBackend,
+    queue: &mut DeviceQueue,
     reader: &mut Reader,
     target: &mut ReadableTarget,
     plan: &ExecutionPlan,
 ) -> Result<WorkingImage, DeviceTestFailure> {
-    target.draw(|frame| awaited(backend, frame, plan))??;
-    let bytes = reader.read(target)?;
+    target.draw(|frame| awaited(backend, queue, frame, plan))??;
+    let bytes = reader.read(target, queue)?;
     let (texels, _partial_texel) = bytes.as_chunks::<8>();
     let pixels = (texels.iter())
         .map(|texel| from_f16_bits(bytemuck::cast(*texel)))
@@ -278,12 +287,13 @@ fn read_working(
 
 fn working(
     backend: &mut VulkanDrawBackend,
+    queue: &mut DeviceQueue,
     plan: &ExecutionPlan,
 ) -> Result<WorkingImage, DeviceTestFailure> {
     let device = Arc::clone(&backend.resources.device);
     let mut reader = Reader::new(&device)?;
-    let mut target = readable_working_target(&device, &mut reader)?;
-    let image = read_working(backend, &mut reader, &mut target, plan);
+    let mut target = readable_working_target(&device, queue, &mut reader)?;
+    let image = read_working(backend, queue, &mut reader, &mut target, plan);
     backend.retire_surface(target.key());
     image
 }
@@ -316,6 +326,7 @@ fn smaller_groups_much_faster() -> Result<CostTable, DeviceTestFailure> {
 
 struct StoredRouting {
     backend: VulkanDrawBackend,
+    queue: DeviceQueue,
     measured: MeasuredShaderCalibration,
     key: CalibrationKey,
 }
@@ -324,7 +335,7 @@ fn started_over(
     probes: ShaderProbes,
     record_of: impl FnOnce(vk::PhysicalDeviceProperties) -> Result<Vec<u8>, DeviceTestFailure>,
 ) -> Result<StoredRouting, DeviceTestFailure> {
-    let device = open_test_device()?;
+    let (device, queue) = open_test_device_and_queue()?;
     let properties = device.physical_device().properties();
     let key = CalibrationKey::of(&properties);
     let record = record_of(properties)?;
@@ -340,6 +351,7 @@ fn started_over(
     )?;
     Ok(StoredRouting {
         backend,
+        queue,
         measured,
         key,
     })
@@ -363,10 +375,11 @@ fn without_a_stored_calibration(
 
 fn submitted(
     backend: &mut VulkanDrawBackend,
+    queue: &mut DeviceQueue,
     target: &mut RenderTarget,
     plan: &ExecutionPlan,
 ) -> Result<(), DeviceTestFailure> {
-    let drawn = backend.draw_frame(target, plan, FrameCompletion::Submitted)?;
+    let drawn = backend.draw_frame(target, queue, plan, FrameCompletion::Submitted)?;
     assert!(drawn.submitted_until_finished.is_none());
     Ok(())
 }

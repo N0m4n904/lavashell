@@ -7,7 +7,7 @@ use super::{
 };
 use crate::Error;
 use crate::texture_types::image_description;
-use crate::vulkan_host::wrap_external_image;
+use crate::vulkan_host::{SharedQueue, wrap_external_image};
 use ash::vk;
 use bevy::{
     prelude::*,
@@ -19,7 +19,7 @@ use bevy::{
     },
 };
 use lavashell_renderer_vulkan::vulkan::{CompletedRelease, PendingRelease, ReleaseProgress};
-use lavashell_vulkan::{Commands, Device, ExportableImage, Image, Status};
+use lavashell_vulkan::{Commands, Device, DeviceQueue, ExportableImage, Image, Status};
 use std::{collections::BTreeMap, sync::Arc, time::Instant};
 
 type TargetId = bevy::asset::AssetId<bevy::image::Image>;
@@ -76,7 +76,7 @@ impl From<bool> for Choice {
 }
 
 impl Slot {
-    fn open(device: &Arc<Device>, size: SceneSize) -> Result<Self, Error> {
+    fn open(device: &Arc<Device>, queue: &mut DeviceQueue, size: SceneSize) -> Result<Self, Error> {
         let extent = vk::Extent2D {
             width: size.width.get(),
             height: size.height.get(),
@@ -85,13 +85,18 @@ impl Slot {
         let image = Image::exportable(device, &description).map_err(Error::SceneImage)?;
         let commands = || Commands::new(device).map_err(Error::TransferCommands);
         Ok(Self {
-            setup: Transfer::Idle(commands()?).initialize(&image)?,
+            setup: Transfer::Idle(commands()?).initialize(queue, &image)?,
             release: Release::Ready(commands()?, image),
             texture: None,
         })
     }
 
-    fn reclaim(self, choice: Choice, target: &TargetState) -> Result<Option<Self>, Error> {
+    fn reclaim(
+        self,
+        queue: &mut DeviceQueue,
+        choice: Choice,
+        target: &TargetState,
+    ) -> Result<Option<Self>, Error> {
         let Release::Released(commands) = self.release else {
             return Ok(Some(self));
         };
@@ -104,7 +109,7 @@ impl Slot {
         let Some(returned) = target.take_returned() else {
             return Ok(None);
         };
-        let (setup, image) = self.setup.reacquire(returned)?;
+        let (setup, image) = self.setup.reacquire(queue, returned)?;
         Ok(Some(Self {
             setup,
             texture: self.texture,
@@ -112,14 +117,14 @@ impl Slot {
         }))
     }
 
-    fn install(self, device: &RenderDevice) -> Result<Self, Error> {
+    fn install(self, device: &RenderDevice, queue: &mut DeviceQueue) -> Result<Self, Error> {
         let Self {
             setup,
             mut texture,
             release,
         } = self;
         if texture.is_none()
-            && setup.status()? == Status::Complete
+            && setup.status(queue)? == Status::Complete
             && let Release::Ready(_, image) = &release
         {
             // SAFETY: The texture is created only after the setup that cleared the image is complete, as the status
@@ -134,23 +139,28 @@ impl Slot {
         })
     }
 
-    fn release(self, returned: ReturnTarget, scene: CapturedScene) -> Result<Self, Error> {
+    fn release(
+        self,
+        queue: &mut DeviceQueue,
+        returned: ReturnTarget,
+        scene: CapturedScene,
+    ) -> Result<Self, Error> {
         let Release::Ready(commands, image) = self.release else {
             return Err(Error::PendingTransfer);
         };
         returned.exported();
-        let release = transfer::release(image, commands, Lease::new(returned))?;
+        let release = transfer::release(queue, image, commands, Lease::new(returned))?;
         Ok(Self {
             release: Release::Pending(PendingExport { release, scene }),
             ..self
         })
     }
 
-    fn collect(self, bridge: &SceneBridge) -> Result<Self, Error> {
+    fn collect(self, queue: &mut DeviceQueue, bridge: &SceneBridge) -> Result<Self, Error> {
         let Release::Pending(PendingExport { release, scene }) = self.release else {
             return Ok(self);
         };
-        let release = match release.poll() {
+        let release = match release.poll(queue) {
             Ok(ReleaseProgress::Pending(release)) => {
                 Release::Pending(PendingExport { release, scene })
             }
@@ -160,12 +170,12 @@ impl Slot {
         Ok(Self { release, ..self })
     }
 
-    fn drain(self, bridge: &SceneBridge) -> Result<Self, Error> {
+    fn drain(self, queue: &mut DeviceQueue, bridge: &SceneBridge) -> Result<Self, Error> {
         let Release::Pending(PendingExport { release, scene }) = self.release else {
             return Ok(self);
         };
         let completed = release
-            .wait()
+            .wait(queue)
             .map_err(|error| end_failed_export(bridge, error))?;
         Ok(Self {
             release: complete_export(bridge, scene, completed),
@@ -241,7 +251,10 @@ pub(super) fn install(
     device: Res<RenderDevice>,
     mut images: ResMut<RenderAssets<GpuImage>>,
     mut exports: ResMut<Exports>,
+    mut shared_queue: NonSendMut<SharedQueue>,
 ) -> Result {
+    let device_queue = shared_queue.queue_mut();
+    device_queue.poll_retired();
     let (targets, device) = (targets.into_inner(), device.into_inner());
     let selected =
         (selection.into_inner().selected.as_ref()).map(|selected| selected.target.image.id());
@@ -256,11 +269,11 @@ pub(super) fn install(
         let id = target.image.id();
         let choice = Choice::from(selected == Some(id));
         let kept = match previous.remove(&id) {
-            Some(slot) => slot.reclaim(choice, &target.state)?,
+            Some(slot) => slot.reclaim(device_queue, choice, &target.state)?,
             None => None,
         };
-        let slot = kept.map_or_else(|| Slot::open(export, target.size), Ok)?;
-        installed.extend([(id, slot.install(device)?)]);
+        let slot = kept.map_or_else(|| Slot::open(export, device_queue, target.size), Ok)?;
+        installed.extend([(id, slot.install(device, device_queue)?)]);
         Ok(())
     });
     installed.extend(waiting.filter_map(|target| {
@@ -299,7 +312,9 @@ pub(super) fn capture(
     queue: Res<RenderQueue>,
     bridge: Res<SceneBridge>,
     mut exports: ResMut<Exports>,
+    mut shared_queue: NonSendMut<SharedQueue>,
 ) -> Result {
+    let device_queue = shared_queue.queue_mut();
     let (selection, publication, device, queue, bridge) = (
         selection.into_inner(),
         publication.into_inner(),
@@ -309,7 +324,7 @@ pub(super) fn capture(
     );
     let selected = (selection.selected.as_ref())
         .map(|selected| (selected, ReturnTarget::new(selected.target.state.clone())));
-    collect(bridge, &mut exports)?;
+    collect(device_queue, bridge, &mut exports)?;
     let Some((selected, returned)) = selected else {
         return Ok(());
     };
@@ -335,17 +350,27 @@ pub(super) fn capture(
         at: selected.at,
         delivery: Delivery::from(publication.ready),
     };
-    exports.advance(id, |slot| slot.release(returned, scene))?;
+    exports.advance(id, |slot| slot.release(device_queue, returned, scene))?;
     bridge.begin_export();
     Ok(())
 }
 
-pub(super) fn collect(bridge: &SceneBridge, exports: &mut Exports) -> Result<(), Error> {
-    exports.advance_all(|slot| slot.collect(bridge))
+pub(super) fn collect(
+    queue: &mut DeviceQueue,
+    bridge: &SceneBridge,
+    exports: &mut Exports,
+) -> Result<(), Error> {
+    queue.poll_retired();
+    exports.advance_all(|slot| slot.collect(queue, bridge))
 }
 
-pub(super) fn drain(bridge: &SceneBridge, exports: &mut Exports) -> Result<(), Error> {
-    exports.advance_all(|slot| slot.drain(bridge))?;
+pub(super) fn drain(
+    queue: &mut DeviceQueue,
+    bridge: &SceneBridge,
+    exports: &mut Exports,
+) -> Result<(), Error> {
+    exports.advance_all(|slot| slot.drain(queue, bridge))?;
+    queue.poll_retired();
     bridge.discard_latest();
     Ok(())
 }

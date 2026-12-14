@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::device_queue::retirement::RetirementWork;
 use crate::{Device, Error, ExtensionSet};
 use ash::vk;
 use std::sync::Arc;
@@ -29,49 +30,51 @@ impl Fence {
         })
     }
 
+    pub(crate) fn device(&self) -> &Arc<Device> {
+        &self.device
+    }
+
     pub(crate) fn handle(&self) -> vk::Fence {
         self.handle
     }
 
-    pub(crate) fn status(&self) -> Result<Status, Error> {
+    pub(crate) fn status_raw(&self) -> Result<Status, Error> {
         // SAFETY: ash 0.38 offers vkGetFenceStatus only as an unsafe function. The fence was created on the device, of
         // which this fence has an `Arc`.
         let signaled = unsafe { self.device.ash().get_fence_status(self.handle) };
-        if self
-            .device
-            .observe_result(signaled)
-            .map_err(Error::FenceStatus)?
-        {
-            Ok(Status::Complete)
-        } else {
-            Ok(Status::Pending)
+        match signaled {
+            Ok(true) => Ok(Status::Complete),
+            Ok(false) => Ok(Status::Pending),
+            Err(status) => {
+                if status == vk::Result::ERROR_DEVICE_LOST {
+                    self.device.retire(RetirementWork::DeviceLost);
+                }
+                Err(Error::FenceStatus(status))
+            }
         }
     }
 
-    pub(crate) fn wait(&self) -> Result<(), Error> {
-        if self.device.is_lost() {
-            return Err(Error::WaitFence(vk::Result::ERROR_DEVICE_LOST));
-        }
+    pub(crate) fn wait_raw(&self) -> Result<(), Error> {
         // SAFETY: ash 0.38 offers vkWaitForFences only as an unsafe function. The fence was created on the device, of
         // which this fence has an `Arc`. `u64::MAX` nanoseconds is the longest timeout Vulkan can express, so the wait
-        // ends only when the fence signals or the device is lost. Once the device was observed lost, waits on it return
-        // `ERROR_DEVICE_LOST` and the lost device runs no more work.
+        // ends only when the fence signals or the device is lost.
         let waited = unsafe {
             self.device
                 .ash()
                 .wait_for_fences(&[self.handle], true, u64::MAX)
         };
-        self.device.observe_result(waited).map_err(Error::WaitFence)
+        waited.map_err(Error::WaitFence)
     }
 }
 
 impl Drop for Fence {
     fn drop(&mut self) {
         // SAFETY: ash 0.38 offers vkDestroyFence only as an unsafe function. The fence was created on the live device.
-        // A fence is signaled only by a `Submission` or by a swapchain acquisition or presentation. A `Submission`
-        // waits for its fence before the fence drops, and a swapchain drops a fence after it signaled or after the call
-        // that took it failed. Once the device was observed lost, waits on it return `ERROR_DEVICE_LOST` and the lost
-        // device runs no more work.
+        // A fence is signaled only by a queue submission or swapchain acquisition/presentation. Active fences are
+        // retired through `DeviceQueue`, which destroys them only after they signal, after the device is observed
+        // lost, or if the call that took the fence failed without queuing it. If a wait fails without device loss
+        // during teardown or orphan cleanup, or a rejected presentation fence is still unsignaled at teardown, the
+        // fence is forgotten rather than destroyed while potentially in use.
         unsafe { self.device.ash().destroy_fence(self.handle, None) };
     }
 }
@@ -105,8 +108,10 @@ impl Drop for Semaphore {
     fn drop(&mut self) {
         // SAFETY: The semaphore was created on the live device. The swapchain acquisition and presentation have an `Arc`
         // to the semaphore until their fence signals. Code that gives the handle to a queue has an `Arc` until that
-        // work completes. So the semaphore does not have a pending wait or signal. ash 0.38 offers vkDestroySemaphore
-        // only as an unsafe function.
+        // work completes or retires through `DeviceQueue` (which submits a wait before destroying an unconsumed
+        // semaphore, or forgets it if the wait cannot be submitted at teardown or after queue close, unless the device
+        // is lost). So the semaphore does not have a pending wait or signal. ash 0.38 offers vkDestroySemaphore only
+        // as an unsafe function.
         unsafe { self.device.ash().destroy_semaphore(self.handle, None) };
     }
 }
@@ -139,8 +144,8 @@ impl SyncFdSemaphore {
 impl Drop for SyncFdSemaphore {
     fn drop(&mut self) {
         // SAFETY: ash 0.38 offers vkDestroySemaphore only as an unsafe function. The semaphore was created on the live
-        // device. The `Submission` that contains the semaphore waits for its fence before the semaphore drops, and the
-        // queue signals that fence after the semaphore.
+        // device. The `Submission` that contains the semaphore holds it until its fence completes or retires through
+        // `DeviceQueue`, and the queue signals that fence after the semaphore.
         unsafe { self.device.ash().destroy_semaphore(self.handle, None) };
     }
 }

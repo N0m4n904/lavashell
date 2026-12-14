@@ -46,14 +46,20 @@ fn a_finished_frame_returns_the_gpu_time_of_each_label_its_passes_carry()
     with_test_device(
         |TestDevice {
              device,
+             queue,
              backend,
              reader,
              ..
          }| {
-            let mut held = HeldTarget::new(device, reader, extent, PRESENTED_OUTPUT, [0.0; 4])?;
-            let drawn = (held.draw(|target| backend.execute_plan(target, &plan))??).timings?;
-            device.wait_idle()?;
-            let timings = (held.draw(|target| backend.execute_plan(target, &untimed))??).timings?;
+            let mut held =
+                HeldTarget::new(device, queue, reader, extent, PRESENTED_OUTPUT, [0.0; 4])?;
+            let drawn = (held
+                .draw(|target| backend.execute_plan(&mut target.on(queue), &plan))??)
+            .timings?;
+            queue.wait_until_idle()?;
+            let timings = (held
+                .draw(|target| backend.execute_plan(&mut target.on(queue), &untimed))??)
+            .timings?;
             held.retire(backend);
             let finished: Vec<_> = timings.finished.iter().map(labels_of).collect();
             assert_eq!(finished, [(drawn.drawn, vec![frame, effect])]);
@@ -87,16 +93,20 @@ fn the_gpu_times_of_a_frame_finished_before_the_next_one_starts_arrive_with_that
     with_test_device(
         |TestDevice {
              device,
+             queue,
              backend,
              reader,
              ..
          }| {
-            let mut held = HeldTarget::new(device, reader, extent, PRESENTED_OUTPUT, [0.0; 4])?;
-            let earlier =
-                (held.draw(|target| backend.execute_plan(target, &first_plan))??).timings?;
-            device.wait_idle()?;
-            let later =
-                (held.draw(|target| backend.execute_plan(target, &second_plan))??).timings?;
+            let mut held =
+                HeldTarget::new(device, queue, reader, extent, PRESENTED_OUTPUT, [0.0; 4])?;
+            let earlier = (held
+                .draw(|target| backend.execute_plan(&mut target.on(queue), &first_plan))??)
+            .timings?;
+            queue.wait_until_idle()?;
+            let later = (held
+                .draw(|target| backend.execute_plan(&mut target.on(queue), &second_plan))??)
+            .timings?;
             held.retire(backend);
             let arrived: Vec<_> = later.finished.iter().map(labels_of).collect();
             assert_eq!(arrived, [(earlier.drawn, vec![first])]);

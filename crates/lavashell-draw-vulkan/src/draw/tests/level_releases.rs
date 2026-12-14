@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::frame_slots::FRAMES_IN_FLIGHT;
-use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device};
+use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
 use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
     CanvasBackend, ExecutionPlan, FramePlanner, FrameSession, ImageBrush, ImageHandle,
     ImageSampling, ImageSource, PixelExtent, PixelRect, ProgramLayer, WorkingImage, WorkingPixel,
 };
-use lavashell_vulkan::{PipelineCache, RenderTarget};
+use lavashell_vulkan::{DeviceQueue, PipelineCache, RenderTarget};
 use std::sync::Arc;
 
 const SIDE: u32 = 96;
@@ -52,11 +52,12 @@ fn mipmapped_pair([first, second]: [&ImageHandle; 2]) -> Result<ExecutionPlan, D
 
 fn draw_on_every_slot(
     backend: &mut VulkanDrawBackend,
+    queue: &mut DeviceQueue,
     target: &mut RenderTarget,
     plan: &ExecutionPlan,
 ) -> Result<(), DeviceTestFailure> {
     for _slot in 0..FRAMES_IN_FLIGHT {
-        let _frame_in_flight = backend.execute_plan(target, plan)?;
+        let _frame_in_flight = backend.execute_plan(&mut target.on(queue), plan)?;
     }
     Ok(())
 }
@@ -64,7 +65,7 @@ fn draw_on_every_slot(
 #[test]
 fn the_levels_a_draw_generated_go_once_their_generation_finished_while_the_surface_draws_no_more()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let mut backend = VulkanDrawBackend::with_stores(
         &PipelineCache::new(&device, None)?,
         &ProgramLayer::default(),
@@ -74,19 +75,24 @@ fn the_levels_a_draw_generated_go_once_their_generation_finished_while_the_surfa
         width: SIDE,
         height: SIDE,
     };
-    let mut target = create_render_target(&device, extent)?;
+    let mut target = create_render_target(&device, &mut queue, extent)?;
     let (held, uploaded) = (gradient_image(64, 48)?, gradient_image(64, 48)?);
     let warm = mipmapped_pair([&held, &held])?;
     let generating = mipmapped_pair([&held, &uploaded])?;
-    draw_on_every_slot(&mut backend, &mut target, &warm)?;
-    device.wait_idle()?;
-    draw_on_every_slot(&mut backend, &mut target, &warm)?;
-    device.wait_idle()?;
-    let _generating_frame = backend.execute_plan(&mut target, &generating)?;
-    device.wait_idle()?;
-    drop(std::mem::take(&mut backend.resources.releases));
+    draw_on_every_slot(&mut backend, &mut queue, &mut target, &warm)?;
+    queue.wait_until_idle()?;
+    draw_on_every_slot(&mut backend, &mut queue, &mut target, &warm)?;
+    queue.wait_until_idle()?;
+    let _generating_frame = backend.execute_plan(&mut target.on(&mut queue), &generating)?;
+    let while_generating = device.memory_in_use().allocations;
+    queue.wait_until_idle()?;
     let once_released = device.memory_in_use().allocations;
-    draw_on_every_slot(&mut backend, &mut target, &generating)?;
+    assert!(
+        while_generating > once_released,
+        "{while_generating} {once_released}"
+    );
+    draw_on_every_slot(&mut backend, &mut queue, &mut target, &generating)?;
+    queue.wait_until_idle()?;
     assert_eq!(device.memory_in_use().allocations, once_released);
     Ok(())
 }

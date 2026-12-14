@@ -162,17 +162,18 @@ fn two_surfaces_of_one_device_draw_a_shared_image_like_the_reference_and_keep_it
     with_test_device(
         |TestDevice {
              device,
+             queue,
              backend,
              reader,
              ..
          }| {
             let space = OutputColorSpace::SrgbRgba8;
-            let mut first = PairedTarget::new(device, reader, scene.extent(), space)?;
-            let mut second = PairedTarget::new(device, reader, scene.extent(), space)?;
-            let uploading = first.draw(backend, &plan);
-            let sharing = second.draw(backend, &plan);
+            let mut first = PairedTarget::new(device, queue, reader, scene.extent(), space)?;
+            let mut second = PairedTarget::new(device, queue, reader, scene.extent(), space)?;
+            let uploading = first.draw(backend, queue, &plan);
+            let sharing = second.draw(backend, queue, &plan);
             first.retire(backend);
-            let remaining = second.draw(backend, &plan);
+            let remaining = second.draw(backend, queue, &plan);
             second.retire(backend);
             let (uploading, sharing, remaining) = (uploading?, sharing?, remaining?);
             assert!(

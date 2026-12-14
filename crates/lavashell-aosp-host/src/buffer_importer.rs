@@ -24,10 +24,6 @@ impl<P: ForeignImports> Completions for HardwareBufferImporter<P> {
     type Completion = P::Completion;
     type Error = Error<P>;
 
-    fn completion(&self) -> Result<P::Completion, Error<P>> {
-        P::completion(&self.0).map_err(Error::SubmitCompletion)
-    }
-
     fn status(&self, completion: &P::Completion) -> Result<CompletionStatus, Error<P>> {
         P::completion_status(completion).map_err(Error::CompletionStatus)
     }
@@ -62,13 +58,17 @@ impl<P: ForeignImports> FrameImporter for HardwareBufferImporter<P> {
 impl<P: ForeignImports> ImportHandBack for HardwareBufferImporter<P> {
     fn release(
         &mut self,
-        _: &mut P::Gpu,
+        gpu: &mut P::Gpu,
         imports: &[Rc<P::Import>],
     ) -> Result<Option<OwnedFd>, Error<P>> {
-        P::release(&mut self.0, imports).map_err(Error::HandBack)
+        P::release(&mut self.0, gpu, imports).map_err(Error::HandBack)
     }
 
-    fn poll(&mut self) -> Result<(), Error<P>> {
-        P::poll(&mut self.0).map_err(Error::RetireImports)
+    fn completion(&self, gpu: &mut P::Gpu) -> Result<P::Completion, Error<P>> {
+        P::completion(&self.0, gpu).map_err(Error::SubmitCompletion)
+    }
+
+    fn poll(&mut self, gpu: &mut P::Gpu) -> Result<(), Error<P>> {
+        P::poll(&mut self.0, gpu).map_err(Error::RetireImports)
     }
 }

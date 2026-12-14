@@ -1,35 +1,31 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod acquired;
 mod display_timing;
+mod handle;
 mod request;
 
+use crate::device_queue::retirement::{RetirementWork, Retiring};
 use crate::sync::Fence;
 use crate::{
-    Device, DeviceFeature, Error, ExtensionSet, Image, Presentation, Semaphore, Status, Submission,
-    Surface,
+    DeviceFeature, DeviceQueue, Error, ExtensionSet, Image, Presentation, Status, Submission,
+    Submitted, Surface,
 };
 pub(crate) use acquired::PRESENTABLE;
 pub use acquired::{AcquiredImage, FinishedDrawing};
-use acquired::{FrameInFlight, FrameSemaphores};
+use acquired::{AcquiredState, FrameInFlight, FrameSemaphores};
 use ash::vk;
 pub use display_timing::{PastPresentationTiming, PresentTiming};
+pub(crate) use handle::SwapchainHandle;
 use lavashell_enum_values::FlagSet;
 pub use request::{SwapchainProperty, SwapchainRequest};
 use std::collections::VecDeque;
 use std::ffi::CStr;
 use std::sync::Arc;
-
-pub(crate) struct SwapchainHandle {
-    raw: vk::SwapchainKHR,
-    functions: ash::khr::swapchain::Device,
-    display_timing: Option<ash::google::display_timing::Device>,
-    device: Arc<Device>,
-    surface: Arc<Surface>,
-}
+use std::sync::atomic::{AtomicBool, Ordering};
 
 struct Acquiring {
     fence: Fence,
-    _ready: Arc<Semaphore>,
+    ready: Arc<crate::Semaphore>,
 }
 
 pub struct Swapchain {
@@ -87,51 +83,64 @@ impl Swapchain {
     }
 
     pub fn new(
-        device: &Arc<Device>,
+        queue: &mut DeviceQueue,
         surface: &Arc<Surface>,
         request: SwapchainRequest,
         old: Option<&Self>,
     ) -> Result<Self, Error> {
+        let device = Arc::clone(queue.device());
         device.require(&Self::device_extensions())?;
         if !(device.features()).contains(DeviceFeature::SwapchainMaintenance) {
             return Err(Error::MissingSwapchainMaintenance);
         }
-        if surface.presentation(device)? == Presentation::Unsupported {
+        if surface.presentation(&device)? == Presentation::Unsupported {
             return Err(Error::SurfacePresentation);
         }
-        let capabilities = surface.capabilities(device)?;
-        let formats = surface.formats(device)?;
-        let modes = surface.present_modes(device)?;
+        let capabilities = surface.capabilities(&device)?;
+        let formats = surface.formats(&device)?;
+        let modes = surface.present_modes(&device)?;
         request
             .check(&capabilities, &formats, &modes)
             .map_err(Error::SwapchainRequest)?;
         if old.is_some_and(|old| {
-            !Arc::ptr_eq(&old.owner.surface, surface) || !Arc::ptr_eq(&old.owner.device, device)
+            !Arc::ptr_eq(&old.owner.surface, surface) || !Arc::ptr_eq(&old.owner.device, &device)
         }) {
             return Err(Error::ForeignObject);
         }
-        let info = request
-            .info(surface.handle())
-            .old_swapchain(old.map_or(vk::SwapchainKHR::null(), |old| old.owner.raw));
+        let old_swapchain = old.map_or(vk::SwapchainKHR::null(), |old| {
+            if old.owner.retired.swap(true, Ordering::AcqRel) {
+                vk::SwapchainKHR::null()
+            } else {
+                old.owner.raw
+            }
+        });
+        let info = request.info(surface.handle()).old_swapchain(old_swapchain);
         let functions = ash::khr::swapchain::Device::new(device.instance().ash(), device.ash());
-        // SAFETY: The device has the extension enabled, as `require` checked. The surface and the old swapchain belong
-        // to the instance of the device. The queue family of the device can present to the surface. `check` found the
-        // request supported by the surface. ash 0.38 offers vkCreateSwapchainKHR only as an unsafe function.
-        let raw = unsafe { functions.create_swapchain(&info, None) };
-        let raw = device.observe_result(raw).map_err(Error::CreateSwapchain)?;
+        let maintenance =
+            ash::ext::swapchain_maintenance1::Device::new(device.instance().ash(), device.ash());
+        // SAFETY: The device has the extension enabled, as `require` checked. `&mut DeviceQueue` externally
+        // synchronizes `oldSwapchain` with every presentation, acquisition, release and metadata call on it.
+        // The surface and the old swapchain belong to the instance of the device. The queue family of the device
+        // can present to the surface. `check` found the request supported by the surface. ash 0.38 offers
+        // vkCreateSwapchainKHR only as an unsafe function.
+        let raw = queue
+            .observe_result(unsafe { functions.create_swapchain(&info, None) })
+            .map_err(Error::CreateSwapchain)?;
         let display_timing = device.contains(ash::google::display_timing::NAME).then(|| {
             ash::google::display_timing::Device::new(device.instance().ash(), device.ash())
         });
         let owner = Arc::new(SwapchainHandle {
             raw,
             functions,
+            maintenance,
             display_timing,
-            device: device.clone(),
+            device,
             surface: surface.clone(),
+            retired: AtomicBool::new(false),
         });
         // SAFETY: The swapchain was just created on the live device. ash 0.38 offers vkGetSwapchainImagesKHR only as an
         // unsafe function.
-        let images = unsafe { owner.functions.get_swapchain_images(raw) };
+        let images = queue.observe_result(unsafe { owner.functions.get_swapchain_images(raw) });
         let images = (images.map_err(Error::SwapchainImages)?.into_iter())
             .map(|image| {
                 let format = request.format.format;
@@ -164,10 +173,11 @@ impl Swapchain {
         &self.request
     }
 
-    pub fn acquire(&mut self) -> Result<Acquisition, Error> {
-        self.release_acquired()?;
-        self.release_completed_drawings()?;
-        let semaphores = self.unused_semaphores()?;
+    pub fn acquire(&mut self, queue: &mut DeviceQueue) -> Result<Acquisition, Error> {
+        self.owner.device.require_same_device(queue.device())?;
+        self.release_acquired(queue)?;
+        self.release_completed_drawings(queue)?;
+        let semaphores = self.unused_semaphores(queue)?;
         let owner = &self.owner;
         let fence = Fence::new(&owner.device)?;
         // SAFETY: The swapchain is live and borrowed exclusively. The semaphore and the fence belong to the device of
@@ -183,12 +193,12 @@ impl Swapchain {
                 fence.handle(),
             )
         };
-        let acquired = owner.device.observe_result(acquired);
+        let acquired = queue.observe_result(acquired);
         match acquired {
             Ok((index, suboptimal)) => {
                 self.acquiring.push(Acquiring {
                     fence,
-                    _ready: semaphores.ready.clone(),
+                    ready: semaphores.ready.clone(),
                 });
                 let image = (usize::try_from(index).ok())
                     .and_then(|position| self.images.get(position))
@@ -199,7 +209,7 @@ impl Swapchain {
                     image: image.clone(),
                     semaphores,
                     owner: self.owner.clone(),
-                    drop_waits: true,
+                    state: AcquiredState::Acquired,
                 }))
             }
             Err(vk::Result::NOT_READY | vk::Result::TIMEOUT) => {
@@ -216,15 +226,17 @@ impl Swapchain {
 
     pub fn present(
         &mut self,
+        queue: &mut DeviceQueue,
         drawing: FinishedDrawing,
         timing: Option<PresentTiming>,
     ) -> Result<(Presented, Arc<Submission>), Error> {
-        let FinishedDrawing { mut image, drawing } = drawing;
+        let FinishedDrawing { image, drawing } = drawing;
         if !Arc::ptr_eq(&image.owner, &self.owner) {
             return Err(Error::ForeignObject);
         }
-        self.release_acquired()?;
-        self.release_completed_drawings()?;
+        self.owner.device.require_same_device(queue.device())?;
+        self.release_acquired(queue)?;
+        self.release_completed_drawings(queue)?;
         let device = &self.owner.device;
         let times = match timing {
             Some(PresentTiming {
@@ -244,8 +256,7 @@ impl Swapchain {
             None => None,
         };
         let fence = Fence::new(device)?;
-        let completion = Arc::new(device.signal()?);
-        image.drop_waits = false;
+        let completion = Arc::new(queue.signal()?);
         let mut timing =
             (times.as_ref()).map(|times| vk::PresentTimesInfoGOOGLE::default().times(times));
         let swapchains = [self.owner.raw];
@@ -261,48 +272,112 @@ impl Swapchain {
         if let Some(timing) = &mut timing {
             info = info.push_next(timing);
         }
-        // SAFETY: The lock in `with_queue` synchronizes the queue. The swapchain is borrowed exclusively. The image
+        // SAFETY: `&mut DeviceQueue` synchronizes the queue. The swapchain is borrowed exclusively. The image
         // comes from this swapchain, as the owner check above confirmed, and the consumed drawing presents it once. The
         // finished semaphore has a pending signal after the writes to the image, and only this presentation waits on
         // it, as `FinishedDrawing` requires. The fence is new, and the device has the swapchain maintenance feature
         // enabled, as `new` checked. The present time is chained only when the device has the display timing
-        // extension enabled. ash 0.38 offers vkQueuePresentKHR only as an unsafe function.
-        let presented = (device)
-            .with_queue(|queue| unsafe { self.owner.functions.queue_present(queue, &info) });
-        match classify_present(presented) {
-            PresentOutcome::Queued(outcome) => {
+        // extension enabled.
+        let presented = unsafe { queue.present(&self.owner.functions, &info) };
+        self.finish_present(
+            queue,
+            classify_present(presented),
+            fence,
+            completion,
+            image,
+            drawing,
+        )
+    }
+
+    fn finish_present(
+        &mut self,
+        queue: &mut DeviceQueue,
+        outcome: PresentOutcome,
+        fence: Fence,
+        completion: Arc<Submission>,
+        mut image: AcquiredImage,
+        drawing: Option<Submitted>,
+    ) -> Result<(Presented, Arc<Submission>), Error> {
+        match outcome {
+            PresentOutcome::Queued(presented) => {
+                image.state = AcquiredState::Presented;
+                let semaphores = image.semaphores.clone();
+                drop(image);
                 self.frames.push_back(FrameInFlight {
                     completion: Some(completion.clone()),
                     presented: fence,
-                    semaphores: image.semaphores.clone(),
+                    semaphores,
                     drawing,
                 });
-                outcome.map(|outcome| (outcome, completion))
+                Ok((presented, completion))
+            }
+            PresentOutcome::Rejected(outcome) => {
+                image.state = AcquiredState::Presented;
+                let semaphores = image.semaphores.clone();
+                drop(image);
+                self.retire_rejected_present(queue, fence, semaphores, drawing);
+                outcome.map(|presented| (presented, completion))
             }
             PresentOutcome::NotQueued(error) => {
                 drop(fence);
-                if let Err(wait_error) = completion.wait()
-                    && !wait_error.is_device_lost()
-                    && let Err(idle_error) = device.wait_idle()
-                    && !idle_error.is_device_lost()
-                {
-                    log::error!(
-                        "a failed swapchain presentation is released before its drawing finished: \
-                         {wait_error}; waiting for the device to become idle failed: {idle_error}"
-                    );
-                }
+                drop(image);
                 drop(drawing);
+                drop(completion);
                 Err(error)
             }
         }
     }
 
-    fn unused_semaphores(&mut self) -> Result<FrameSemaphores, Error> {
+    fn retire_rejected_present(
+        &self,
+        queue: &mut DeviceQueue,
+        present_fence: Fence,
+        semaphores: FrameSemaphores,
+        drawing: Option<Submitted>,
+    ) {
+        let signal = queue.signal();
+        queue.track_rejected_present_fence(present_fence);
+        let owner = Arc::clone(&self.owner);
+        let mut fences = Vec::new();
+        let drawing_payload = drawing.and_then(|submitted| {
+            let (drawing_fence, payload) = submitted.take_retirement()?;
+            fences.push(drawing_fence);
+            Some(payload)
+        });
+        match signal {
+            Ok(signal) => {
+                if let Some((signal_fence, signal_payload)) = signal.take_parts() {
+                    fences.push(signal_fence);
+                    queue.push_retiring(Retiring::new(
+                        fences,
+                        None,
+                        Box::new((semaphores, drawing_payload, signal_payload, owner)),
+                    ));
+                }
+            }
+            Err(error) => {
+                if !error.is_device_lost() {
+                    log::error!(
+                        "a rejected swapchain presentation could not submit a retirement fence: {error}"
+                    );
+                }
+                if !queue.is_lost() {
+                    queue.retire_until_idle(Box::new((semaphores, drawing_payload, fences, owner)));
+                }
+            }
+        }
+    }
+
+    fn unused_semaphores(&mut self, queue: &mut DeviceQueue) -> Result<FrameSemaphores, Error> {
         if let Some(semaphores) = self.unused.pop() {
             return Ok(semaphores);
         }
-        let oldest = self.frames.front_mut().map(FrameInFlight::status);
-        if oldest.transpose()? == Some(Status::Complete)
+        let oldest = self
+            .frames
+            .front_mut()
+            .map(|frame| frame.status(queue))
+            .transpose()?;
+        if oldest == Some(Status::Complete)
             && let Some(oldest) = self.frames.pop_front()
         {
             return Ok(oldest.semaphores);
@@ -310,19 +385,19 @@ impl Swapchain {
         FrameSemaphores::new(&self.owner.device)
     }
 
-    fn release_completed_drawings(&mut self) -> Result<(), Error> {
+    fn release_completed_drawings(&mut self, queue: &mut DeviceQueue) -> Result<(), Error> {
         for frame in &mut self.frames {
-            if frame.release_completed_drawing()? == Status::Pending {
+            if frame.release_completed_drawing(queue)? == Status::Pending {
                 break;
             }
         }
         Ok(())
     }
 
-    fn release_acquired(&mut self) -> Result<(), Error> {
+    fn release_acquired(&mut self, queue: &mut DeviceQueue) -> Result<(), Error> {
         let mut status = Ok(());
         self.acquiring
-            .retain(|acquiring| match acquiring.fence.status() {
+            .retain(|acquiring| match queue.fence_status(&acquiring.fence) {
                 Ok(Status::Complete) => false,
                 Ok(Status::Pending) => true,
                 Err(error) => {
@@ -333,8 +408,13 @@ impl Swapchain {
         status
     }
 
-    pub fn set_mastering_display(&self, display: &MasteringDisplay) -> Result<(), Error> {
+    pub fn set_mastering_display(
+        &mut self,
+        queue: &mut DeviceQueue,
+        display: &MasteringDisplay,
+    ) -> Result<(), Error> {
         let device = &self.owner.device;
+        device.require_same_device(queue.device())?;
         device.require(&[ash::ext::hdr_metadata::NAME])?;
         let functions = ash::ext::hdr_metadata::Device::new(device.instance().ash(), device.ash());
         let xy = |color: Chromaticity| vk::XYColorEXT {
@@ -350,67 +430,66 @@ impl Swapchain {
             .min_luminance(display.min_luminance)
             .max_content_light_level(display.max_content_light_level)
             .max_frame_average_light_level(display.max_frame_average_light_level);
-        // SAFETY: The swapchain belongs to the live device, which has the extension enabled, as `require` checked. ash
-        // 0.38 offers vkSetHdrMetadataEXT only as an unsafe function.
+        // SAFETY: The swapchain belongs to the live device, which has the extension enabled, as `require` checked.
+        // `&mut DeviceQueue` externally synchronizes `self.owner.raw` with other swapchain operations. ash 0.38
+        // offers vkSetHdrMetadataEXT only as an unsafe function.
         unsafe { functions.set_hdr_metadata(&[self.owner.raw], &[metadata]) };
         Ok(())
     }
 }
 
-impl SwapchainHandle {
-    pub(crate) fn device(&self) -> &Arc<Device> {
-        &self.device
-    }
-}
-
 impl Drop for Swapchain {
     fn drop(&mut self) {
-        for frame in &self.frames {
-            let presented = frame.presented.wait();
-            let completed = (frame.completion.as_deref()).map_or(Ok(()), Submission::wait);
-            if let Err(error) = completed.and(presented)
-                && !error.is_device_lost()
-            {
-                log::error!("a Vulkan swapchain is destroyed before its frames finished: {error}");
-            }
+        self.owner.retired.store(true, Ordering::Release);
+        let frames = std::mem::take(&mut self.frames);
+        let acquiring = std::mem::take(&mut self.acquiring);
+        if frames.is_empty() && acquiring.is_empty() {
+            return;
         }
-        for acquiring in &self.acquiring {
-            if let Err(error) = acquiring.fence.wait()
-                && !error.is_device_lost()
-            {
-                log::error!(
-                    "a Vulkan swapchain is destroyed before its acquisitions finished: {error}"
-                );
-            }
+        let mut fences = Vec::new();
+        let mut payloads = Vec::new();
+        for frame in frames {
+            fences.push(frame.presented);
+            let drawing_payload = frame.drawing.and_then(|submitted| {
+                let (drawing_fence, payload) = submitted.take_retirement()?;
+                fences.push(drawing_fence);
+                Some(payload)
+            });
+            payloads.push((frame.semaphores, frame.completion, drawing_payload));
         }
-    }
-}
-
-impl Drop for SwapchainHandle {
-    fn drop(&mut self) {
-        // SAFETY: Every holder of this value finished its use before it dropped. The swapchain waited for the fence of
-        // every acquisition and presentation, and for the completion of every frame. An acquired image that was not
-        // presented waited for the queue. A submission that used a swapchain image completed before it dropped. So the
-        // presentation engine and the queue no longer use the images or the semaphores. The surface and the device
-        // outlive the swapchain, because this value contains an `Arc` of each. ash 0.38 offers vkDestroySwapchainKHR
-        // only as an unsafe function.
-        unsafe { self.functions.destroy_swapchain(self.raw, None) };
+        let mut acquired_semaphores = Vec::new();
+        for item in acquiring {
+            fences.push(item.fence);
+            acquired_semaphores.push(item.ready);
+        }
+        let images = std::mem::take(&mut self.images);
+        let owner = Arc::clone(&self.owner);
+        self.owner
+            .device
+            .retire(RetirementWork::Fenced(Retiring::new(
+                fences,
+                None,
+                Box::new((payloads, acquired_semaphores, images, owner)),
+            )));
     }
 }
 
 enum PresentOutcome {
-    Queued(Result<Presented, Error>),
+    Queued(Presented),
+    Rejected(Result<Presented, Error>),
     NotQueued(Error),
 }
 
 fn classify_present(result: ash::prelude::VkResult<bool>) -> PresentOutcome {
     match result {
-        Ok(suboptimal) => PresentOutcome::Queued(Ok(Presented::Shown(fit(suboptimal)))),
-        Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => PresentOutcome::Queued(Ok(Presented::OutOfDate)),
+        Ok(suboptimal) => PresentOutcome::Queued(Presented::Shown(fit(suboptimal))),
+        Err(vk::Result::ERROR_OUT_OF_DATE_KHR) => {
+            PresentOutcome::Rejected(Ok(Presented::OutOfDate))
+        }
         Err(
             error @ (vk::Result::ERROR_SURFACE_LOST_KHR
             | vk::Result::ERROR_FULL_SCREEN_EXCLUSIVE_MODE_LOST_EXT),
-        ) => PresentOutcome::Queued(Err(Error::Present(error))),
+        ) => PresentOutcome::Rejected(Err(Error::Present(error))),
         Err(error) => PresentOutcome::NotQueued(Error::Present(error)),
     }
 }

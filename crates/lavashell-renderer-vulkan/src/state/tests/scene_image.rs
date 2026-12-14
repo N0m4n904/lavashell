@@ -26,7 +26,7 @@ struct RedScenes {
 }
 
 fn red_scene(alpha: f32, buffer: PixelSize) -> Result<ExternalImage, Error> {
-    let producer = VulkanRenderer::headless()?;
+    let mut producer = VulkanRenderer::headless()?;
     let description = ImageDescription {
         format: vk::Format::R8G8B8A8_SRGB,
         extent: vk::Extent2D {
@@ -45,7 +45,12 @@ fn red_scene(alpha: f32, buffer: PixelSize) -> Result<ExternalImage, Error> {
     (recording.discard(&source, vk::ImageLayout::TRANSFER_DST_OPTIMAL))
         .and_then(|()| recording.clear(&source, red))
         .map_err(Error::ImportScene)?;
-    ExternalImage::release(recording, source, Arc::new(ProducerGone))
+    ExternalImage::release(
+        producer.queue_mut(),
+        recording,
+        source,
+        Arc::new(ProducerGone),
+    )
 }
 
 impl SceneSource for RedScenes {

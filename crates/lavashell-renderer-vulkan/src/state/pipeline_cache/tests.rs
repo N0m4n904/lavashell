@@ -1,27 +1,35 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::warn_of_failed_write;
-use crate::HeadlessPresentation;
-use crate::state::RendererState;
 use crate::state::tests::{
     RecordedEvents, RecordingControl, attach_recording, frame, registered, scene, setup, surface,
 };
+use crate::state::{RendererState, StartError};
 use crate::test_cache_store::MemoryCacheStore;
 use crate::test_error::TestError;
+use crate::{HeadlessPresentation, NoStreams};
 use lavashell_core::prelude::{
     DpExt, Image, ImageFit, PixelFormat, PixelSize, Rect, SceneSnapshot,
 };
 use lavashell_core::scene::tree::{Content, ImageLeaf};
 use lavashell_core::surface::SurfaceState;
 use lavashell_platform::{
-    CacheEntry, CacheError, CacheSlot, CacheStorage, CacheWriter, RendererSetup, SurfaceRenderer,
+    CacheEntry, CacheError, CacheSlot, CacheStorage, CacheWriter, RendererSetup, RendererStart,
+    SurfaceRenderer,
 };
 use lavashell_test_fixtures::tree_of_leaves;
 use std::sync::Arc;
 use std::sync::mpsc::{self, Receiver};
 
 fn started(setup: &RendererSetup) -> Result<RendererState<RecordingControl>, TestError> {
-    let mut state =
-        RendererState::new(&HeadlessPresentation::with_surfaces(), &registered(), setup)?;
+    let mut state = RendererState::with_streams(
+        &HeadlessPresentation::with_surfaces(),
+        &registered(),
+        setup,
+        RendererStart::ReplacingALostDevice,
+        None,
+        |_| Ok(NoStreams::default()),
+    )
+    .map_err(StartError::into_state)?;
     attach_recording(&mut state, &RecordedEvents::default())?;
     Ok(state)
 }
@@ -36,16 +44,6 @@ fn draw_frame_of(
 
 fn draw_one_frame(state: &mut RendererState<RecordingControl>) -> Result<(), TestError> {
     draw_frame_of(state, &scene()?)
-}
-
-fn draw_until_specialized_adopted(
-    state: &mut RendererState<RecordingControl>,
-) -> Result<(), TestError> {
-    let after_first = persisted_cache(state)?.cache.pipelines_built();
-    while persisted_cache(state)?.cache.pipelines_built() == after_first {
-        draw_one_frame(state)?;
-    }
-    Ok(())
 }
 
 fn image_scene() -> Result<SceneSnapshot, TestError> {
@@ -80,8 +78,14 @@ fn finish_handed_writes(
     slot: &CacheSlot,
 ) -> Result<(), TestError> {
     let persisted = persisted_cache(state)?;
-    persisted.writer.stop()?;
-    persisted.writer = CacheWriter::start(slot.clone(), slot.read()?, warn_of_failed_write)?;
+    let writer =
+        (persisted.writer.as_mut()).ok_or(TestError::Missing("a pipeline cache writer"))?;
+    writer.stop()?;
+    persisted.writer = Some(CacheWriter::start(
+        slot.clone(),
+        slot.read()?,
+        warn_of_failed_write,
+    )?);
     Ok(())
 }
 
@@ -90,11 +94,12 @@ fn report_failed_writes(
     slot: &CacheSlot,
 ) -> Result<Receiver<CacheError>, TestError> {
     let (failed, failures) = mpsc::channel();
-    persisted_cache(state)?.writer = CacheWriter::start(slot.clone(), None, move |failure| {
-        if let Err(unsent) = failed.send(failure) {
-            drop(unsent);
-        }
-    })?;
+    persisted_cache(state)?.writer =
+        Some(CacheWriter::start(slot.clone(), None, move |failure| {
+            if let Err(unsent) = failed.send(failure) {
+                drop(unsent);
+            }
+        })?);
     Ok(failures)
 }
 
@@ -124,7 +129,6 @@ fn a_frame_that_builds_pipelines_writes_the_cache_entry_while_the_renderer_runs(
     let mut state = started(&setup_with(&cache))?;
     let cache_uuid = state.gpu.device().physical_device().pipeline_cache_uuid();
     draw_one_frame(&mut state)?;
-    draw_until_specialized_adopted(&mut state)?;
     finish_handed_writes(&mut state, &slot)?;
     let (written, writes_after_first) = written_cache(&store, &slot)?;
     assert_eq!(written.get(16..32), Some(cache_uuid.as_slice()));
@@ -209,8 +213,6 @@ fn after_a_failed_cache_write_only_a_frame_that_builds_a_pipeline_writes_the_cac
     let failures = report_failed_writes(&mut state, &slot)?;
     let cache_uuid = state.gpu.device().physical_device().pipeline_cache_uuid();
     draw_one_frame(&mut state)?;
-    assert!(matches!(failures.recv()?, CacheError::Write { .. }));
-    draw_until_specialized_adopted(&mut state)?;
     assert!(matches!(failures.recv()?, CacheError::Write { .. }));
     assert!(slot.read().is_err());
     store.set_blocked(false)?;

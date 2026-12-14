@@ -2,7 +2,7 @@
 use crate::error::ReadbackError;
 use crate::readable_image::{ImageContents, RELEASED, ReadableImage, ReadableImageRequest};
 use ash::vk;
-use lavashell_vulkan::{ColorFormat, Commands, Device, ExternalRelease, HostImage};
+use lavashell_vulkan::{ColorFormat, Commands, Device, DeviceQueue, ExternalRelease, HostImage};
 use std::sync::Arc;
 
 pub struct ReadableHostImage {
@@ -14,13 +14,17 @@ pub struct ReadableHostImage {
 impl ReadableHostImage {
     pub(crate) fn new(
         reader: &Arc<Device>,
+        reader_queue: &mut DeviceQueue,
         consumer: &Arc<Device>,
+        consumer_queue: &mut DeviceQueue,
         request: &ReadableImageRequest,
     ) -> Result<Self, ReadbackError> {
-        let (image, release) = ReadableImage::new(reader, consumer, request)?;
+        let (image, release) = ReadableImage::new(reader, reader_queue, consumer, request)?;
         let host = match &request.contents {
             ImageContents::Discarded => {
-                let ready = consumer.signal_semaphore().map_err(ReadbackError::Fill)?;
+                let ready = consumer_queue
+                    .signal_semaphore()
+                    .map_err(ReadbackError::Fill)?;
                 HostImage::discarding(image.image(), RELEASED, ready)
             }
             ImageContents::Cleared(_) | ImageContents::Uploaded(_) => {
@@ -33,8 +37,12 @@ impl ReadableHostImage {
                 (recording.transition(image.image(), RELEASED)).map_err(ReadbackError::Fill)?;
                 recording
                     .finish()
-                    .and_then(|recorded| recorded.submit_as_host_image(image.image(), RELEASED))
-                    .and_then(|(filled, host)| filled.reclaim().map(|_idle_commands| host))
+                    .and_then(|recorded| {
+                        recorded.submit_as_host_image(consumer_queue, image.image(), RELEASED)
+                    })
+                    .and_then(|(filled, host)| {
+                        consumer_queue.wait_for(filled).map(|_idle_commands| host)
+                    })
                     .map_err(ReadbackError::Fill)?
             }
         };

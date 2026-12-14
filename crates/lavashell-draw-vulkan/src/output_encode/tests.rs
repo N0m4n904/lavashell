@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use crate::test_device::{
-    DeviceTestFailure, create_hosted_target, create_render_target, open_test_device,
+    DeviceTestFailure, create_hosted_target, create_render_target, open_test_device_and_queue,
     with_presenting_target,
 };
 
@@ -23,16 +23,16 @@ fn extent() -> vk::Extent2D {
 
 #[test]
 fn an_encode_loads_the_pixels_of_a_target_that_keeps_them() -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
-    let kept = create_render_target(&device, extent())?;
+    let (device, mut queue) = open_test_device_and_queue()?;
+    let kept = create_render_target(&device, &mut queue, extent())?;
     assert_eq!(encode_load(&device, &kept)?, AttachmentLoad::Load);
     Ok(())
 }
 
 #[test]
 fn an_encode_leaves_the_pixels_of_a_hosted_target_unloaded() -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
-    let hosted = create_hosted_target(&device, extent())?;
+    let (device, mut queue) = open_test_device_and_queue()?;
+    let hosted = create_hosted_target(&device, &mut queue, extent())?;
     assert_eq!(encode_load(&device, &hosted)?, AttachmentLoad::DontCare);
     Ok(())
 }
@@ -51,9 +51,15 @@ fn an_encode_leaves_the_pixels_of_an_acquired_swapchain_image_unloaded()
 #[test]
 fn targets_of_one_format_that_keep_and_replace_their_pixels_share_one_encode_pipeline()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
-    let kept = OutputImage::of(&create_render_target(&device, extent())?, &device)?;
-    let hosted = OutputImage::of(&create_hosted_target(&device, extent())?, &device)?;
+    let (device, mut queue) = open_test_device_and_queue()?;
+    let kept = OutputImage::of(
+        &create_render_target(&device, &mut queue, extent())?,
+        &device,
+    )?;
+    let hosted = OutputImage::of(
+        &create_hosted_target(&device, &mut queue, extent())?,
+        &device,
+    )?;
     assert_eq!(kept.encoding(), hosted.encoding());
     let mut passes = EncodePasses::default();
     let (kept_pass, hosted_pass) = (passes.pass(&device, &kept)?, passes.pass(&device, &hosted)?);

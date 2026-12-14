@@ -76,13 +76,18 @@ fn draw_on_held_target(
     with_test_device(|test_device| {
         let mut target = HeldTarget::new(
             &test_device.device,
+            &mut test_device.queue,
             &test_device.reader,
             plan.extent(),
             output,
             [0.0; 4],
         )?;
-        let completed = target.draw(|frame| test_device.backend.execute_plan(frame, plan))??;
-        let pixels = target.pixels()?;
+        let completed = target.draw(|frame| {
+            test_device
+                .backend
+                .execute_plan(&mut frame.on(&mut test_device.queue), plan)
+        })??;
+        let pixels = target.pixels(&mut test_device.queue)?;
         target.retire(&mut test_device.backend);
         Ok((completed, pixels))
     })
@@ -371,6 +376,7 @@ fn verify_direct_srgb_promotion(
         let mut target = test_device.reader.with_reader(|reader| {
             reader.target(
                 &test_device.device,
+                &mut test_device.queue,
                 &request,
                 DIRECT_SRGB_OUTPUT.color_space,
                 TargetRest::Kept(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
@@ -386,16 +392,22 @@ fn verify_direct_srgb_promotion(
             });
         });
         let first_plan = planner.plan(first)?;
-        let first_done =
-            target.draw(|frame| test_device.backend.execute_plan(frame, &first_plan))??;
+        let first_done = target.draw(|frame| {
+            test_device
+                .backend
+                .execute_plan(&mut frame.on(&mut test_device.queue), &first_plan)
+        })??;
 
         let second = promotion_second_scene(&mut session, extent, Some(damage))?;
         let second_plan = planner.plan(second)?;
-        let second_done =
-            target.draw(|frame| test_device.backend.execute_plan(frame, &second_plan))??;
+        let second_done = target.draw(|frame| {
+            test_device
+                .backend
+                .execute_plan(&mut frame.on(&mut test_device.queue), &second_plan)
+        })??;
         let second_bytes = test_device
             .reader
-            .with_reader(|reader| reader.read(&target))?;
+            .with_reader(|reader| reader.read(&target, &mut test_device.queue))?;
         let second_pixels = pixels_of(DIRECT_SRGB_OUTPUT.format, extent, &second_bytes)?;
 
         let third = record(&mut session, extent, |draft| {
@@ -404,11 +416,14 @@ fn verify_direct_srgb_promotion(
             });
         });
         let third_plan = planner.plan(third)?;
-        let third_done =
-            target.draw(|frame| test_device.backend.execute_plan(frame, &third_plan))??;
+        let third_done = target.draw(|frame| {
+            test_device
+                .backend
+                .execute_plan(&mut frame.on(&mut test_device.queue), &third_plan)
+        })??;
         let third_bytes = test_device
             .reader
-            .with_reader(|reader| reader.read(&target))?;
+            .with_reader(|reader| reader.read(&target, &mut test_device.queue))?;
         let third_pixels = pixels_of(DIRECT_SRGB_OUTPUT.format, extent, &third_bytes)?;
         test_device.backend.retire(target.key());
         Ok((

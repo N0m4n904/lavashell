@@ -29,6 +29,7 @@ fn draw_direct_srgb(
     let plan = FramePlanner::default().plan(scene)?;
     let TestDevice {
         device,
+        queue,
         backend,
         reader,
         ..
@@ -44,13 +45,14 @@ fn draw_direct_srgb(
     let mut target = reader.with_reader(|reader| {
         reader.target(
             device,
+            queue,
             &request,
             DIRECT_SRGB_OUTPUT.color_space,
             TargetRest::Kept(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
         )
     })?;
-    let _completed = target.draw(|frame| backend.execute_plan(frame, &plan))??;
-    let bytes = reader.with_reader(|reader| reader.read(&target))?;
+    let _completed = target.draw(|frame| backend.execute_plan(&mut frame.on(queue), &plan))??;
+    let bytes = reader.with_reader(|reader| reader.read(&target, queue))?;
     backend.retire(target.key());
     pixels_of(DIRECT_SRGB_OUTPUT.format, plan.extent(), &bytes)
 }

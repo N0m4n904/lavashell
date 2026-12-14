@@ -5,7 +5,7 @@ use lavashell_vulkan::{
     Commands, DeviceFeatureRequests, ExportableImage, ExternalRelease, ImageDescription,
     PhysicalDevice, Presentation, Recording, ReleaseLender, RequestableFeature,
 };
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 const SURFACE: PixelSize = PixelSize {
@@ -47,11 +47,12 @@ impl TestLease {
         self.0.lock().unwrap_or_else(PoisonError::into_inner).len()
     }
 
-    pub fn returned(&self, producer: &Arc<Device>) -> Result<ExportableImage, TestError> {
+    pub fn returned(&self, producer: &mut VulkanRenderer) -> Result<ExportableImage, TestError> {
         let release = (self.handed_back()).ok_or(TestError::Missing("handed back scene image"))?;
-        let mut recording = Commands::new(producer)?.record()?;
+        let mut recording = Commands::new(producer.device())?.record()?;
         let image = recording.reacquire(release)?;
-        drop(recording.finish()?.submit()?.reclaim()?);
+        let submitted = recording.finish()?.submit(producer.queue_mut())?;
+        drop(producer.queue_mut().wait_for(submitted)?);
         Ok(image)
     }
 }
@@ -108,12 +109,13 @@ fn the_presenter_creates_its_device_with_the_registered_features_that_the_device
         requests.request(RequestableFeature::DualSourceBlending);
         requests.request(RequestableFeature::RobustBufferAccess);
     });
-    let device = create_device(&instance, &WindowlessPresentation, &registered)?;
+    let (device, queue) = create_device(&instance, &WindowlessPresentation, &registered)?;
     let offered = device.physical_device().features();
     let enabled = Features::new([
         DeviceFeature::DualSourceBlending,
         DeviceFeature::RobustBufferAccess,
     ]);
     assert_eq!(device.features(), enabled.intersection(offered));
+    queue.retire_device();
     Ok(())
 }

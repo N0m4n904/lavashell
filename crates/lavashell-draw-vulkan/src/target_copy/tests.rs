@@ -20,7 +20,8 @@ use lavashell_test_vulkan_readback::{
     ImageContents, ReadableHeldImage, ReadableImageRequest, Reader,
 };
 use lavashell_vulkan::{
-    Commands, CopyExtent, CopyRegion, Device, Features, HeldImage, PipelineCache, Recording,
+    Commands, CopyExtent, CopyRegion, Device, DeviceQueue, Features, HeldImage, PipelineCache,
+    Recording,
 };
 use std::collections::HashMap;
 use std::num::NonZeroU32;
@@ -167,6 +168,7 @@ fn held_target(
 
 fn copied_texels(
     device: &Arc<Device>,
+    queue: &mut DeviceQueue,
     copied: &PixelRange,
 ) -> Result<Vec<[u16; 4]>, DeviceTestFailure> {
     let pipelines = copy_pipelines(device)?;
@@ -196,26 +198,27 @@ fn copied_texels(
         CopyOutside::Keep,
     )?;
     let returned = (source.held)
-        .release(recording)
+        .release(queue, recording)
         .map_err(|(_held, failure)| failure)?;
-    let _idle_commands: Commands = returned.finish()?;
-    readable.hand_back(destination.held, Commands::new(device)?.record()?)?;
-    let read = reader.read_held_image(&readable)?;
+    let _idle_commands: Commands = returned.finish(queue)?;
+    readable.hand_back(queue, destination.held, Commands::new(device)?.record()?)?;
+    let read = reader.read_held_image(&readable, queue)?;
     let (read, _partial_texel) = read.as_chunks::<{ size_of::<[u16; 4]>() }>();
     Ok(read.iter().map(|texel| bytemuck::cast(*texel)).collect())
 }
 
 fn assert_copy_keeps_the_destination_around_the_rectangle(
-    (device, messenger): (Arc<Device>, DebugMessenger),
+    (device, mut queue, messenger): (Arc<Device>, DeviceQueue, DebugMessenger),
 ) -> Result<(), DeviceTestFailure> {
     let copied = copied();
-    let drawn = copied_texels(&device, &copied)?;
+    let drawn = copied_texels(&device, &mut queue, &copied)?;
     let differing: Vec<(u32, u32)> = (whole()?.pixels())
         .zip(drawn.iter().zip(&expected(&copied)?))
         .filter(|(_, (drawn, expected))| drawn != expected)
         .map(|(at, _)| at)
         .collect();
     assert_eq!(differing, Vec::new());
+    queue.wait_until_idle()?;
     assert_eq!(messenger.errors(), Vec::<String>::new());
     Ok(())
 }
@@ -237,7 +240,7 @@ fn a_copy_over_render_areas_forced_to_32_by_16_tiles_keeps_the_destination_aroun
 #[test]
 fn a_copy_from_a_source_smaller_than_its_rectangle_fails_and_leaves_the_recording_submittable()
 -> Result<(), DeviceTestFailure> {
-    let (device, messenger) = open_test_device(Features::default())?;
+    let (device, mut queue, messenger) = open_test_device(Features::default())?;
     let pipelines = copy_pipelines(&device)?;
     let source = target(&device, &pipelines, 32, 32)?;
     let destination = target(&device, &pipelines, WIDTH, HEIGHT)?;
@@ -270,7 +273,8 @@ fn a_copy_from_a_source_smaller_than_its_rectangle_fails_and_leaves_the_recordin
         ),
         "{copied:?}"
     );
-    let _idle: Commands = recording.finish()?.submit()?.reclaim()?;
+    let submitted = recording.finish()?.submit(&mut queue)?;
+    let _idle: Commands = queue.wait_for(submitted)?;
     assert_eq!(messenger.errors(), Vec::<String>::new());
     Ok(())
 }

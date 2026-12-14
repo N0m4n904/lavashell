@@ -13,17 +13,19 @@ use crate::buffer::BufferHold;
 use crate::render_target_claim::RenderTargetClaim;
 use crate::sync::{Fence, SyncFdSemaphore};
 use crate::{
-    Buffer, Device, DiscardableImage, Error, Image, KeepAlive, RecordableImage, Status, Submission,
+    Buffer, Device, DeviceQueue, DiscardableImage, Error, Image, KeepAlive, RecordableImage,
+    Status, Submission,
 };
 use ash::vk;
 pub use copy::{BufferRangeCopy, CopyError, CopyExtent, CopyRegion};
 use lavashell_ids::SurfaceKey;
 pub use pass::RenderPassRecording;
 use render_target::TrackedRenderTarget;
-pub use render_target::{ExternalBindings, RenderTarget, RenderTargetError};
+pub use render_target::{ExternalBindings, QueuedTarget, RenderTarget, RenderTargetError};
 pub(crate) use resident_image::FOREIGN;
 pub use resident_image::ResidentImage;
 use resident_image::{Settled, TrackedResident};
+use std::any::Any;
 use std::collections::BTreeMap;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -73,9 +75,13 @@ struct UsedResources {
     _holds: Vec<BufferHold>,
 }
 
-pub struct Submitted {
+struct PendingCommands {
     submission: Submission,
     recorded: Recorded,
+}
+
+pub struct Submitted {
+    pending: Option<PendingCommands>,
 }
 
 impl Commands {
@@ -138,8 +144,8 @@ impl Commands {
 impl Drop for CommandPool {
     fn drop(&mut self) {
         // SAFETY: ash 0.38 offers vkDestroyCommandPool only as an unsafe function. The pool belongs to the live device.
-        // A submitted buffer from this pool is inside a `Submitted`, which waits for the submission before the pool is
-        // dropped.
+        // A submitted buffer from this pool is inside a `Submitted`, which retires the pool with its submission fence
+        // through `DeviceQueue` before the pool drops.
         unsafe { self.device.ash().destroy_command_pool(self.handle, None) };
     }
 }
@@ -279,15 +285,18 @@ impl TrackedImages {
 }
 
 impl Recorded {
-    pub fn submit(self) -> Result<Submitted, Error> {
+    pub fn submit(self, queue: &mut DeviceQueue) -> Result<Submitted, Error> {
         if self.render_target.is_some() {
             return Err(RenderTargetError::NotSubmitted.into());
         }
         // SAFETY: The batch does not wait for a semaphore or signal one.
-        unsafe { self.submit_batch(&[], &[], &[]) }
+        unsafe { self.submit_batch(queue, &[], &[], &[]) }
     }
 
-    pub fn submit_signaling_sync_fd(self) -> Result<(Submitted, Option<OwnedFd>), Error> {
+    pub fn submit_signaling_sync_fd(
+        self,
+        queue: &mut DeviceQueue,
+    ) -> Result<(Submitted, Option<OwnedFd>), Error> {
         if self.render_target.is_some() {
             return Err(RenderTargetError::NotSubmitted.into());
         }
@@ -296,16 +305,13 @@ impl Recorded {
         let signals = [semaphore.handle()];
         // SAFETY: The batch does not wait for a semaphore. The semaphore it signals was created just above, so it is
         // unsignaled and does not have a pending operation. The submission holds it until it completes.
-        let Submitted {
-            submission,
-            recorded,
-        } = unsafe { self.submit_batch(&[], &[], &signals) }?;
-        let signal = device.export_signal(submission.signaling(semaphore))?;
-        let submitted = Submitted {
-            submission: signal.submission,
-            recorded,
+        let mut submitted = unsafe { self.submit_batch(queue, &[], &[], &signals) }?;
+        let Some(pending) = &mut submitted.pending else {
+            return Err(Error::NoCommandBuffer);
         };
-        Ok((submitted, signal.fence))
+        pending.submission.set_signaled(semaphore);
+        let fence = queue.export_signal(&pending.submission)?;
+        Ok((submitted, fence))
     }
 
     fn discards_a_render_target_image(&self, claimed_by_batch: Option<&RenderTargetClaim>) -> bool {
@@ -326,24 +332,28 @@ impl Recorded {
     /// completes.
     pub(crate) unsafe fn submit_batch(
         self,
+        queue: &mut DeviceQueue,
         waits: &[vk::Semaphore],
         stages: &[vk::PipelineStageFlags],
         signals: &[vk::Semaphore],
     ) -> Result<Submitted, Error> {
         // SAFETY: The caller upholds the contract of `submit_batch`, which is the whole contract of
         // `submit_claiming_batch`.
-        unsafe { self.submit_claiming_batch(waits, stages, signals, None) }
+        unsafe { self.submit_claiming_batch(queue, waits, stages, signals, None) }
     }
 
     /// # Safety
     /// The contract of `submit_batch` holds.
     pub(crate) unsafe fn submit_claiming_batch(
         mut self,
+        queue: &mut DeviceQueue,
         waits: &[vk::Semaphore],
         stages: &[vk::PipelineStageFlags],
         signals: &[vk::Semaphore],
         claimed_by_batch: Option<&RenderTargetClaim>,
     ) -> Result<Submitted, Error> {
+        let device = Arc::clone(self.commands.device());
+        device.require_same_device(queue.device())?;
         let used = std::mem::take(&mut *self.resources);
         let holds = used.buffers.iter().cloned().map(BufferHold::new).collect();
         *self.resources = UsedResources {
@@ -352,40 +362,103 @@ impl Recorded {
         };
         let settles = std::mem::take(&mut self.settles);
         let locked = Settled::lock_all(&settles)?;
-        let device = self.commands.device();
-        let fence = Fence::new(device)?;
+        if self.discards_a_render_target_image(claimed_by_batch) {
+            return Err(RenderTargetError::ImageDiscarded.into());
+        }
+        let fence = Fence::new(&device)?;
         let buffers = [self.commands.buffer];
         let info = vk::SubmitInfo::default()
             .wait_semaphores(waits)
             .wait_dst_stage_mask(stages)
             .command_buffers(&buffers)
             .signal_semaphores(signals);
-        let submitted = device.with_queue(|queue| {
-            if self.discards_a_render_target_image(claimed_by_batch) {
-                return Ok(Err(RenderTargetError::ImageDiscarded));
-            }
-            // SAFETY: `with_queue` synchronizes the access to the queue. The fence is new and unsignaled, and the
-            // commands were recorded completely on this device. The caller guarantees the states of the semaphores.
-            // The returned `Submitted` has references to the pool and to the images used by the commands, and it waits
-            // for the fence before it is dropped. ash 0.38 offers vkQueueSubmit only as an unsafe function.
-            unsafe { device.ash().queue_submit(queue, &[info], fence.handle()) }.map(Ok)
-        });
-        submitted.map_err(Error::Submit)??;
+        // SAFETY: The fence is new and unsignaled, and the commands were recorded completely on this device. The
+        // caller guarantees the states and lifetimes of the semaphores. The returned `Submitted` keeps the pool and
+        // all referenced resources alive until `fence` signals through `DeviceQueue` retirement or reclaim.
+        unsafe { queue.submit(&info, &fence) }?;
         locked.apply();
         Ok(Submitted {
-            submission: Submission::new(fence),
-            recorded: self,
+            pending: Some(PendingCommands {
+                submission: Submission::new(fence),
+                recorded: self,
+            }),
         })
     }
 }
 
 impl Submitted {
-    pub fn status(&self) -> Result<Status, Error> {
-        self.submission.status()
+    pub fn status(&self, queue: &mut DeviceQueue) -> Result<Status, Error> {
+        match &self.pending {
+            Some(pending) => pending.submission.status(queue),
+            None => Ok(Status::Complete),
+        }
     }
 
-    pub fn reclaim(self) -> Result<Commands, Error> {
-        self.submission.wait()?;
-        Ok(self.recorded.commands)
+    pub fn poll_status(&self) -> Result<Status, Error> {
+        match &self.pending {
+            Some(pending) => pending.submission.poll_status(),
+            None => Ok(Status::Complete),
+        }
+    }
+
+    pub fn try_reclaim(&mut self, queue: &mut DeviceQueue) -> Result<Option<Commands>, Error> {
+        let Some(pending) = &self.pending else {
+            return Ok(None);
+        };
+        if pending.submission.status(queue)? == Status::Pending {
+            return Ok(None);
+        }
+        let Some(PendingCommands {
+            submission,
+            recorded,
+        }) = self.pending.take()
+        else {
+            return Ok(None);
+        };
+        submission.drop_completed();
+        Ok(Some(recorded.commands))
+    }
+
+    pub(crate) fn wait_reclaim(mut self, queue: &mut DeviceQueue) -> Result<Commands, Error> {
+        let Some(pending) = &self.pending else {
+            return Err(Error::NoCommandBuffer);
+        };
+        pending.submission.wait_on(queue)?;
+        let Some(PendingCommands {
+            submission,
+            recorded,
+        }) = self.pending.take()
+        else {
+            return Err(Error::NoCommandBuffer);
+        };
+        submission.drop_completed();
+        Ok(recorded.commands)
+    }
+
+    pub(crate) fn hold_semaphore(&mut self, semaphore: Arc<crate::Semaphore>) {
+        if let Some(pending) = &mut self.pending {
+            pending.submission.push_held(semaphore);
+        }
+    }
+
+    pub(crate) fn take_retirement(mut self) -> Option<(Fence, Box<dyn Any + Send>)> {
+        let PendingCommands {
+            submission,
+            recorded,
+        } = self.pending.take()?;
+        let (fence, sub_payload) = submission.take_parts()?;
+        Some((fence, Box::new((recorded, sub_payload))))
+    }
+}
+
+impl Drop for Submitted {
+    fn drop(&mut self) {
+        if let Some(PendingCommands {
+            submission,
+            recorded,
+        }) = self.pending.take()
+        {
+            submission.retire_with(Box::new(recorded));
+        }
     }
 }

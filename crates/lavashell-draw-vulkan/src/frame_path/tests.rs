@@ -9,7 +9,7 @@ use crate::output_encode::{SurfaceOutput, surface_encoding};
 use crate::pipelines::WORKING_FORMAT;
 use crate::steps::FrameData;
 use crate::surface_state::ResidentTarget;
-use crate::test_device::{DeviceTestFailure, create_hosted_target, open_test_device};
+use crate::test_device::{DeviceTestFailure, create_hosted_target, open_test_device_and_queue};
 use ash::vk;
 use lavashell_draw::{
     AtlasFormat, BlendMode, CornerRadii, FramePlanner, FrameSession, FramesInFlight, GlyphAtlas,
@@ -19,8 +19,8 @@ use lavashell_draw::{
 };
 use lavashell_draw_gpu::{MaskUpload, SurfacePacking};
 use lavashell_vulkan::{
-    ColorFormat, Commands, Device, ExternalBindings, ExternalSampling, Image, ImageDescription,
-    PipelineCache, RenderTarget,
+    ColorFormat, Commands, Device, DeviceQueue, ExternalBindings, ExternalSampling, Image,
+    ImageDescription, PipelineCache, RenderTarget,
 };
 use std::sync::Arc;
 
@@ -118,6 +118,7 @@ fn plan_with(
 
 fn create_kept_target(
     device: &Arc<Device>,
+    queue: &mut DeviceQueue,
     format: ColorFormat,
     color_space: vk::ColorSpaceKHR,
     usage: vk::ImageUsageFlags,
@@ -134,8 +135,8 @@ fn create_kept_target(
     let mut recording = Commands::new(device)?.record()?;
     recording.discard(&image, resting)?;
     let (created, target) =
-        (recording.finish()?).submit_as_render_target(&image, resting, color_space)?;
-    drop(created.reclaim()?);
+        (recording.finish()?).submit_as_render_target(queue, &image, resting, color_space)?;
+    drop(queue.wait_for(created)?);
     Ok(target)
 }
 
@@ -171,7 +172,7 @@ fn base_usage() -> vk::ImageUsageFlags {
 #[test]
 fn non_hardware_srgb_and_host_pixel_targets_skip_direct_srgb_precheck()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let gradient = oklab_gradient()?;
     let plan = plan_with(true, |leaf| {
         leaf.fill_rounded_rect(RoundedRect::sharp(rect(0.0, 0.0, 64.0, 64.0)?), gradient);
@@ -187,6 +188,7 @@ fn non_hardware_srgb_and_host_pixel_targets_skip_direct_srgb_precheck()
     ] {
         let mut target = create_kept_target(
             &device,
+            &mut queue,
             format,
             space,
             base_usage() | vk::ImageUsageFlags::SAMPLED,
@@ -240,7 +242,7 @@ fn non_hardware_srgb_and_host_pixel_targets_skip_direct_srgb_precheck()
         })?;
     }
 
-    let mut hosted = create_hosted_target(&device, vk_extent())?;
+    let mut hosted = create_hosted_target(&device, &mut queue, vk_extent())?;
     with_pipelines_and_root(&device, &mut hosted, |pipelines, frame, root| {
         let mut atlas = GlyphAtlas::new(&BudgetHost {
             largest_image_side: 512,
@@ -288,7 +290,7 @@ fn solid_plan(clear: bool, blend: BlendMode) -> Result<ExecutionPlan, DeviceTest
 #[test]
 fn kept_srgb_targets_enforce_sampling_resident_root_and_promotion_invariants()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let clear_sdr = solid_plan(true, BlendMode::SrcOver)?;
     let partial_sdr = solid_plan(false, BlendMode::SrcOver)?;
     let gradient = oklab_gradient()?;
@@ -301,6 +303,7 @@ fn kept_srgb_targets_enforce_sampling_resident_root_and_promotion_invariants()
 
     let mut unsampled = create_kept_target(
         &device,
+        &mut queue,
         ColorFormat::R8G8B8A8Srgb,
         vk::ColorSpaceKHR::SRGB_NONLINEAR,
         base_usage(),
@@ -322,6 +325,7 @@ fn kept_srgb_targets_enforce_sampling_resident_root_and_promotion_invariants()
 
     let mut sampled = create_kept_target(
         &device,
+        &mut queue,
         ColorFormat::R8G8B8A8Srgb,
         vk::ColorSpaceKHR::SRGB_NONLINEAR,
         base_usage() | vk::ImageUsageFlags::SAMPLED,

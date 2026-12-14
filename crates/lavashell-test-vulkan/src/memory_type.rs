@@ -7,6 +7,7 @@ const HOST_READABLE: vk::MemoryPropertyFlags = vk::MemoryPropertyFlags::from_raw
         | vk::MemoryPropertyFlags::HOST_COHERENT.as_raw(),
 );
 
+#[must_use]
 pub fn host_readable_memory_type(device: &Device, allowed: u32) -> Option<u32> {
     memory_type_with(device, allowed, HOST_READABLE)
 }

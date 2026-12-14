@@ -97,17 +97,19 @@ impl UnalignedEffects {
 fn frames_on_one_target(
     TestDevice {
         device,
+        queue,
         backend,
         reader,
         ..
     }: &mut TestDevice,
     plans: &[&ExecutionPlan],
 ) -> Result<Vec<WorkingImage>, VulkanTestFailure> {
-    let mut held = HeldTarget::new(device, reader, extent()?, WORKING_OUTPUT, [0.0; 4])?;
+    let mut held = HeldTarget::new(device, queue, reader, extent()?, WORKING_OUTPUT, [0.0; 4])?;
     let frames = (plans.iter())
         .map(|plan| {
-            let _drawn_frame = held.draw(|target| backend.execute_plan(target, plan))??;
-            held.working()
+            let _drawn_frame =
+                held.draw(|target| backend.execute_plan(&mut target.on(queue), plan))??;
+            held.working(queue)
         })
         .collect();
     held.retire(backend);

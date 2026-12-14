@@ -149,15 +149,16 @@ fn a_glass_taskbar_over_a_gradient_matches_the_reference_on_fresh_and_partially_
         }
         let TestDevice {
             device,
+            queue,
             backend,
             reader,
             ..
         } = test_device;
-        let mut target = PairedTarget::new(device, reader, taskbar.extent, space)?;
+        let mut target = PairedTarget::new(device, queue, reader, taskbar.extent, space)?;
         let repainted = (MINUTES.iter().enumerate())
             .map(|(at, &minute)| {
                 let plan = taskbar.plan(minute, taskbar.damage(at))?;
-                let frame = target.draw(backend, &plan)?;
+                let frame = target.draw(backend, queue, &plan)?;
                 Ok(Drawn {
                     redrawn: plan.scissor(),
                     frame,
@@ -188,10 +189,11 @@ fn a_glass_taskbar_over_a_gradient_matches_the_reference_on_a_render_target_dama
         so_far.push(counts);
         Ok::<_, DrawError>(so_far)
     })?;
-    draw_into_held_target(taskbar.extent, [0.0; 4], |backend, held| {
+    draw_into_held_target(taskbar.extent, [0.0; 4], |backend, queue, held| {
         for (at, (plan, writes)) in plans.iter().zip(&writes).enumerate() {
-            let _presented_frame = held.draw(|target| backend.execute_plan(target, plan))??;
-            let drawn = held.working()?;
+            let _presented_frame =
+                held.draw(|target| backend.execute_plan(&mut target.on(queue), plan))??;
+            let drawn = held.working(queue)?;
             let drawn_so_far: Vec<&ExecutionPlan> = plans.iter().take(at + 1).collect();
             let reference = reference_of(&drawn_so_far, taskbar.extent)?;
             let excess = working_excess(&drawn, &reference, writes);

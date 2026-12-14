@@ -7,7 +7,9 @@ use crate::sampled_state::SAMPLED;
 use crate::surface_state::{ResidentTarget, TargetImage};
 use lavashell_draw::{DrawError, ExecutionPlan, PixelRange};
 use lavashell_draw_gpu::{PassClear, RootInputs, RootStart};
-use lavashell_vulkan::{ExternalSampling, Recorded, Recording, RenderTarget, Submitted};
+use lavashell_vulkan::{
+    DeviceQueue, ExternalSampling, Recorded, Recording, RenderTarget, Submitted,
+};
 
 pub(crate) struct FrameRoot<'frame> {
     pub(crate) target: &'frame mut RenderTarget,
@@ -80,8 +82,12 @@ impl FrameRoot<'_> {
         Ok(Some(region))
     }
 
-    pub(crate) fn submit(&mut self, recorded: Recorded) -> Result<Submitted, VulkanDrawError> {
-        (recorded.submit_with_render_target(self.target))
+    pub(crate) fn submit(
+        &mut self,
+        queue: &mut DeviceQueue,
+        recorded: Recorded,
+    ) -> Result<Submitted, VulkanDrawError> {
+        (recorded.submit_with_render_target(queue, self.target))
             .map_err(VulkanDrawError::at(BackendStep::SubmitFrame))
     }
 }

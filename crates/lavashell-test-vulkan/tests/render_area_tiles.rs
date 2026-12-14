@@ -22,7 +22,7 @@ enum TilesTestFailure {
 #[test]
 fn a_device_reporting_render_area_tiles_aligns_render_areas_to_whole_tiles()
 -> Result<(), TilesTestFailure> {
-    let (device, messenger) =
+    let (device, _queue, messenger) =
         open_test_device_reporting_render_area_tiles::<32, 16>(Features::default())?;
     let extent = vk::Extent2D {
         width: 160,

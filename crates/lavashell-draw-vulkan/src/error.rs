@@ -102,8 +102,6 @@ pub enum VulkanDrawError {
     },
     #[error("the frame did not stamp both edges of its {label:?} pass")]
     UnstampedPass { label: TimingLabel },
-    #[error("the thread that releases the generated levels of an image did not start")]
-    SpawnLevelRelease(#[source] std::io::Error),
     #[error("every id of a drawn frame is used")]
     NumberFrame(#[source] IdsExhausted),
 }
@@ -155,7 +153,6 @@ impl NamesNextStep for VulkanDrawError {
             | Self::UnreservedDescriptorSet
             | Self::PipelineNotPrepared { .. }
             | Self::UnstampedPass { .. }
-            | Self::SpawnLevelRelease(_)
             | Self::NumberFrame(_) => NextStep::ReportTheFailure,
         }
     }

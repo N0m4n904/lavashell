@@ -2,7 +2,7 @@
 use super::UploadedImage;
 use crate::pipelines::WORKING_FORMAT;
 use crate::test_device::{
-    DeviceTestFailure, copy_offset_alignment, create_render_target, open_test_device,
+    DeviceTestFailure, copy_offset_alignment, create_render_target, open_test_device_and_queue,
 };
 use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
@@ -11,7 +11,7 @@ use lavashell_draw::{
     ImageSource, PixelExtent, PixelRect, ProgramLayer, WorkingImage, WorkingPixel,
 };
 use lavashell_draw_gpu::{ImageKey, ImageLevels, ImageUse};
-use lavashell_vulkan::{Device, PipelineCache, RenderTarget};
+use lavashell_vulkan::{Device, DeviceQueue, PipelineCache, QueuedTarget, RenderTarget};
 use std::sync::Arc;
 
 const SIDE: u32 = 32;
@@ -38,27 +38,30 @@ fn linear_use(image: &ImageHandle) -> ImageUse {
 }
 
 struct Surfaces {
-    device: Arc<Device>,
     backend: VulkanDrawBackend,
     targets: Vec<RenderTarget>,
+    queue: DeviceQueue,
+    device: Arc<Device>,
 }
 
 impl Surfaces {
     fn new(count: usize) -> Result<Self, DeviceTestFailure> {
-        let device = open_test_device()?;
+        let (device, mut queue) = open_test_device_and_queue()?;
         let extent = vk::Extent2D {
             width: SIDE,
             height: SIDE,
         };
+        let targets = (0..count)
+            .map(|_| create_render_target(&device, &mut queue, extent))
+            .collect::<Result<_, _>>()?;
         Ok(Self {
             backend: VulkanDrawBackend::with_stores(
                 &PipelineCache::new(&device, None)?,
                 &ProgramLayer::default(),
                 BackendStores::default(),
             )?,
-            targets: (0..count)
-                .map(|_| create_render_target(&device, extent))
-                .collect::<Result<_, _>>()?,
+            targets,
+            queue,
             device,
         })
     }
@@ -85,7 +88,7 @@ impl Surfaces {
         draft.draw(|leaf| brush.into_iter().for_each(|brush| leaf.draw_image(brush)));
         let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
         let target = (self.targets.get_mut(surface)).ok_or(DeviceTestFailure::Missing("target"))?;
-        let completed = (self.backend).execute_plan(target, &plan)?;
+        let completed = (self.backend).execute_plan(&mut target.on(&mut self.queue), &plan)?;
         Ok(completed.metrics.uploaded_bytes)
     }
 
@@ -100,7 +103,7 @@ impl Surfaces {
             .targets
             .get(surface)
             .ok_or(DeviceTestFailure::Missing("target"))?;
-        CanvasBackend::<RenderTarget>::retire(&mut self.backend, target.key());
+        CanvasBackend::<QueuedTarget<'_>>::retire(&mut self.backend, target.key());
         Ok(())
     }
 }
@@ -157,7 +160,7 @@ fn an_image_goes_once_every_frame_that_drew_it_finished_and_the_next_frame_draws
     let uploaded = (surfaces.held(0, key).as_ref())
         .map(Arc::downgrade)
         .ok_or(DeviceTestFailure::Missing("held image"))?;
-    surfaces.device.wait_idle()?;
+    surfaces.queue.wait_until_idle()?;
     assert_eq!(surfaces.draw(0, None)?, 0);
     assert!(surfaces.held(0, key).is_none());
     assert_eq!(uploaded.strong_count(), 0);
@@ -213,7 +216,7 @@ fn retiring_the_surface_that_uploaded_an_image_leaves_it_with_the_surfaces_still
             .is_some_and(|(uploaded, held)| Arc::ptr_eq(uploaded, held))
     );
     drop(still_held);
-    surfaces.device.wait_idle()?;
+    surfaces.queue.wait_until_idle()?;
     assert_eq!(surfaces.draw(1, None)?, 0);
     assert_eq!(uploaded.strong_count(), 0);
     Ok(())

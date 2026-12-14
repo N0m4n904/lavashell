@@ -4,7 +4,7 @@ use crate::Error;
 use ash::vk;
 use lavashell_renderer_vulkan::vulkan::PendingRelease;
 use lavashell_vulkan::{
-    Commands, ExportableImage, ExternalRelease, ImageState, QueueFamily, Recorded, Recording,
+    Commands, DeviceQueue, ExportableImage, ExternalRelease, ImageState, QueueFamily, Recording,
     ReleaseLender, Status, Submitted,
 };
 use std::sync::Arc;
@@ -13,6 +13,7 @@ const COPIED_OUT: ImageState =
     ImageState::new(vk::ImageLayout::TRANSFER_SRC_OPTIMAL, QueueFamily::Device);
 
 pub(super) fn release(
+    queue: &mut DeviceQueue,
     image: ExportableImage,
     commands: Commands,
     lease: Arc<dyn ReleaseLender>,
@@ -23,7 +24,7 @@ pub(super) fn release(
     // through wgpu, in the submission just before these commands on the same queue. That submission also makes the
     // writes of the render available.
     unsafe { recording.assume(&image, COPIED_OUT) }.map_err(Error::ReleaseScene)?;
-    PendingRelease::submit(recording, image, lease).map_err(Error::SubmitRelease)
+    PendingRelease::submit(queue, recording, image, lease).map_err(Error::SubmitRelease)
 }
 
 pub(super) enum Transfer {
@@ -32,23 +33,31 @@ pub(super) enum Transfer {
 }
 
 impl Transfer {
-    pub fn status(&self) -> Result<Status, Error> {
+    pub fn status(&self, queue: &mut DeviceQueue) -> Result<Status, Error> {
         match self {
             Self::Idle(_) => Ok(Status::Complete),
-            Self::Submitted(submitted) => submitted.status().map_err(Error::TransferStatus),
+            Self::Submitted(submitted) => submitted.status(queue).map_err(Error::TransferStatus),
         }
     }
 
-    pub fn initialize(self, image: &ExportableImage) -> Result<Self, Error> {
-        let (transfer, ()) = self.submit(Error::InitializeScene, |recording| {
+    pub fn initialize(
+        self,
+        queue: &mut DeviceQueue,
+        image: &ExportableImage,
+    ) -> Result<Self, Error> {
+        let (transfer, ()) = self.submit(queue, Error::InitializeScene, |recording| {
             recording.discard(image, vk::ImageLayout::TRANSFER_DST_OPTIMAL)?;
             recording.clear(image, vk::ClearColorValue::default())
         })?;
         Ok(transfer)
     }
 
-    pub fn reacquire(self, release: ExternalRelease) -> Result<(Self, ExportableImage), Error> {
-        self.submit(Error::AcquireScene, |recording| {
+    pub fn reacquire(
+        self,
+        queue: &mut DeviceQueue,
+        release: ExternalRelease,
+    ) -> Result<(Self, ExportableImage), Error> {
+        self.submit(queue, Error::AcquireScene, |recording| {
             let returned = recording.reacquire(release)?;
             recording.transition(&returned, COPIED_OUT)?;
             Ok(returned)
@@ -57,23 +66,25 @@ impl Transfer {
 
     fn submit<T>(
         self,
+        queue: &mut DeviceQueue,
         failed: fn(lavashell_vulkan::Error) -> Error,
         record: impl FnOnce(&mut Recording) -> Result<T, lavashell_vulkan::Error>,
     ) -> Result<(Self, T), Error> {
         let commands = match self {
             Self::Idle(commands) => commands,
-            Self::Submitted(submitted) => {
-                if submitted.status().map_err(Error::TransferStatus)? == Status::Pending {
-                    return Err(Error::PendingTransfer);
-                }
-                submitted.reclaim().map_err(Error::ReclaimTransfer)?
-            }
+            Self::Submitted(mut submitted) => match submitted
+                .try_reclaim(queue)
+                .map_err(Error::ReclaimTransfer)?
+            {
+                Some(commands) => commands,
+                None => return Err(Error::PendingTransfer),
+            },
         };
         let mut recording = commands.record().map_err(failed)?;
         let recorded = record(&mut recording).map_err(failed)?;
         let submitted = recording
             .finish()
-            .and_then(Recorded::submit)
+            .and_then(|recorded| recorded.submit(queue))
             .map_err(failed)?;
         Ok((Self::Submitted(submitted), recorded))
     }
@@ -98,7 +109,7 @@ mod tests {
         let family = (physical.queue_families().iter())
             .position(|family| family.queue_flags.contains(vk::QueueFlags::GRAPHICS))
             .ok_or(TestError::NoGraphicsQueue)?;
-        let device = Device::create(
+        let (device, mut queue) = Device::create(
             physical,
             &DeviceRequest {
                 queue_family: u32::try_from(family)?,
@@ -113,12 +124,12 @@ mod tests {
         let description = image_description(SCENE_FORMAT, SCENE_USAGE, extent)?;
         let image = Image::exportable(&device, &description)?;
         let commands = Commands::new(&device)?;
-        let transfer = Transfer::Idle(commands).initialize(&image)?;
-        device.wait_idle()?;
-        assert_eq!(transfer.status()?, Status::Complete);
-        let transfer = transfer.initialize(&image)?;
-        device.wait_idle()?;
-        assert_eq!(transfer.status()?, Status::Complete);
+        let transfer = Transfer::Idle(commands).initialize(&mut queue, &image)?;
+        queue.wait_until_idle()?;
+        assert_eq!(transfer.status(&mut queue)?, Status::Complete);
+        let transfer = transfer.initialize(&mut queue, &image)?;
+        queue.wait_until_idle()?;
+        assert_eq!(transfer.status(&mut queue)?, Status::Complete);
         assert_eq!(image.export()?.description(), description);
         Ok(())
     }

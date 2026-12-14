@@ -59,15 +59,23 @@ fn draw_on_prefilled_target(
     with_test_device(
         |TestDevice {
              device,
+             queue,
              backend,
              reader,
              ..
          }| {
-            let mut target =
-                HeldTarget::new(device, reader, plan.extent(), output, [1.0, 0.0, 1.0, 1.0])?;
-            let completed = target.draw(|frame| backend.execute_plan(frame, plan))??;
+            let mut target = HeldTarget::new(
+                device,
+                queue,
+                reader,
+                plan.extent(),
+                output,
+                [1.0, 0.0, 1.0, 1.0],
+            )?;
+            let completed =
+                target.draw(|frame| backend.execute_plan(&mut frame.on(queue), plan))??;
             assert!(completed.metrics.pass_count > 0);
-            let pixels = target.pixels()?;
+            let pixels = target.pixels(queue)?;
             target.retire(backend);
             Ok(pixels)
         },

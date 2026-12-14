@@ -13,8 +13,8 @@ use lavashell_draw_shaders::COVER_TRIANGLE_VERTICES;
 use lavashell_enum_values::FlagSet;
 use lavashell_vulkan::{
     Buffer, BufferDescription, BufferMemoryKind, BufferUse, BufferUses, Commands, DescriptorPool,
-    DescriptorSet, Device, Framebuffer, Image, ImageDescription, ImageView, Recorded, Recording,
-    ResidentImage, SampledLayout, ShaderStage, Submitted,
+    DescriptorSet, Device, DeviceQueue, Framebuffer, Image, ImageDescription, ImageView, Recording,
+    ResidentImage, SampledLayout, ShaderStage,
 };
 use std::num::{NonZeroU32, NonZeroU64};
 use std::ops::Add;
@@ -36,7 +36,6 @@ pub(crate) struct LevelGeneration {
 }
 
 pub(crate) struct GeneratedLevels {
-    submitted: Submitted,
     recorded: RecordedPasses,
 }
 
@@ -227,6 +226,7 @@ impl LevelGeneration {
 impl GeneratedLevels {
     pub(crate) fn submit(
         device: &Arc<Device>,
+        queue: &mut DeviceQueue,
         pipelines: &Pipelines,
         generations: &[(&ResidentImage, &LevelGeneration)],
     ) -> Result<Option<Self>, VulkanDrawError> {
@@ -243,21 +243,14 @@ impl GeneratedLevels {
             recorded = recorded + generation.record(&mut recording, pipelines)?;
         }
         let submitted = (recording.finish())
-            .and_then(Recorded::submit)
+            .and_then(|recorded| recorded.submit(queue))
             .map_err(generate)?;
-        Ok(Some(Self {
-            submitted,
-            recorded,
-        }))
+        drop(submitted);
+        Ok(Some(Self { recorded }))
     }
 
     pub(crate) const fn recorded(&self) -> RecordedPasses {
         self.recorded
-    }
-
-    pub(crate) fn release(self) -> Result<(), lavashell_vulkan::Error> {
-        let _commands_of_a_finished_generation = self.submitted.reclaim()?;
-        Ok(())
     }
 }
 

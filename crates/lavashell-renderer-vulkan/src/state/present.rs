@@ -79,7 +79,7 @@ impl<C: SurfaceControl> AttachedSurface<C> {
                         },
                         |backend, target| {
                             for (id, image) in bound {
-                                target.bind_external(id, image);
+                                target.target_mut().bind_external(id, image);
                             }
                             backend.execute_plan(target, plan)
                         },
@@ -132,7 +132,7 @@ fn resolve_outcome<E: NamesNextStep + std::error::Error + 'static>(
             *rejected_scene = false;
             Ok(outcome)
         }
-        Err(error) if !gpu.device().is_lost() && error.next_step() == NextStep::ChangeTheScene => {
+        Err(error) if !gpu.is_lost() && error.next_step() == NextStep::ChangeTheScene => {
             if !std::mem::replace(rejected_scene, true) {
                 log::error!(
                     "cannot draw a frame for surface {surface:?}: {}",

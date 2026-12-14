@@ -15,7 +15,6 @@ mod frame_path;
 mod frame_root;
 mod frame_slots;
 mod frame_texture_sets;
-mod generation_releases;
 mod glyph_atlas_host;
 mod glyph_pages;
 mod instance_buffer;
@@ -107,10 +106,6 @@ impl VulkanDrawBackend {
 
     pub(crate) const fn pipelines(&self) -> &Pipelines {
         &self.resources.pipelines
-    }
-
-    pub(crate) const fn pipelines_mut(&mut self) -> &mut Pipelines {
-        &mut self.resources.pipelines
     }
 
     fn retire_surface(&mut self, surface: &SurfaceKey) {

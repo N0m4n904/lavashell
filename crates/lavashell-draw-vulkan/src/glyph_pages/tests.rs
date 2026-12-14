@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::test_device::{
-    DeviceTestFailure, copy_offset_alignment, create_render_target, open_test_device,
+    DeviceTestFailure, copy_offset_alignment, create_render_target, open_test_device_and_queue,
 };
 use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
@@ -13,7 +13,7 @@ use lavashell_draw::{
 use lavashell_draw_gpu::AtlasPage;
 use lavashell_draw_shaders::records::Words;
 use lavashell_error_chain::erased_failure::ErasedFailure;
-use lavashell_vulkan::{ColorFormat, PipelineCache, RenderTarget};
+use lavashell_vulkan::{ColorFormat, DeviceQueue, PipelineCache, RenderTarget};
 use std::ops::Range;
 use std::sync::Arc;
 
@@ -80,6 +80,7 @@ fn staged_bytes_before_frame_words(
 struct Surface {
     backend: VulkanDrawBackend,
     target: RenderTarget,
+    queue: DeviceQueue,
 }
 
 impl Surface {
@@ -121,7 +122,7 @@ impl Surface {
             }
         });
         let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
-        let completed = (self.backend).execute_plan(&mut self.target, &plan)?;
+        let completed = (self.backend).execute_plan(&mut self.target.on(&mut self.queue), &plan)?;
         Ok(completed.metrics.uploaded_bytes)
     }
 
@@ -188,20 +189,23 @@ impl Surface {
 #[test]
 fn a_mask_uploads_once_and_its_page_goes_once_every_frame_that_read_it_finished()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
+    let target = create_render_target(
+        &device,
+        &mut queue,
+        vk::Extent2D {
+            width: SIDE,
+            height: SIDE,
+        },
+    )?;
     let mut surface = Surface {
         backend: VulkanDrawBackend::with_stores(
             &PipelineCache::new(&device, None)?,
             &ProgramLayer::default(),
             BackendStores::default(),
         )?,
-        target: create_render_target(
-            &device,
-            vk::Extent2D {
-                width: SIDE,
-                height: SIDE,
-            },
-        )?,
+        target,
+        queue,
     };
     let face = GlyphFaceId::next().ok_or(DeviceTestFailure::FaceIdsUsedUp)?;
     let shown = keys(face, 0..4, TEXT_SIZE)?;
@@ -214,7 +218,7 @@ fn a_mask_uploads_once_and_its_page_goes_once_every_frame_that_read_it_finished(
     );
     assert!(surface.held_pages() > 0);
     assert!(!surface.held_pages_have_framebuffers());
-    device.wait_idle()?;
+    surface.queue.wait_until_idle()?;
     assert_eq!(surface.draw(&[])?, 0);
     assert_eq!(surface.held_pages(), 0);
     Ok(())
@@ -223,20 +227,23 @@ fn a_mask_uploads_once_and_its_page_goes_once_every_frame_that_read_it_finished(
 #[test]
 fn the_pages_of_a_surface_grow_to_hold_a_larger_working_set_of_masks()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
+    let target = create_render_target(
+        &device,
+        &mut queue,
+        vk::Extent2D {
+            width: SIDE,
+            height: SIDE,
+        },
+    )?;
     let mut surface = Surface {
         backend: VulkanDrawBackend::with_stores(
             &PipelineCache::new(&device, None)?,
             &ProgramLayer::default(),
             BackendStores::default(),
         )?,
-        target: create_render_target(
-            &device,
-            vk::Extent2D {
-                width: SIDE,
-                height: SIDE,
-            },
-        )?,
+        target,
+        queue,
     };
     let face = GlyphFaceId::next().ok_or(DeviceTestFailure::FaceIdsUsedUp)?;
     let few = keys(face, 0..1, TEXT_SIZE)?;

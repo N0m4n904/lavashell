@@ -2,16 +2,14 @@
 use super::super::*;
 use super::smaller_groups_much_faster;
 use crate::pipelines::Pipelines;
-use crate::shader_calibration::{CalibrationKey, ProbeRequest, StoredCalibration};
+use crate::shader_calibration::{CalibrationKey, StoredCalibration};
 use crate::test_device::{DeviceTestFailure, open_test_device};
-use lavashell_actor::mailbox;
 use lavashell_draw::{BlendMode, PixelExtent, ProgramLayer};
 use lavashell_draw_gpu::DrawnShading;
 use lavashell_draw_shaders::{BlendRoute, Brushing, MenuGroup, MenuGroups};
 use lavashell_enum_values::FlagSet;
 use lavashell_vulkan::{MeasuredShaderCalibration, PipelineCache, ShaderProbes};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 const FINISHED_FRAME: SubmittedFrame<'static> = SubmittedFrame {
     finished_a_frame: true,
@@ -34,21 +32,11 @@ fn workloads_stay_partitioned_by_target_format_and_prebuild_per_format()
     let mut routing = ShaderRouting::calibrating(store, Some(&record), ShaderProbes::Allowed);
     routing.route_by(Arc::new(Partition::full()));
 
-    let (requests_tx, requests_rx) = mailbox();
-    let (_replies_tx, replies_rx) = mailbox();
-    let probe_link = ProbeLink {
-        cancelled: Arc::new(AtomicBool::new(false)),
-        built_pipelines: cache.copied()?,
-        requests: Some(requests_tx),
-        replies: replies_rx,
-        handle: None,
-    };
     let calibration = (routing.calibration.as_mut())
         .ok_or(DeviceTestFailure::Missing("calibrating shader routing"))?;
     calibration.state = CalibrationState::Calibrated {
-        link: Some(probe_link),
         costs,
-        pending_prebuild: None,
+        pending_switch: None,
     };
     calibration.frames_since_evaluation = FRAMES_BETWEEN_EVALUATIONS - 1;
 
@@ -97,29 +85,39 @@ fn workloads_stay_partitioned_by_target_format_and_prebuild_per_format()
             && tracker.adjacent().next().is_none()
     }));
 
-    let Ok(arrived) = requests_rx.take_arrived() else {
-        return Err(DeviceTestFailure::Missing("closed probe request mailbox"));
-    };
-    let Some(ProbeRequest::Prebuild { partition, keys }) = arrived.into_iter().next() else {
-        return Err(DeviceTestFailure::Missing("a prebuild probe request"));
+    let CalibrationState::Calibrated {
+        pending_switch: Some(pending),
+        ..
+    } = &calibration.state
+    else {
+        return Err(DeviceTestFailure::Missing("a pending partition switch"));
     };
     let expected = vec![
         PipelineKey::Draw(
             srgb_piece.brushing,
             srgb_piece.route,
-            partition.group_of(srgb_piece.needs),
+            pending.partition.group_of(srgb_piece.needs),
             TargetFormat::Rgba8Srgb,
         ),
         PipelineKey::Draw(
             rec2020_piece.brushing,
             rec2020_piece.route,
-            partition.group_of(rec2020_piece.needs),
+            pending.partition.group_of(rec2020_piece.needs),
             TargetFormat::Rgba16F,
         ),
     ];
     for key in &expected {
-        assert!(keys.contains(key), "missing expected prebuild key {key:?}");
+        assert!(
+            pending.keys.contains(key),
+            "missing expected prebuild key {key:?}"
+        );
+        assert!(
+            routing
+                .compiler
+                .as_ref()
+                .is_some_and(|compiler| compiler.is_in_flight(*key))
+        );
     }
-    assert_eq!(keys.len(), expected.len());
+    assert_eq!(pending.keys.len(), expected.len());
     Ok(())
 }

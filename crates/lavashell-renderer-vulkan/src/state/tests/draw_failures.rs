@@ -191,14 +191,14 @@ struct RejectingFirstDrawBackend {
     reject_next: bool,
 }
 
-impl CanvasBackend<lavashell_vulkan::RenderTarget> for RejectingFirstDrawBackend {
+impl CanvasBackend<lavashell_vulkan::QueuedTarget<'_>> for RejectingFirstDrawBackend {
     fn pass_timing(&self) -> Result<(), lavashell_draw::UntimedPasses> {
         self.inner.pass_timing()
     }
 
     fn execute_plan(
         &mut self,
-        target: &mut lavashell_vulkan::RenderTarget,
+        target: &mut lavashell_vulkan::QueuedTarget<'_>,
         plan: &lavashell_draw::ExecutionPlan,
     ) -> Result<lavashell_draw::CompletedFrame, lavashell_draw::DrawError> {
         if std::mem::replace(&mut self.reject_next, false) {
@@ -212,7 +212,7 @@ impl CanvasBackend<lavashell_vulkan::RenderTarget> for RejectingFirstDrawBackend
     }
 }
 
-impl lavashell_draw::SurfaceBackend<lavashell_vulkan::RenderTarget, ash::vk::SurfaceFormatKHR>
+impl lavashell_draw::SurfaceBackend<lavashell_vulkan::QueuedTarget<'_>, ash::vk::SurfaceFormatKHR>
     for RejectingFirstDrawBackend
 {
     fn surface_encoding(&self, format: ash::vk::SurfaceFormatKHR) -> Option<OutputColorSpace> {

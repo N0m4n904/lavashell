@@ -2,7 +2,9 @@
 use crate::error::ReadbackError;
 use crate::readable_image::{DroppedOnReturn, ReadableImage, ReadableImageRequest};
 use ash::vk;
-use lavashell_vulkan::{ColorFormat, Commands, Device, HeldImage, LentRelease, Recording};
+use lavashell_vulkan::{
+    ColorFormat, Commands, Device, DeviceQueue, HeldImage, LentRelease, Recording,
+};
 use std::sync::Arc;
 
 pub struct ReadableHeldImage {
@@ -13,12 +15,13 @@ pub struct ReadableHeldImage {
 impl ReadableHeldImage {
     pub(crate) fn new(
         reader: &Arc<Device>,
+        reader_queue: &mut DeviceQueue,
         consumer: &Arc<Device>,
         recording: &mut Recording,
         request: &ReadableImageRequest,
         resting: vk::ImageLayout,
     ) -> Result<(Self, HeldImage), ReadbackError> {
-        let (image, release) = ReadableImage::new(reader, consumer, request)?;
+        let (image, release) = ReadableImage::new(reader, reader_queue, consumer, request)?;
         let lent = LentRelease::new(release, Arc::new(DroppedOnReturn));
         let held =
             (recording.acquire(image.imported(), lent, resting)).map_err(ReadbackError::Fill)?;
@@ -32,16 +35,17 @@ impl ReadableHeldImage {
 
     pub fn hand_back(
         &mut self,
+        queue: &mut DeviceQueue,
         held: HeldImage,
         recording: Recording,
     ) -> Result<(), ReadbackError> {
         if !Arc::ptr_eq(held.resident().image(), self.image.image()) {
             return Err(ReadbackError::ForeignHeldImage);
         }
-        let returned = (held.release(recording))
+        let returned = (held.release(queue, recording))
             .map_err(|(_held, failure)| ReadbackError::HandBackHeldImage(failure))?;
         let _idle_commands: Commands = returned
-            .finish()
+            .finish(queue)
             .map_err(ReadbackError::HandBackHeldImage)?;
         self.handed_back = true;
         Ok(())

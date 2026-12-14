@@ -128,15 +128,17 @@ impl HostDrawing {
     fn host_image(
         &mut self,
         device: &Arc<Device>,
+        queue: &mut DeviceQueue,
         contents: ImageContents,
     ) -> Result<ReadableHostImage, TestError> {
         Ok(self
             .reader
-            .host_image(device, &host_image_request(contents))?)
+            .host_image(device, queue, &host_image_request(contents))?)
     }
 
     fn drawn_pixels(
         self,
+        queue: &mut DeviceQueue,
         mut readable: ReadableHostImage,
         plan: &ExecutionPlan,
     ) -> Result<HostPixels, TestError> {
@@ -145,9 +147,10 @@ impl HostDrawing {
             mut reader,
         } = self;
         let color_space = vk::ColorSpaceKHR::SRGB_NONLINEAR;
-        let _drawn_frame = readable.draw(|host| embedded.draw(host, color_space, plan))??;
+        let _drawn_frame =
+            readable.draw(|host| embedded.draw(queue, host, color_space, plan))??;
         drop(embedded);
-        let bytes = reader.read_host_image(&readable)?;
+        let bytes = reader.read_host_image(&readable, queue)?;
         let (texels, _partial_texel) = bytes.as_chunks::<4>();
         Ok(HostPixels {
             texels: texels.to_vec(),
@@ -175,14 +178,14 @@ fn pixels_unlike(
 #[test]
 fn a_frame_drawn_into_a_host_image_through_the_registered_backend_covers_the_image_in_its_color()
 -> Result<(), TestError> {
-    let gpu = renderer()?;
-    let device = gpu.device();
-    let mut drawing = HostDrawing::new(device)?;
-    let readable = drawing.host_image(device, ImageContents::Discarded)?;
+    let mut gpu = renderer()?;
+    let device = Arc::clone(gpu.device());
+    let mut drawing = HostDrawing::new(&device)?;
+    let readable = drawing.host_image(&device, gpu.queue_mut(), ImageContents::Discarded)?;
     let extent = readable.extent();
     let covered = whole(extent)?;
     let plan = planned(extent, |leaf| leaf.fill_rounded_rect(covered, solid(GREEN)))?;
-    let pixels = drawing.drawn_pixels(readable, &plan)?;
+    let pixels = drawing.drawn_pixels(gpu.queue_mut(), readable, &plan)?;
     assert_eq!(pixels_unlike(&pixels, |_| GREEN)?, []);
     Ok(())
 }
@@ -190,15 +193,15 @@ fn a_frame_drawn_into_a_host_image_through_the_registered_backend_covers_the_ima
 #[test]
 fn an_overlay_over_a_filled_host_image_keeps_the_host_pixels_where_nothing_draws()
 -> Result<(), TestError> {
-    let gpu = renderer()?;
-    let device = gpu.device();
-    let mut drawing = HostDrawing::new(device)?;
-    let readable = drawing.host_image(device, filled_with(|_| GREEN)?)?;
+    let mut gpu = renderer()?;
+    let device = Arc::clone(gpu.device());
+    let mut drawing = HostDrawing::new(&device)?;
+    let readable = drawing.host_image(&device, gpu.queue_mut(), filled_with(|_| GREEN)?)?;
     let extent = readable.extent();
     let middle = extent.width / 2;
     let left = left_of(middle, extent)?;
     let plan = planned(extent, |leaf| leaf.fill_rounded_rect(left, solid(RED)))?;
-    let pixels = drawing.drawn_pixels(readable, &plan)?;
+    let pixels = drawing.drawn_pixels(gpu.queue_mut(), readable, &plan)?;
     let expected = |x| if x < middle { RED } else { GREEN };
     assert_eq!(pixels_unlike(&pixels, expected)?, []);
     Ok(())
@@ -206,13 +209,13 @@ fn an_overlay_over_a_filled_host_image_keeps_the_host_pixels_where_nothing_draws
 
 #[test]
 fn an_opaque_clear_over_a_filled_host_image_covers_the_host_pixels() -> Result<(), TestError> {
-    let gpu = renderer()?;
-    let device = gpu.device();
-    let mut drawing = HostDrawing::new(device)?;
-    let readable = drawing.host_image(device, filled_with(|_| GREEN)?)?;
+    let mut gpu = renderer()?;
+    let device = Arc::clone(gpu.device());
+    let mut drawing = HostDrawing::new(&device)?;
+    let readable = drawing.host_image(&device, gpu.queue_mut(), filled_with(|_| GREEN)?)?;
     let extent = readable.extent();
     let plan = planned_on_clear(working(RED), extent, |_| {})?;
-    let pixels = drawing.drawn_pixels(readable, &plan)?;
+    let pixels = drawing.drawn_pixels(gpu.queue_mut(), readable, &plan)?;
     assert_eq!(pixels_unlike(&pixels, |_| RED)?, []);
     Ok(())
 }
@@ -220,12 +223,12 @@ fn an_opaque_clear_over_a_filled_host_image_covers_the_host_pixels() -> Result<(
 #[test]
 fn a_backdrop_blur_over_a_filled_host_image_mixes_the_host_pixels_across_their_edge()
 -> Result<(), TestError> {
-    let gpu = renderer()?;
-    let device = gpu.device();
-    let mut drawing = HostDrawing::new(device)?;
+    let mut gpu = renderer()?;
+    let device = Arc::clone(gpu.device());
+    let mut drawing = HostDrawing::new(&device)?;
     let middle = host_extent().width / 2;
     let filled = filled_with(|x| if x < middle { RED } else { GREEN })?;
-    let readable = drawing.host_image(device, filled)?;
+    let readable = drawing.host_image(&device, gpu.queue_mut(), filled)?;
     let extent = readable.extent();
     let blur = BackdropBlur {
         region: whole(extent)?,
@@ -234,7 +237,7 @@ fn a_backdrop_blur_over_a_filled_host_image_mixes_the_host_pixels_across_their_e
         tint: None,
     };
     let plan = planned(extent, |leaf| leaf.backdrop_blur(blur))?;
-    let pixels = drawing.drawn_pixels(readable, &plan)?;
+    let pixels = drawing.drawn_pixels(gpu.queue_mut(), readable, &plan)?;
     for y in 0..extent.height {
         for x in [middle - 1, middle] {
             let [red, green, ..] = pixels.at(x, y)?;

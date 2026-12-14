@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
+use crate::test_device::open_test_device;
 use lavashell_draw_gpu::GeometryRun;
 use lavashell_draw_shaders::{BlendRoute, Brushing};
 

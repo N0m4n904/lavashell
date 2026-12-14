@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::{Device, Error};
+use crate::{Device, DeviceQueue, Error};
 use ash::vk;
 use lavashell_enum_values::enum_with_values;
 use std::num::NonZeroU32;
@@ -32,6 +32,7 @@ enum_with_values! {
 pub enum SpanTime {
     Elapsed(Duration),
     Unstamped,
+    Unavailable,
 }
 
 #[derive(Clone, Copy)]
@@ -104,13 +105,38 @@ impl Device {
     }
 }
 
+fn decode_stamped_results(
+    mask: u64,
+    period: TickPeriod,
+    read: Result<(), vk::Result>,
+    results: [[u64; 2]; 2],
+) -> Result<SpanTime, Error> {
+    match read {
+        Ok(()) => {
+            let [[start, start_available], [end, end_available]] = results;
+            if start_available == 0 || end_available == 0 {
+                return Ok(SpanTime::Unavailable);
+            }
+            Ticks::spanned(mask, Ticks(start), Ticks(end))?
+                .duration(period)
+                .map(SpanTime::Elapsed)
+        }
+        Err(vk::Result::NOT_READY) => Ok(SpanTime::Unavailable),
+        Err(error) => Err(Error::QueryResults(error)),
+    }
+}
+
 impl TimestampClock {
     pub fn duration_of_ticks(&self, ticks: u64) -> Result<Duration, Error> {
         Ticks(ticks).duration(self.period)
     }
 
-    fn elapsed(&self, start: Ticks, stop: Ticks) -> Result<Duration, Error> {
-        Ticks::spanned(self.mask, start, stop)?.duration(self.period)
+    fn decode_stamped(
+        &self,
+        read: Result<(), vk::Result>,
+        results: [[u64; 2]; 2],
+    ) -> Result<SpanTime, Error> {
+        decode_stamped_results(self.mask, self.period, read, results)
     }
 }
 
@@ -136,22 +162,21 @@ impl GpuTimer {
         self.spans
     }
 
-    pub(crate) fn read_stamped(&self, span: u32) -> Result<Duration, Error> {
+    pub(crate) fn read_stamped(
+        &self,
+        queue: &mut DeviceQueue,
+        span: u32,
+    ) -> Result<SpanTime, Error> {
         let first = self.query(span, SpanEdge::Start)?;
-        let mut results = SpanEdge::ALL.map(|_edge| 0_u64);
+        let mut results = SpanEdge::ALL.map(|_edge| [0_u64; 2]);
         let device = self.device().ash();
-        let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WAIT;
+        let flags = vk::QueryResultFlags::TYPE_64 | vk::QueryResultFlags::WITH_AVAILABILITY;
         // SAFETY: ash 0.38 offers vkGetQueryPoolResults only as an unsafe function. Both queries of the span belong to
-        // the live pool, and `results` has room for one 64-bit result for each. The only caller reads a span after the
-        // submission that reset the pool and stamped both queries of the span completed, so both are written and become
-        // available.
+        // the live pool, and `results` has room for one 64-bit timestamp and one 64-bit availability value per query.
         let read =
             unsafe { device.get_query_pool_results(self.pool.handle, first, &mut results, flags) };
-        self.device()
-            .observe_result(read)
-            .map_err(Error::QueryResults)?;
-        let [start, end] = results.map(Ticks);
-        self.pool.clock.elapsed(start, end)
+        let observed = queue.observe_result(read);
+        self.pool.clock.decode_stamped(observed, results)
     }
 
     pub(crate) fn query(&self, span: u32, edge: SpanEdge) -> Result<u32, Error> {
@@ -181,8 +206,8 @@ impl Drop for QueryPool {
     fn drop(&mut self) {
         let device = self.clock.device.ash();
         // SAFETY: ash 0.38 offers vkDestroyQueryPool only as an unsafe function. The pool belongs to the live device.
-        // A recording that resets or stamps the timer keeps its `Arc` until its submission drops, and a submission waits
-        // for its work to complete when it drops.
+        // A recording that resets or stamps the timer keeps its `Arc` until its submission drops or retires on the
+        // queue after its fence completes.
         unsafe { device.destroy_query_pool(self.handle, None) };
     }
 }

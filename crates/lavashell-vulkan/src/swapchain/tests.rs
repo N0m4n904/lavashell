@@ -1,81 +1,89 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{Fit, FrameInFlight, FrameSemaphores, PresentOutcome, Presented, classify_present};
+use super::{
+    Acquisition, FinishedDrawing, Fit, FrameInFlight, FrameSemaphores, PresentOutcome, Presented,
+    Swapchain, SwapchainRequest, classify_present,
+};
 use crate::sync::Fence;
-use crate::{Commands, Device, DeviceRequest, Error, Features, Instance, InstanceRequest, Status};
+use crate::tests::{
+    TestError, ValidatedDevice, device_with, sole_graphics_device, validated_instance,
+};
+use crate::{
+    Commands, Device, DeviceFeature, DeviceRequest, Error, ExtensionSet, Features, Instance,
+    Status, Surface, Window,
+};
 use ash::vk;
-use lavashell_test_ash::{DebugMessenger, SoleDeviceError};
+use lavashell_enum_values::FlagSet;
+use lavashell_test_ash::create_headless_surface;
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
-#[derive(Debug, thiserror::Error)]
-enum FrameTestError {
-    #[error(transparent)]
-    Vulkan(#[from] Error),
-    #[error(transparent)]
-    SoleDevice(#[from] SoleDeviceError),
-    #[error("the Vulkan driver cannot create a debug messenger")]
-    CreateMessenger(#[source] vk::Result),
-}
+struct HeadlessWindow;
 
-struct ReportedErrors {
-    messenger: DebugMessenger,
-    _instance: Arc<Instance>,
-}
-
-impl Drop for ReportedErrors {
-    fn drop(&mut self) {
-        let errors = self.messenger.errors();
-        assert!(
-            errors.is_empty() || std::thread::panicking(),
-            "Vulkan reported errors: {errors:?}"
-        );
+// SAFETY: A `Surface` destroys the handle that `create_surface` returns and cannot check it, so the trait is unsafe.
+// `create_surface` creates a new headless surface of `instance`, and only the `Surface` that receives it destroys it.
+// A headless surface has no native window that could be destroyed before it.
+unsafe impl Window for HeadlessWindow {
+    fn create_surface(&self, instance: &Instance) -> Result<vk::SurfaceKHR, Error> {
+        instance.require(&[ash::ext::headless_surface::NAME])?;
+        // SAFETY: The instance is alive and has the extension enabled, as `require` checked, and the `Surface` that
+        // receives the handle destroys it before the instance.
+        unsafe { create_headless_surface(instance.entry(), instance.ash()) }
+            .map_err(Error::CreateSurface)
     }
 }
 
-struct ValidatedTestDevice {
-    device: Arc<Device>,
-    _errors: ReportedErrors,
-}
-
-fn open_device() -> Result<ValidatedTestDevice, FrameTestError> {
-    let instance = Instance::create(&InstanceRequest {
-        api_version: vk::API_VERSION_1_2,
-        extensions: &[ash::ext::debug_utils::NAME],
-    })?;
-    // SAFETY: The instance enabled `VK_EXT_debug_utils` above, and `_instance` outlives `messenger` in
-    // `ReportedErrors`.
-    let messenger = unsafe { DebugMessenger::new(instance.entry(), instance.ash()) }
-        .map_err(FrameTestError::CreateMessenger)?;
-    let (physical, queue_family) = crate::tests::sole_graphics_device(&instance)?;
-    let device = Device::create(
+fn open_headless_swapchain() -> Result<(ValidatedDevice, Swapchain), TestError> {
+    let extensions = Surface::instance_extensions(ash::ext::headless_surface::NAME);
+    let (instance, errors) = validated_instance(vk::API_VERSION_1_2, &extensions)?;
+    let surface = Surface::new(&instance, Arc::new(HeadlessWindow))?;
+    let (physical, queue_family) = sole_graphics_device(&instance)?;
+    let (device, mut queue) = Device::create(
         physical,
         &DeviceRequest {
             queue_family,
-            extensions: &[],
-            features: Features::default(),
+            extensions: &Swapchain::device_extensions(),
+            features: Features::new([DeviceFeature::SwapchainMaintenance]),
         },
     )?;
-    Ok(ValidatedTestDevice {
-        device,
-        _errors: ReportedErrors {
-            messenger,
-            _instance: instance,
+    let capabilities = surface.capabilities(&device)?;
+    let format = (surface.formats(&device)?.first().copied()).ok_or(TestError::NoSurfaceFormat)?;
+    let request = SwapchainRequest {
+        min_image_count: capabilities.min_image_count,
+        format,
+        extent: capabilities.min_image_extent,
+        usage: vk::ImageUsageFlags::COLOR_ATTACHMENT,
+        transform: capabilities.current_transform,
+        composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
+        present_mode: vk::PresentModeKHR::FIFO,
+    };
+    let swapchain = Swapchain::new(&mut queue, &surface, request, None)?;
+    Ok((
+        ValidatedDevice {
+            device,
+            queue,
+            errors,
         },
-    })
+        swapchain,
+    ))
 }
 
 #[test]
 fn queued_present_results_retain_their_present_fence() {
     assert!(matches!(
         classify_present(Ok(false)),
-        PresentOutcome::Queued(Ok(Presented::Shown(Fit::Optimal)))
+        PresentOutcome::Queued(Presented::Shown(Fit::Optimal))
     ));
     assert!(matches!(
         classify_present(Ok(true)),
-        PresentOutcome::Queued(Ok(Presented::Shown(Fit::Suboptimal)))
+        PresentOutcome::Queued(Presented::Shown(Fit::Suboptimal))
     ));
+}
+
+#[test]
+fn rejected_present_results_are_classified_as_rejected() {
     assert!(matches!(
         classify_present(Err(vk::Result::ERROR_OUT_OF_DATE_KHR)),
-        PresentOutcome::Queued(Ok(Presented::OutOfDate))
+        PresentOutcome::Rejected(Ok(Presented::OutOfDate))
     ));
     for error in [
         vk::Result::ERROR_SURFACE_LOST_KHR,
@@ -83,7 +91,7 @@ fn queued_present_results_retain_their_present_fence() {
     ] {
         assert!(matches!(
             classify_present(Err(error)),
-            PresentOutcome::Queued(Err(Error::Present(reported))) if reported == error
+            PresentOutcome::Rejected(Err(Error::Present(reported))) if reported == error
         ));
     }
 }
@@ -106,13 +114,14 @@ fn non_queued_present_errors_release_their_present_fence() {
 }
 
 #[test]
-fn completed_drawing_is_released_while_its_present_fence_is_still_pending()
--> Result<(), FrameTestError> {
-    let validated = open_device()?;
+fn completed_drawing_is_released_while_its_present_fence_is_still_pending() -> Result<(), TestError>
+{
+    let mut validated = device_with(&[], Features::default())?;
     let device = &validated.device;
-    let drawing = Commands::new(device)?.record()?.finish()?.submit()?;
-    let completion = Arc::new(device.signal()?);
-    completion.wait()?;
+    let queue = &mut validated.queue;
+    let drawing = Commands::new(device)?.record()?.finish()?.submit(queue)?;
+    let completion = Arc::new(queue.signal()?);
+    queue.wait_for_submission(&completion)?;
     let mut frame = FrameInFlight {
         completion: Some(completion),
         presented: Fence::new(device)?,
@@ -120,9 +129,122 @@ fn completed_drawing_is_released_while_its_present_fence_is_still_pending()
         drawing: Some(drawing),
     };
 
-    assert_eq!(frame.release_completed_drawing()?, Status::Complete);
+    assert_eq!(frame.release_completed_drawing(queue)?, Status::Complete);
     assert!(frame.completion.is_none());
     assert!(frame.drawing.is_none());
-    assert_eq!(frame.status()?, Status::Pending);
+    assert_eq!(frame.status(queue)?, Status::Pending);
+    Ok(())
+}
+
+#[test]
+fn a_rejected_presentation_retires_its_frame_without_waiting_for_the_present_fence()
+-> Result<(), TestError> {
+    let (validated, mut swapchain) = open_headless_swapchain()?;
+    let ValidatedDevice {
+        mut queue,
+        device,
+        errors,
+    } = validated;
+    let Acquisition::Image(image) = swapchain.acquire(&mut queue)? else {
+        return Err(TestError::NoSwapchainImage);
+    };
+    let mut recording = Commands::new(&device)?.record()?;
+    recording.discard(image.image(), vk::ImageLayout::PRESENT_SRC_KHR)?;
+    let FinishedDrawing { image, drawing } = recording
+        .finish()?
+        .submit_for_presentation(&mut queue, image)?;
+    let ready_weak = Arc::downgrade(&image.semaphores.ready);
+    let finished_weak = Arc::downgrade(&image.semaphores.finished);
+    let unsignaled_present_fence = Fence::new(&device)?;
+    let completion = Arc::new(queue.signal()?);
+
+    let (presented, returned_completion) = swapchain.finish_present(
+        &mut queue,
+        classify_present(Err(vk::Result::ERROR_OUT_OF_DATE_KHR)),
+        unsignaled_present_fence,
+        completion,
+        image,
+        drawing,
+    )?;
+    assert_eq!(presented, Presented::OutOfDate);
+    assert!(swapchain.frames.is_empty());
+    let after_retirement = queue.signal()?;
+    queue.wait_for_submission(&after_retirement)?;
+    drop((after_retirement, returned_completion));
+    swapchain.release_acquired(&mut queue)?;
+    queue.poll_retired();
+    assert!(ready_weak.upgrade().is_none());
+    assert!(finished_weak.upgrade().is_none());
+    drop(swapchain);
+    queue.retire_device();
+    drop((device, errors));
+    Ok(())
+}
+
+#[test]
+fn a_non_queued_presentation_consumes_its_semaphore_and_releases_the_acquired_image()
+-> Result<(), TestError> {
+    let (validated, mut swapchain) = open_headless_swapchain()?;
+    let ValidatedDevice {
+        mut queue,
+        device,
+        errors,
+    } = validated;
+    let image_count = swapchain.images().len();
+    let Acquisition::Image(image) = swapchain.acquire(&mut queue)? else {
+        return Err(TestError::NoSwapchainImage);
+    };
+    let mut recording = Commands::new(&device)?.record()?;
+    recording.discard(image.image(), vk::ImageLayout::PRESENT_SRC_KHR)?;
+    let FinishedDrawing { image, drawing } = recording
+        .finish()?
+        .submit_for_presentation(&mut queue, image)?;
+    let ready_weak = Arc::downgrade(&image.semaphores.ready);
+    let finished_weak = Arc::downgrade(&image.semaphores.finished);
+    let fence = Fence::new(&device)?;
+    let completion = Arc::new(queue.signal()?);
+
+    let outcome = swapchain.finish_present(
+        &mut queue,
+        classify_present(Err(vk::Result::ERROR_OUT_OF_HOST_MEMORY)),
+        fence,
+        completion,
+        image,
+        drawing,
+    );
+    assert!(matches!(
+        outcome,
+        Err(Error::Present(vk::Result::ERROR_OUT_OF_HOST_MEMORY))
+    ));
+    queue.wait_until_idle()?;
+    swapchain.release_acquired(&mut queue)?;
+    assert!(ready_weak.upgrade().is_none());
+    assert!(finished_weak.upgrade().is_none());
+
+    let mut held = Vec::with_capacity(image_count);
+    while held.len() < image_count {
+        let Acquisition::Image(next) = swapchain.acquire(&mut queue)? else {
+            return Err(TestError::NoSwapchainImage);
+        };
+        held.push(next);
+    }
+    drop(held);
+    queue.wait_until_idle()?;
+    drop(swapchain);
+    queue.retire_device();
+    drop((device, errors));
+    Ok(())
+}
+
+#[test]
+fn recreating_a_swapchain_marks_the_old_swapchain_retired() -> Result<(), TestError> {
+    let (mut validated, old) = open_headless_swapchain()?;
+    assert!(!old.owner.retired.load(Ordering::Acquire));
+    let surface = Arc::clone(&old.owner.surface);
+    let request = *old.request();
+    let replacement = Swapchain::new(&mut validated.queue, &surface, request, Some(&old))?;
+    assert!(old.owner.retired.load(Ordering::Acquire));
+    assert!(!replacement.owner.retired.load(Ordering::Acquire));
+    drop((replacement, old));
     Ok(())
 }

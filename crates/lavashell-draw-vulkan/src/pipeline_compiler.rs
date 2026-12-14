@@ -444,10 +444,9 @@ impl CompilerLink {
 }
 
 fn merge_built_pipelines(built_pipelines: &mut CopiedPipelineCache) {
-    if built_pipelines.cache().device().is_lost() {
-        return;
-    }
-    if let Err(failure) = built_pipelines.merge_into_original() {
+    if let Err(failure) = built_pipelines.merge_into_original()
+        && !failure.is_device_lost()
+    {
         log::warn!(
             "the draw backend does not keep the asynchronously compiled pipelines in its pipeline \
              cache; the cause: {}",

@@ -176,6 +176,7 @@ fn animated_plans() -> Result<Vec<ExecutionPlan>, VulkanTestFailure> {
 fn animated_on_vulkan(
     TestDevice {
         device,
+        queue,
         backend,
         reader,
         ..
@@ -183,9 +184,9 @@ fn animated_on_vulkan(
     plans: &[ExecutionPlan],
     extent: PixelExtent,
 ) -> Result<Vec<WorkingImage>, VulkanTestFailure> {
-    let mut target = PairedTarget::new(device, reader, extent, PARITY_SPACE)?;
+    let mut target = PairedTarget::new(device, queue, reader, extent, PARITY_SPACE)?;
     let frames = (plans.iter())
-        .map(|plan| Ok(target.draw(backend, plan)?.working))
+        .map(|plan| Ok(target.draw(backend, queue, plan)?.working))
         .collect();
     target.retire(backend);
     frames

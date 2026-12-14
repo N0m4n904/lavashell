@@ -5,7 +5,7 @@ use super::frame::{SentFrame, StartOverlayScene};
 use crate::Error;
 use crate::texture_types::{color_space, image_description};
 use crate::timings::{OverlayOutcome, OverlayTiming};
-use crate::vulkan_host::{SharedDeviceRequest, image_of, signal_on_queue};
+use crate::vulkan_host::{SharedDeviceRequest, SharedQueue, image_of, signal_on_queue};
 use ash::vk;
 use bevy::{
     core_pipeline::core_3d::graph::{Core3d, Node3d},
@@ -31,8 +31,8 @@ use lavashell_renderer::{
 use lavashell_renderer_vulkan::EmbeddedVulkanRenderer;
 use lavashell_store::Store;
 use lavashell_vulkan::{
-    Device, HostImage, HostOwnedImage, ImageDescription, ImageState, QueueFamily, Semaphore,
-    SignaledSemaphore,
+    Device, DeviceQueue, HostImage, HostOwnedImage, ImageDescription, ImageState, QueueFamily,
+    Semaphore, SignaledSemaphore,
 };
 use std::{cell::RefCell, convert::Infallible, sync::Arc, time::Duration};
 
@@ -162,6 +162,7 @@ impl GpuOverlay {
         &mut self,
         view: &ViewTarget,
         queue: &RenderQueue,
+        device_queue: &mut DeviceQueue,
         flush_host: impl FnOnce(),
         frame: &ExtractedOverlay,
         sent: SentFrame,
@@ -213,7 +214,8 @@ impl GpuOverlay {
         let replaced_by_the_host = || Ok::<_, Infallible>(SurfaceContents::Outdated);
         let plan = (painter.plan_frame(paint, request, replaced_by_the_host))
             .map_err(Error::OverlayPlan)?;
-        let completed = (gpu.draw(image, color_space, plan)).map_err(Error::OverlayDraw)?;
+        let completed =
+            (gpu.draw(device_queue, image, color_space, plan)).map_err(Error::OverlayDraw)?;
         Ok(OverlayTiming {
             submit: cpu_time_since(started),
             host_flush,
@@ -255,13 +257,32 @@ impl ViewNode for OverlayNode {
             return Ok(());
         };
         let Some(overlay) = world.get_non_send_resource::<RefCell<GpuOverlay>>() else {
+            log::error!(
+                "the Lavashell overlay was not drawn: the overlay renderer is not installed"
+            );
             return Ok(());
         };
-        let mut overlay = overlay.borrow_mut();
+        let Ok(mut overlay) = overlay.try_borrow_mut() else {
+            log::error!(
+                "the Lavashell overlay was not drawn: the overlay renderer is already borrowed"
+            );
+            return Ok(());
+        };
+        let Some(shared_queue) = world.get_non_send_resource::<SharedQueue>() else {
+            overlay.report(sent.sequence, Err(Error::SharedQueueMissing));
+            return Ok(());
+        };
+        let mut device_queue = match shared_queue.try_borrow_mut() {
+            Ok(queue) => queue,
+            Err(error) => {
+                overlay.report(sent.sequence, Err(error));
+                return Ok(());
+            }
+        };
         let texture = target.main_texture();
         let queue = world.resource::<RenderQueue>();
         let flush_host = || flush_host_commands(context, texture, queue);
-        let drawn = overlay.draw(target, queue, flush_host, frame, sent);
+        let drawn = overlay.draw(target, queue, &mut device_queue, flush_host, frame, sent);
         overlay.report(sent.sequence, drawn);
         transition_texture(context, texture, wgpu::TextureUses::RESOURCE);
         Ok(())

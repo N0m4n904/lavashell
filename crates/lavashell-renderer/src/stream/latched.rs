@@ -181,12 +181,13 @@ impl<I: ImportHandBack> LatchedFrames<I> {
             .filter_map(|latched| Some(Rc::clone(&latched.import.as_ref()?.import)))
             .collect::<Vec<_>>();
         let mut failures = FailureList::default();
+        failures.add(self.releases.attach_completions(&self.importer, gpu));
         if !imports.is_empty() {
             let handed_back = self.importer.release(gpu, &imports);
-            failures.add(self.releases.wait_for(&self.importer, handed_back));
+            failures.add(self.releases.wait_for(&self.importer, gpu, handed_back));
         }
         failures.add(self.releases.return_finished(&self.importer));
-        failures.add(self.importer.poll());
+        failures.add(self.importer.poll(gpu));
         failures.into_result()
     }
 

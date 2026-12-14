@@ -8,11 +8,14 @@ use ash::vk;
 use lavashell_core::frame::FrameTime;
 use lavashell_core::prelude::PixelSize;
 use lavashell_draw::{DrawError, SurfaceBackend};
-use lavashell_vulkan::{Acquisition, Fit, PresentTiming, Presented, RenderTarget, Submission};
+use lavashell_vulkan::{
+    Acquisition, DeviceQueue, Fit, PresentTiming, Presented, QueuedTarget, RenderTarget, Submission,
+};
 use std::num::NonZeroU32;
 use std::sync::Arc;
 
-pub type PresentingBackend = dyn SurfaceBackend<RenderTarget, vk::SurfaceFormatKHR>;
+pub type PresentingBackend =
+    dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR>;
 
 #[derive(Clone, Copy)]
 pub(in crate::vulkan) struct PresentSchedule {
@@ -23,21 +26,22 @@ pub(in crate::vulkan) struct PresentSchedule {
 impl SurfaceTarget {
     pub(in crate::vulkan) fn draw<T>(
         &mut self,
+        queue: &mut DeviceQueue,
         backend: &mut PresentingBackend,
         size: PixelSize,
         schedule: PresentSchedule,
-        draw: impl FnOnce(&mut PresentingBackend, &mut RenderTarget) -> Result<T, DrawError>,
+        draw: impl FnOnce(&mut PresentingBackend, &mut QueuedTarget<'_>) -> Result<T, DrawError>,
         before_present: impl FnOnce(),
     ) -> Result<DrawnFrame<T>, Error> {
         super::present::before_acquisition(self.presentation, schedule.presentation_time, || {
-            let mut chain = self.current_chain(backend, size)?;
-            let drawn = self.draw_chain(&mut chain, backend, schedule, draw, before_present);
+            let mut chain = self.current_chain(queue, backend, size)?;
+            let drawn = self.draw_chain(&mut chain, queue, backend, schedule, draw, before_present);
             if drawn.is_err() {
                 self.stale = true;
                 if chain.presented {
                     self.chain = Some(chain);
                 } else {
-                    self.collect_feedback(&mut chain);
+                    self.collect_feedback(&mut chain, queue);
                     backend.retire(&chain.key);
                 }
             } else {
@@ -49,6 +53,7 @@ impl SurfaceTarget {
 
     pub(super) fn current_chain(
         &mut self,
+        queue: &mut DeviceQueue,
         backend: &mut PresentingBackend,
         size: PixelSize,
     ) -> Result<Chain, Error> {
@@ -57,10 +62,10 @@ impl SurfaceTarget {
         }
         match self.chain.take() {
             Some(chain) if !self.stale && chain.requested_size == size => Ok(chain),
-            old => match self.create_chain(backend, size, old.as_ref()) {
+            old => match self.create_chain(queue, backend, size, old.as_ref()) {
                 Ok(chain) => {
                     if let Some(mut old) = old {
-                        self.collect_feedback(&mut old);
+                        self.collect_feedback(&mut old, queue);
                         backend.retire(&old.key);
                         if old.presented {
                             self.retired = Some(old);
@@ -80,27 +85,28 @@ impl SurfaceTarget {
     fn draw_chain<T>(
         &mut self,
         chain: &mut Chain,
+        queue: &mut DeviceQueue,
         backend: &mut PresentingBackend,
         schedule: PresentSchedule,
-        draw: impl FnOnce(&mut PresentingBackend, &mut RenderTarget) -> Result<T, DrawError>,
+        draw: impl FnOnce(&mut PresentingBackend, &mut QueuedTarget<'_>) -> Result<T, DrawError>,
         before_present: impl FnOnce(),
     ) -> Result<DrawnFrame<T>, Error> {
         let PresentSchedule {
             presentation_time,
             tracked_frame,
         } = schedule;
-        if chain.frame_slot(backend.max_frames_in_flight())? == FrameSlot::Busy {
-            self.collect_feedback(chain);
+        if chain.frame_slot(queue, backend.max_frames_in_flight())? == FrameSlot::Busy {
+            self.collect_feedback(chain, queue);
             return Ok(DrawnFrame::Skipped(SkippedFrame::ImageNotReady));
         }
-        let acquired = match chain.swapchain.acquire().map_err(Error::Acquire)? {
+        let acquired = match chain.swapchain.acquire(queue).map_err(Error::Acquire)? {
             Acquisition::Image(acquired) => acquired,
             Acquisition::NotReady => {
-                self.collect_feedback(chain);
+                self.collect_feedback(chain, queue);
                 return Ok(DrawnFrame::Skipped(SkippedFrame::ImageNotReady));
             }
             Acquisition::OutOfDate => {
-                self.collect_feedback(chain);
+                self.collect_feedback(chain, queue);
                 self.stale = true;
                 return Ok(DrawnFrame::Skipped(SkippedFrame::ChainOutOfDate));
             }
@@ -109,12 +115,12 @@ impl SurfaceTarget {
         let color_space = chain.swapchain.request().format.color_space;
         let mut target = RenderTarget::presenting(chain.key.clone(), acquired, color_space)
             .with_refresh_cycle(chain.refresh_cycle);
-        let painted = draw(backend, &mut target).map_err(Error::DrawFrame)?;
+        let painted = draw(backend, &mut target.on(queue)).map_err(Error::DrawFrame)?;
         let finished = target.into_presentation().map_err(Error::FinishDrawing)?;
         self.presentation = self.presentation.after_submission(presentation_time);
         let (tracked, timing) = if chain.swapchain.supports_display_timing() {
             if let Some(frame) = tracked_frame {
-                chain.refresh_if_changed(frame.refresh);
+                chain.refresh_if_changed(queue, frame.refresh);
                 let present_id = chain.presentations.reserve();
                 let timing = PresentTiming {
                     present_id: present_id.get(),
@@ -132,14 +138,15 @@ impl SurfaceTarget {
             (None, None)
         };
         before_present();
-        let presented = chain.swapchain.present(finished, timing);
-        let outcome = self.complete_present(chain, presented, acquired_fit, tracked)?;
+        let presented = chain.swapchain.present(queue, finished, timing);
+        let outcome = self.complete_present(chain, queue, presented, acquired_fit, tracked)?;
         Ok(DrawnFrame::Drawn { outcome, painted })
     }
 
     pub(super) fn complete_present(
         &mut self,
         chain: &mut Chain,
+        queue: &mut DeviceQueue,
         presented: Result<(Presented, Arc<Submission>), lavashell_vulkan::Error>,
         acquired_fit: Fit,
         tracked: Option<(NonZeroU32, FrameTime)>,
@@ -150,7 +157,7 @@ impl SurfaceTarget {
             Presented::Shown(fit) => {
                 chain.presented = true;
                 if let Some(mut retired) = self.retired.take() {
-                    self.collect_feedback(&mut retired);
+                    self.collect_feedback(&mut retired, queue);
                 }
                 if let Some((present_id, frame)) = tracked {
                     chain.presentations.record(present_id, frame);
@@ -164,12 +171,12 @@ impl SurfaceTarget {
                 FrameOutcome::Stale
             }
         };
-        self.collect_feedback(chain);
+        self.collect_feedback(chain, queue);
         Ok(outcome)
     }
 
-    fn collect_feedback(&mut self, chain: &mut Chain) {
-        match chain.take_presentation_feedback() {
+    fn collect_feedback(&mut self, chain: &mut Chain, queue: &mut DeviceQueue) {
+        match chain.take_presentation_feedback(queue) {
             Ok(feedback) => self.feedback.extend(feedback),
             Err(error) => log::warn!("cannot read swapchain presentation timings: {error}"),
         }

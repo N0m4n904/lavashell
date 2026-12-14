@@ -6,8 +6,9 @@ use crate::BoundExternalImage;
 use crate::render_target_claim::RenderTargetClaim;
 use crate::swapchain::PRESENTABLE;
 use crate::{
-    AcquiredImage, Device, Error, FinishedDrawing, HostImage, Image, ImageFormat, ImageState,
-    LentRelease, QueueFamily, RecordableImage, RecordedImage, Semaphore, SignaledSemaphore,
+    AcquiredImage, Device, DeviceQueue, Error, FinishedDrawing, HostImage, Image, ImageFormat,
+    ImageState, LentRelease, QueueFamily, RecordableImage, RecordedImage, Semaphore,
+    SignaledSemaphore,
 };
 use ash::vk;
 pub use error::RenderTargetError;
@@ -17,6 +18,40 @@ use std::sync::Arc;
 use std::time::Duration;
 
 pub type ExternalBindings = HashMap<ExternalImageId, BoundExternalImage>;
+
+pub struct QueuedTarget<'a> {
+    target: &'a mut RenderTarget,
+    queue: &'a mut DeviceQueue,
+}
+
+impl<'a> QueuedTarget<'a> {
+    #[must_use]
+    pub fn new(target: &'a mut RenderTarget, queue: &'a mut DeviceQueue) -> Self {
+        Self { target, queue }
+    }
+
+    #[must_use]
+    pub fn target(&self) -> &RenderTarget {
+        self.target
+    }
+
+    pub fn target_mut(&mut self) -> &mut RenderTarget {
+        self.target
+    }
+
+    #[must_use]
+    pub fn queue(&self) -> &DeviceQueue {
+        self.queue
+    }
+
+    pub fn queue_mut(&mut self) -> &mut DeviceQueue {
+        self.queue
+    }
+
+    pub fn parts_mut(&mut self) -> (&mut RenderTarget, &mut DeviceQueue) {
+        (self.target, self.queue)
+    }
+}
 
 pub struct RenderTarget {
     key: SurfaceKey,
@@ -62,6 +97,11 @@ pub(super) struct TrackedRenderTarget {
 }
 
 impl RenderTarget {
+    #[must_use]
+    pub fn on<'a>(&'a mut self, queue: &'a mut DeviceQueue) -> QueuedTarget<'a> {
+        QueuedTarget::new(self, queue)
+    }
+
     #[must_use]
     pub fn presenting(
         key: SurfaceKey,
@@ -254,16 +294,18 @@ impl Recording {
 impl Recorded {
     pub fn submit_as_render_target(
         self,
+        queue: &mut DeviceQueue,
         image: &Arc<Image>,
         resting: vk::ImageLayout,
         color_space: vk::ColorSpaceKHR,
     ) -> Result<(Submitted, RenderTarget), Error> {
         let resting = ImageState::new(resting, QueueFamily::Device);
-        self.submit_as_new_render_target(image, resting, color_space, None)
+        self.submit_as_new_render_target(queue, image, resting, color_space, None)
     }
 
     pub fn submit_as_host_image(
         self,
+        queue: &mut DeviceQueue,
         image: &Arc<Image>,
         exit: ImageState,
     ) -> Result<(Submitted, HostImage), Error> {
@@ -278,8 +320,8 @@ impl Recorded {
         // unsignaled and does not have a pending operation. The submission has an `Arc` of the semaphore until it
         // completes.
         let mut submitted =
-            unsafe { self.submit_claiming_batch(&[], &[], &signals, Some(&claim)) }?;
-        submitted.submission = submitted.submission.holding(ready.clone());
+            unsafe { self.submit_claiming_batch(queue, &[], &[], &signals, Some(&claim)) }?;
+        submitted.hold_semaphore(ready.clone());
         // SAFETY: The batch submitted above signals the semaphore on the queue of its device, and only the returned
         // host image has the semaphore apart from that submission, which only holds it.
         let ready = unsafe { SignaledSemaphore::assume(ready) };
@@ -294,6 +336,7 @@ impl Recorded {
 
     pub(crate) fn submit_as_new_render_target(
         self,
+        queue: &mut DeviceQueue,
         image: &Arc<Image>,
         resting: ImageState,
         color_space: vk::ColorSpaceKHR,
@@ -316,8 +359,8 @@ impl Recorded {
         // unsignaled and does not have a pending operation. The submission has an `Arc` of the semaphore until it
         // completes.
         let mut submitted =
-            unsafe { self.submit_claiming_batch(&[], &[], &signals, Some(&claim)) }?;
-        submitted.submission = submitted.submission.holding(ready.clone());
+            unsafe { self.submit_claiming_batch(queue, &[], &[], &signals, Some(&claim)) }?;
+        submitted.hold_semaphore(ready.clone());
         let target = RenderTarget {
             key: SurfaceKey::unique(),
             image: claim,
@@ -332,6 +375,7 @@ impl Recorded {
 
     pub fn submit_with_render_target(
         mut self,
+        queue: &mut DeviceQueue,
         target: &mut RenderTarget,
     ) -> Result<Submitted, Error> {
         if self.render_target.take().as_ref() != Some(&target.key) {
@@ -348,10 +392,16 @@ impl Recorded {
                 // on it. The semaphore that the batch signals was created just above. The submission has an `Arc` of
                 // both semaphores until it completes.
                 let mut submitted = unsafe {
-                    self.submit_batch(&waits, &[vk::PipelineStageFlags::ALL_COMMANDS], &signals)
+                    self.submit_batch(
+                        queue,
+                        &waits,
+                        &[vk::PipelineStageFlags::ALL_COMMANDS],
+                        &signals,
+                    )
                 }?;
                 let waited = std::mem::replace(ready, next.clone());
-                submitted.submission = submitted.submission.holding(waited).holding(next);
+                submitted.hold_semaphore(waited);
+                submitted.hold_semaphore(next);
                 Ok(submitted)
             }
             TargetSync::Presenting {
@@ -361,7 +411,7 @@ impl Recorded {
             } => {
                 // SAFETY: The target is borrowed mutably and moves to the drawn stage here, after which it refuses
                 // every further submission, so this is the only batch submitted with `acquired`.
-                let submitted = unsafe { self.submit_drawing_of(acquired) }?;
+                let submitted = unsafe { self.submit_drawing_of(queue, acquired) }?;
                 *stage = PresentingStage::Drawn;
                 Ok(submitted)
             }
@@ -378,9 +428,14 @@ impl Recorded {
                         // which it refuses every further submission, so only this batch waits on it. The batch signals
                         // nothing. The submission holds the semaphore until it completes.
                         let mut submitted = unsafe {
-                            self.submit_batch(&waits, &[vk::PipelineStageFlags::ALL_COMMANDS], &[])
+                            self.submit_batch(
+                                queue,
+                                &waits,
+                                &[vk::PipelineStageFlags::ALL_COMMANDS],
+                                &[],
+                            )
                         }?;
-                        submitted.submission = submitted.submission.holding(ready.into_waited());
+                        submitted.hold_semaphore(ready.into_waited());
                         Ok(submitted)
                     }
                     HostedStage::Drawn => Err(RenderTargetError::Drawn.into()),

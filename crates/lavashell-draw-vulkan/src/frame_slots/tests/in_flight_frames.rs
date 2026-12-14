@@ -14,7 +14,8 @@ use lavashell_test_vulkan_readback::{
     ImageContents, ReadableImageRequest, ReadableTarget, Reader, TargetRest,
 };
 use lavashell_vulkan::{
-    ColorFormat, Device, DeviceFeature, Features, MemoryInUse, PipelineCache, RenderTarget,
+    ColorFormat, Device, DeviceFeature, DeviceQueue, Features, MemoryInUse, PipelineCache,
+    RenderTarget,
 };
 use std::collections::BTreeMap;
 use std::sync::Arc;
@@ -27,9 +28,10 @@ const PRESENTED_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
 );
 
 struct PresentingDevice {
-    device: Arc<Device>,
     backend: VulkanDrawBackend,
     reader: Reader,
+    queue: DeviceQueue,
+    device: Arc<Device>,
 }
 
 impl PresentingDevice {
@@ -49,6 +51,7 @@ impl PresentingDevice {
         let resting = TargetRest::Kept(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
         Ok(self.reader.target(
             &self.device,
+            &mut self.queue,
             &request,
             vk::ColorSpaceKHR::SRGB_NONLINEAR,
             resting,
@@ -59,7 +62,7 @@ impl PresentingDevice {
 fn on_validated_device<Tested>(
     test: impl FnOnce(&mut PresentingDevice) -> Result<Tested, DeviceTestFailure>,
 ) -> Result<Tested, DeviceTestFailure> {
-    let (device, messenger) = open_test_device(Features::new([
+    let (device, queue, messenger) = open_test_device(Features::new([
         DeviceFeature::DualSourceBlending,
         DeviceFeature::SamplerYcbcrConversion,
         DeviceFeature::RobustBufferAccess,
@@ -70,11 +73,14 @@ fn on_validated_device<Tested>(
         BackendStores::default(),
     )?;
     let reader = Reader::new(&device)?;
-    let tested = test(&mut PresentingDevice {
-        device,
+    let mut presenting = PresentingDevice {
         backend,
         reader,
-    });
+        queue,
+        device,
+    };
+    let tested = test(&mut presenting);
+    drop(presenting);
     assert_eq!(messenger.errors(), Vec::<String>::new());
     tested
 }
@@ -128,6 +134,7 @@ fn cards_over_a_backdrop(
 
 fn memory_once_the_last_frame_alone_is_in_flight(
     device: &Device,
+    queue: &mut DeviceQueue,
     backend: &mut VulkanDrawBackend,
     target: &mut RenderTarget,
     frames: &[&ExecutionPlan],
@@ -136,10 +143,10 @@ fn memory_once_the_last_frame_alone_is_in_flight(
         return Ok(device.memory_in_use());
     };
     for plan in drawn_without_waiting {
-        let _frame_in_flight = backend.execute_plan(target, plan)?;
+        let _frame_in_flight = backend.execute_plan(&mut target.on(queue), plan)?;
     }
-    device.wait_idle()?;
-    let _frame_in_flight = backend.execute_plan(target, last)?;
+    queue.wait_until_idle()?;
+    let _frame_in_flight = backend.execute_plan(&mut target.on(queue), last)?;
     Ok(device.memory_in_use())
 }
 
@@ -154,7 +161,10 @@ fn frames_drawn_without_waiting_hold_the_same_device_memory_once_every_slot_drew
         let every_slot_draws_every_frame = FRAMES_IN_FLIGHT * plans.len();
         let mut held = presenting.presented_target(extent)?;
         let PresentingDevice {
-            device, backend, ..
+            device,
+            queue,
+            backend,
+            ..
         } = presenting;
         let mut cycle = plans.iter().cycle();
         let mut next_frames = || {
@@ -164,11 +174,18 @@ fn frames_drawn_without_waiting_hold_the_same_device_memory_once_every_slot_drew
         };
         let (warm_up, steady) = (next_frames(), next_frames());
         let warmed_up = held.draw(|target| {
-            memory_once_the_last_frame_alone_is_in_flight(device, backend, target, &warm_up)
+            memory_once_the_last_frame_alone_is_in_flight(device, queue, backend, target, &warm_up)
         })??;
         let finished = held.draw(|target| {
-            memory_once_the_last_frame_alone_is_in_flight(device, backend, target, &steady)
+            memory_once_the_last_frame_alone_is_in_flight(device, queue, backend, target, &steady)
         })??;
+        let slots = &backend
+            .renders
+            .get(held.key())
+            .ok_or(DeviceTestFailure::Missing("render surface"))?
+            .state
+            .slots;
+        assert_eq!(slots.idle.len() + slots.in_flight.len(), FRAMES_IN_FLIGHT);
         backend.retire_surface(held.key());
         assert_eq!(finished, warmed_up);
         Ok(())
@@ -177,16 +194,19 @@ fn frames_drawn_without_waiting_hold_the_same_device_memory_once_every_slot_drew
 
 fn allocations_once_drawn(
     PresentingDevice {
-        device, backend, ..
+        device,
+        queue,
+        backend,
+        ..
     }: &mut PresentingDevice,
     target: &mut RenderTarget,
     plan: &ExecutionPlan,
     frames: usize,
 ) -> Result<u64, DeviceTestFailure> {
     for _frame in 0..frames {
-        let _frame_in_flight = backend.execute_plan(target, plan)?;
+        let _frame_in_flight = backend.execute_plan(&mut target.on(queue), plan)?;
     }
-    device.wait_idle()?;
+    queue.wait_until_idle()?;
     Ok(device.memory_in_use().allocations)
 }
 
@@ -243,11 +263,12 @@ fn the_gpu_times_of_a_frame_left_in_flight_arrive_under_that_frame_never_as_the_
         .collect::<Result<Vec<_>, DeviceTestFailure>>()?;
     on_validated_device(|presenting| {
         let mut held = presenting.presented_target(extent)?;
-        let backend = &mut presenting.backend;
+        let PresentingDevice { queue, backend, .. } = presenting;
         let mut label_of_frame = BTreeMap::new();
         let mut arrived = Vec::new();
         for (label, plan) in &frames {
-            let timings = (held.draw(|target| backend.execute_plan(target, plan))??).timings?;
+            let timings =
+                (held.draw(|target| backend.execute_plan(&mut target.on(queue), plan))??).timings?;
             let _first_frame_with_this_id = label_of_frame.insert(timings.drawn, *label);
             for finished in &timings.finished {
                 assert_ne!(finished.frame, timings.drawn);

@@ -12,7 +12,7 @@ use lavashell_draw::{
     SurfaceBackend, SurfaceHistory, UntimedPasses,
 };
 use lavashell_ids::SurfaceKey;
-use lavashell_vulkan::RenderTarget;
+use lavashell_vulkan::{DeviceQueue, QueuedTarget, RenderTarget};
 use std::collections::hash_map::Entry;
 
 pub(crate) struct RenderSurface {
@@ -20,7 +20,7 @@ pub(crate) struct RenderSurface {
     output: SurfaceOutput,
 }
 
-impl SurfaceBackend<RenderTarget, vk::SurfaceFormatKHR> for VulkanDrawBackend {
+impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR> for VulkanDrawBackend {
     fn surface_encoding(&self, format: vk::SurfaceFormatKHR) -> Option<OutputColorSpace> {
         surface_encoding(format)
     }
@@ -39,17 +39,19 @@ impl SurfaceBackend<RenderTarget, vk::SurfaceFormatKHR> for VulkanDrawBackend {
     }
 }
 
-impl CanvasBackend<RenderTarget> for VulkanDrawBackend {
+impl CanvasBackend<QueuedTarget<'_>> for VulkanDrawBackend {
     fn pass_timing(&self) -> Result<(), UntimedPasses> {
         self.resources.pass_timing()
     }
 
     fn execute_plan(
         &mut self,
-        target: &mut RenderTarget,
+        target: &mut QueuedTarget<'_>,
         plan: &ExecutionPlan,
     ) -> Result<CompletedFrame, DrawError> {
-        (self.draw_frame(target, plan, FrameCompletion::Submitted)).map(|drawn| drawn.completed)
+        let (target, queue) = target.parts_mut();
+        (self.draw_frame(target, queue, plan, FrameCompletion::Submitted))
+            .map(|drawn| drawn.completed)
     }
 
     fn retire(&mut self, surface: &SurfaceKey) {
@@ -61,6 +63,7 @@ impl VulkanDrawBackend {
     pub(crate) fn draw_frame(
         &mut self,
         target: &mut RenderTarget,
+        queue: &mut DeviceQueue,
         plan: &ExecutionPlan,
         completion: FrameCompletion,
     ) -> Result<DrawnFrame, DrawError> {
@@ -97,6 +100,6 @@ impl VulkanDrawBackend {
             output,
             encoded,
         };
-        resources.draw(plan, &mut frame, root, completion)
+        resources.draw(plan, &mut frame, root, queue, completion)
     }
 }

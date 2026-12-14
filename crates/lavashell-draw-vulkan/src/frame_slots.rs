@@ -8,8 +8,8 @@ use lavashell_draw::{DrawError, FrameId, FrameTimings, FramesInFlight, PassTimin
 use lavashell_draw_gpu::{BufferGrowth, CountedValue, TimedSpan};
 use lavashell_draw_shaders::ShaderResource;
 use lavashell_vulkan::{
-    Buffer, Commands, DescriptorSet, Device, ExternalSampling, GpuTimer, ImageView, SpanTime,
-    Status, Submitted, TimestampClock,
+    Buffer, Commands, DescriptorSet, Device, DeviceQueue, ExternalSampling, GpuTimer, ImageView,
+    SpanTime, Submitted, TimestampClock,
 };
 use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -54,6 +54,12 @@ struct SetPools {
 pub(crate) struct FrameTimer {
     pub(crate) timer: Arc<GpuTimer>,
     pub(crate) whole_frame_span: Option<u32>,
+}
+
+struct ReclaimedSlot {
+    commands: Commands,
+    timings: Option<FrameTimings>,
+    whole_frame_gpu: Option<Duration>,
 }
 
 struct SlotTimes {
@@ -188,10 +194,41 @@ impl FrameSlot {
         }))
     }
 
+    fn finish_timed(
+        frame: FrameId,
+        labels: Vec<TimingLabel>,
+        whole_frame_span: Option<u32>,
+        span_times: Vec<SpanTime>,
+    ) -> Result<(Option<FrameTimings>, Option<Duration>), VulkanDrawError> {
+        if span_times.contains(&SpanTime::Unavailable) {
+            log::warn!(
+                "GPU timestamp queries for frame {frame:?} were unavailable after its fence signaled; discarding frame timings"
+            );
+            return Ok((None, None));
+        }
+        let whole_frame_gpu = whole_frame_span
+            .and_then(|span| usize::try_from(span).ok())
+            .and_then(|index| span_times.get(index))
+            .and_then(|span_time| match span_time {
+                SpanTime::Elapsed(elapsed) => Some(*elapsed),
+                SpanTime::Unstamped | SpanTime::Unavailable => None,
+            });
+        let passes = (labels.into_iter().zip(span_times))
+            .map(|(label, span_time)| match span_time {
+                SpanTime::Elapsed(elapsed) => Ok(PassTiming { label, elapsed }),
+                SpanTime::Unstamped | SpanTime::Unavailable => {
+                    Err(VulkanDrawError::UnstampedPass { label })
+                }
+            })
+            .collect::<Result<_, _>>()?;
+        Ok((Some(FrameTimings { frame, passes }), whole_frame_gpu))
+    }
+
     fn reclaim(
         &mut self,
+        queue: &mut DeviceQueue,
         submitted: Submitted,
-    ) -> Result<(Commands, Option<FrameTimings>, Option<Duration>), VulkanDrawError> {
+    ) -> Result<ReclaimedSlot, VulkanDrawError> {
         let Some(SlotTimes {
             frame,
             labels,
@@ -199,35 +236,75 @@ impl FrameSlot {
             timer,
         }) = self.times.take()
         else {
-            return Ok((waited(submitted.reclaim())?, None, None));
+            return Ok(ReclaimedSlot {
+                commands: waited(queue.wait_for(submitted))?,
+                timings: None,
+                whole_frame_gpu: None,
+            });
         };
         let Some(timer) = timer else {
             let passes = Vec::new();
-            return Ok((
-                waited(submitted.reclaim())?,
-                Some(FrameTimings { frame, passes }),
-                None,
-            ));
-        };
-        let (commands, span_times) = waited(submitted.reclaim_timed(&timer))?;
-        let whole_frame_gpu = whole_frame_span
-            .and_then(|span| usize::try_from(span).ok())
-            .and_then(|index| span_times.get(index))
-            .and_then(|span_time| match span_time {
-                SpanTime::Elapsed(elapsed) => Some(*elapsed),
-                SpanTime::Unstamped => None,
+            return Ok(ReclaimedSlot {
+                commands: waited(queue.wait_for(submitted))?,
+                timings: Some(FrameTimings { frame, passes }),
+                whole_frame_gpu: None,
             });
-        let passes = (labels.into_iter().zip(span_times))
-            .map(|(label, span_time)| match span_time {
-                SpanTime::Elapsed(elapsed) => Ok(PassTiming { label, elapsed }),
-                SpanTime::Unstamped => Err(VulkanDrawError::UnstampedPass { label }),
-            })
-            .collect::<Result<_, _>>()?;
-        Ok((
+        };
+        let (commands, span_times) = waited(queue.wait_for_timed(submitted, &timer))?;
+        let (timings, whole_frame_gpu) =
+            Self::finish_timed(frame, labels, whole_frame_span, span_times)?;
+        Ok(ReclaimedSlot {
             commands,
-            Some(FrameTimings { frame, passes }),
+            timings,
             whole_frame_gpu,
-        ))
+        })
+    }
+
+    fn try_reclaim(
+        &mut self,
+        queue: &mut DeviceQueue,
+        submitted: &mut Submitted,
+    ) -> Result<Option<ReclaimedSlot>, VulkanDrawError> {
+        let timer = self
+            .times
+            .as_ref()
+            .and_then(|times| times.timer.as_ref().map(Arc::clone));
+        let reclaimed = match timer {
+            Some(timer) => waited(submitted.try_reclaim_timed(queue, &timer))?
+                .map(|(commands, span_times)| (commands, Some(span_times))),
+            None => waited(submitted.try_reclaim(queue))?.map(|commands| (commands, None)),
+        };
+        let Some((commands, span_times)) = reclaimed else {
+            return Ok(None);
+        };
+        let Some(SlotTimes {
+            frame,
+            labels,
+            whole_frame_span,
+            ..
+        }) = self.times.take()
+        else {
+            return Ok(Some(ReclaimedSlot {
+                commands,
+                timings: None,
+                whole_frame_gpu: None,
+            }));
+        };
+        let Some(span_times) = span_times else {
+            let passes = Vec::new();
+            return Ok(Some(ReclaimedSlot {
+                commands,
+                timings: Some(FrameTimings { frame, passes }),
+                whole_frame_gpu: None,
+            }));
+        };
+        let (timings, whole_frame_gpu) =
+            Self::finish_timed(frame, labels, whole_frame_span, span_times)?;
+        Ok(Some(ReclaimedSlot {
+            commands,
+            timings,
+            whole_frame_gpu,
+        }))
     }
 
     pub(crate) fn bind(
@@ -308,9 +385,10 @@ impl FrameSlots {
     pub(crate) fn take(
         &mut self,
         device: &Arc<Device>,
+        queue: &mut DeviceQueue,
         sets: &SetLayouts,
     ) -> Result<(Commands, FrameSlot), VulkanDrawError> {
-        let (commands, mut slot) = if let Some(reused) = self.take_least_recently_used()? {
+        let (commands, mut slot) = if let Some(reused) = self.take_least_recently_used(queue)? {
             reused
         } else {
             let commands =
@@ -324,6 +402,7 @@ impl FrameSlots {
 
     fn take_least_recently_used(
         &mut self,
+        queue: &mut DeviceQueue,
     ) -> Result<Option<(Commands, FrameSlot)>, VulkanDrawError> {
         if self.idle.len() + self.in_flight.len() < FRAMES_IN_FLIGHT {
             return Ok(None);
@@ -333,20 +412,29 @@ impl FrameSlots {
         }
         (self.in_flight.pop_front())
             .map(|(oldest, mut slot)| {
-                let (commands, timings, whole_frame_gpu) = slot.reclaim(oldest)?;
-                self.finished_timings.extend(timings);
-                self.finished_app_frame_gpu.extend(whole_frame_gpu);
-                Ok((commands, slot))
+                let reclaimed = slot.reclaim(queue, oldest)?;
+                self.finished_timings.extend(reclaimed.timings);
+                self.finished_app_frame_gpu
+                    .extend(reclaimed.whole_frame_gpu);
+                Ok((reclaimed.commands, slot))
             })
             .transpose()
     }
 
-    pub(crate) fn reclaim_finished(&mut self) -> Result<(), VulkanDrawError> {
-        while let Some((oldest, _)) = self.in_flight.front()
-            && matches!(waited(oldest.status())?, Status::Complete)
-            && let Some((finished, slot)) = self.in_flight.pop_front()
-        {
-            self.completed(finished, slot)?;
+    pub(crate) fn reclaim_finished(
+        &mut self,
+        queue: &mut DeviceQueue,
+    ) -> Result<(), VulkanDrawError> {
+        while let Some((mut oldest, mut slot)) = self.in_flight.pop_front() {
+            let Some(reclaimed) = slot.try_reclaim(queue, &mut oldest)? else {
+                self.in_flight.push_front((oldest, slot));
+                break;
+            };
+            drop(oldest);
+            self.finished_timings.extend(reclaimed.timings);
+            self.finished_app_frame_gpu
+                .extend(reclaimed.whole_frame_gpu);
+            self.idle.push_back((reclaimed.commands, slot));
         }
         Ok(())
     }
@@ -369,12 +457,13 @@ impl FrameSlots {
 
     pub(crate) fn finish(
         &mut self,
+        queue: &mut DeviceQueue,
         submitted: Submitted,
         slot: FrameSlot,
         completion: FrameCompletion,
     ) -> Result<(), VulkanDrawError> {
         match completion {
-            FrameCompletion::Awaited => self.completed(submitted, slot),
+            FrameCompletion::Awaited => self.completed(queue, submitted, slot),
             FrameCompletion::Submitted => {
                 self.submitted(submitted, slot);
                 Ok(())
@@ -388,13 +477,15 @@ impl FrameSlots {
 
     fn completed(
         &mut self,
+        queue: &mut DeviceQueue,
         submitted: Submitted,
         mut slot: FrameSlot,
     ) -> Result<(), VulkanDrawError> {
-        let (commands, timings, whole_frame_gpu) = slot.reclaim(submitted)?;
-        self.finished_timings.extend(timings);
-        self.finished_app_frame_gpu.extend(whole_frame_gpu);
-        self.idle.push_back((commands, slot));
+        let reclaimed = slot.reclaim(queue, submitted)?;
+        self.finished_timings.extend(reclaimed.timings);
+        self.finished_app_frame_gpu
+            .extend(reclaimed.whole_frame_gpu);
+        self.idle.push_back((reclaimed.commands, slot));
         Ok(())
     }
 

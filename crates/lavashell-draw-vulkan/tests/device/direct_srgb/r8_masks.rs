@@ -40,6 +40,7 @@ fn draw_sampled_frames(
         let mut target = test_device.reader.with_reader(|reader| {
             reader.target(
                 &test_device.device,
+                &mut test_device.queue,
                 &request,
                 output.color_space,
                 TargetRest::Kept(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL),
@@ -47,11 +48,15 @@ fn draw_sampled_frames(
         })?;
         let mut completed = Vec::with_capacity(frames);
         for _ in 0..frames {
-            completed.push(target.draw(|frame| test_device.backend.execute_plan(frame, plan))??);
+            completed.push(target.draw(|frame| {
+                test_device
+                    .backend
+                    .execute_plan(&mut frame.on(&mut test_device.queue), plan)
+            })??);
         }
         let bytes = test_device
             .reader
-            .with_reader(|reader| reader.read(&target))?;
+            .with_reader(|reader| reader.read(&target, &mut test_device.queue))?;
         test_device.backend.retire(target.key());
         Ok((completed, pixels_of(output.format, plan.extent(), &bytes)?))
     })

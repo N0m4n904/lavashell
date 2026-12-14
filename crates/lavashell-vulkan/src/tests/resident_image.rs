@@ -21,7 +21,7 @@ fn resident(device: &Arc<Device>) -> Result<ResidentImage, TestError> {
 
 #[test]
 fn a_resident_image_keeps_the_texels_of_one_submission_for_the_next() -> Result<(), TestError> {
-    let device = device()?;
+    let mut device = device()?;
     let image = resident(&device)?;
     let uploaded = (0..16).collect::<Vec<u8>>();
     let uses = BufferUses::new([BufferUse::TransferSource]);
@@ -35,13 +35,15 @@ fn a_resident_image_keeps_the_texels_of_one_submission_for_the_next() -> Result<
         written.final_state(image.image()),
         Some(ImageState::new(RESTING, QueueFamily::Device))
     );
-    let commands = written.submit()?.reclaim()?;
+    let submitted = written.submit(&mut device.queue)?;
+    let commands = device.queue.wait_for(submitted)?;
     let readback = HostReadback::new(&device, 16)?;
     let mut reading = commands.record()?;
     reading.track_resident(&image)?;
     reading.track_resident(&image)?;
     readback.record_image(&mut reading, image.image(), whole()?)?;
-    let _commands: Commands = reading.finish()?.submit()?.reclaim()?;
+    let submitted = reading.finish()?.submit(&mut device.queue)?;
+    let _commands: Commands = device.queue.wait_for(submitted)?;
     assert_eq!(readback.read()?, uploaded);
     Ok(())
 }
@@ -69,6 +71,7 @@ const TRANSFERS: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
 );
 
 fn read_resident(
+    queue: &mut DeviceQueue,
     commands: Commands,
     image: &ResidentImage,
 ) -> Result<(Commands, Vec<u8>), TestError> {
@@ -77,19 +80,21 @@ fn read_resident(
     let mut reading = commands.record()?;
     reading.track_resident(image)?;
     readback.record_image(&mut reading, image.image(), whole()?)?;
-    let commands = reading.finish()?.submit()?.reclaim()?;
+    let submitted = reading.finish()?.submit(queue)?;
+    let commands = queue.wait_for(submitted)?;
     Ok((commands, readback.read()?))
 }
 
 #[test]
 fn a_cleared_resident_image_is_cleared_before_its_first_use_and_never_again()
 -> Result<(), TestError> {
-    let device = device()?;
+    let mut device = device()?;
     let image = cleared_resident(&device, TRANSFERS)?;
     let mut unsubmitted = Commands::new(&device)?.record()?;
     unsubmitted.track_resident(&image)?;
     drop(unsubmitted.finish()?);
-    let (commands, first) = read_resident(Commands::new(&device)?, &image)?;
+    let first_commands = Commands::new(&device)?;
+    let (commands, first) = read_resident(&mut device.queue, first_commands, &image)?;
     assert_eq!(first, [255; 16]);
     let written = (0..16).collect::<Vec<u8>>();
     let uses = BufferUses::new([BufferUse::TransferSource]);
@@ -98,8 +103,9 @@ fn a_cleared_resident_image_is_cleared_before_its_first_use_and_never_again()
     let mut writing = commands.record()?;
     writing.track_resident(&image)?;
     writing.copy_buffer_to_image(&upload, image.image(), whole()?)?;
-    let commands = writing.finish()?.submit()?.reclaim()?;
-    let (_commands, kept) = read_resident(commands, &image)?;
+    let submitted = writing.finish()?.submit(&mut device.queue)?;
+    let commands = device.queue.wait_for(submitted)?;
+    let (_commands, kept) = read_resident(&mut device.queue, commands, &image)?;
     assert_eq!(kept, written);
     Ok(())
 }
@@ -122,7 +128,7 @@ const FOREIGN_HANDOVER: [&std::ffi::CStr; 2] = [
 #[test]
 fn an_image_handed_to_the_foreign_queue_family_is_taken_over_by_the_commands_that_next_read_it_and_handed_back()
 -> Result<(), TestError> {
-    let device = device_with(&FOREIGN_HANDOVER, Features::default())?;
+    let mut device = device_with(&FOREIGN_HANDOVER, Features::default())?;
     let image = resident(&device)?;
     let resting = ImageState::new(RESTING, QueueFamily::Device);
     let foreign = ImageState::new(vk::ImageLayout::GENERAL, QueueFamily::Foreign);
@@ -130,7 +136,8 @@ fn an_image_handed_to_the_foreign_queue_family_is_taken_over_by_the_commands_tha
     handing_over.hand_back_to_foreign(&image)?;
     let handed_over = handing_over.finish()?;
     assert_eq!(handed_over.final_state(image.image()), Some(foreign));
-    let commands = handed_over.submit()?.reclaim()?;
+    let submitted = handed_over.submit(&mut device.queue)?;
+    let commands = device.queue.wait_for(submitted)?;
     let mut reading = commands.record()?;
     reading.track_resident(&image)?;
     let read = reading.finish()?;
@@ -142,32 +149,35 @@ fn an_image_handed_to_the_foreign_queue_family_is_taken_over_by_the_commands_tha
         unsubmitted.finish()?.final_state(image.image()),
         Some(foreign)
     );
-    let commands = read.submit()?.reclaim()?;
+    let submitted = read.submit(&mut device.queue)?;
+    let commands = device.queue.wait_for(submitted)?;
     let mut handing_back = commands.record()?;
     handing_back.hand_back_to_foreign(&image)?;
     let handed_back = handing_back.finish()?;
     assert_eq!(handed_back.final_state(image.image()), Some(foreign));
-    let (submitted, _release_fence) = handed_back.submit_signaling_sync_fd()?;
-    let commands = submitted.reclaim()?;
+    let (submitted, _release_fence) = handed_back.submit_signaling_sync_fd(&mut device.queue)?;
+    let commands = device.queue.wait_for(submitted)?;
     let mut taking_over_again = commands.record()?;
     taking_over_again.track_resident(&image)?;
-    let _commands: Commands = taking_over_again.finish()?.submit()?.reclaim()?;
+    let submitted = taking_over_again.finish()?.submit(&mut device.queue)?;
+    let _commands: Commands = device.queue.wait_for(submitted)?;
     Ok(())
 }
 
 #[test]
 fn a_recording_that_assumed_where_a_resident_image_was_is_refused_after_a_submission_moved_it()
 -> Result<(), TestError> {
-    let device = device_with(&FOREIGN_HANDOVER, Features::default())?;
+    let mut device = device_with(&FOREIGN_HANDOVER, Features::default())?;
     let image = resident(&device)?;
     let mut handing_back = Commands::new(&device)?.record()?;
     handing_back.hand_back_to_foreign(&image)?;
     let mut reading = Commands::new(&device)?.record()?;
     reading.track_resident(&image)?;
     let (handed_back, read) = (handing_back.finish()?, reading.finish()?);
-    let _commands: Commands = handed_back.submit()?.reclaim()?;
+    let submitted = handed_back.submit(&mut device.queue)?;
+    let _commands: Commands = device.queue.wait_for(submitted)?;
     assert!(matches!(
-        read.submit(),
+        read.submit(&mut device.queue),
         Err(Error::ResidentMoved { assumed, found })
             if assumed.layout == vk::ImageLayout::UNDEFINED && found.family == QueueFamily::Foreign
     ));

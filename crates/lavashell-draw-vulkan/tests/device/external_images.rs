@@ -305,14 +305,15 @@ pub(super) fn drawn_on_vulkan(
 ) -> Result<WorkingImage, VulkanTestFailure> {
     let image = ExternalImageId::unique();
     let plan = external_plan(&image, draw)?;
-    draw_into_held_target(draw.target, [0.0; 4], |backend, held| {
+    draw_into_held_target(draw.target, [0.0; 4], |backend, queue, held| {
         held.draw(|target| {
             encoded
                 .bound(target.device())
                 .map(|bound| target.bind_external(image, bound))
         })??;
-        let _drawn_frame = held.draw(|target| backend.execute_plan(target, &plan))??;
-        held.working()
+        let _drawn_frame =
+            held.draw(|target| backend.execute_plan(&mut target.on(queue), &plan))??;
+        held.working(queue)
     })
 }
 
@@ -452,14 +453,15 @@ fn an_external_image_bound_for_one_frame_of_a_kept_render_target_is_unbound_in_t
     )?;
     let image = ExternalImageId::unique();
     let plan = external_plan(&image, &draw)?;
-    let refusal = draw_into_held_target(draw.target, [0.0; 4], |backend, held| {
+    let refusal = draw_into_held_target(draw.target, [0.0; 4], |backend, queue, held| {
         held.draw(|target| {
             (rgba.encoded().bound(target.device()))
                 .map(|bound| target.bind_external(image.clone(), bound))
         })??;
-        let _bound_frame = held.draw(|target| backend.execute_plan(target, &plan))??;
+        let _bound_frame =
+            held.draw(|target| backend.execute_plan(&mut target.on(queue), &plan))??;
         Ok(held
-            .draw(|target| backend.execute_plan(target, &plan))?
+            .draw(|target| backend.execute_plan(&mut target.on(queue), &plan))?
             .err())
     })?;
     assert!(matches!(

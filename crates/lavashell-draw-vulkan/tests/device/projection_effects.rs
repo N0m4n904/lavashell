@@ -197,16 +197,19 @@ fn frames_of_glass_card_and_glow_blurs_drawn_without_waiting_draw_without_report
     with_test_device(
         |TestDevice {
              device,
+             queue,
              backend,
              reader,
              ..
          }| {
             let extent = PixelExtent::new(1280, 720)?;
-            let mut held = HeldTarget::new(device, reader, extent, PRESENTED_OUTPUT, [0.0; 4])?;
+            let mut held =
+                HeldTarget::new(device, queue, reader, extent, PRESENTED_OUTPUT, [0.0; 4])?;
             for plan in plans.iter().cycle().take(3 * plans.len()) {
-                let _frame_in_flight = held.draw(|target| backend.execute_plan(target, plan))??;
+                let _frame_in_flight =
+                    held.draw(|target| backend.execute_plan(&mut target.on(queue), plan))??;
             }
-            device.wait_idle()?;
+            queue.wait_until_idle()?;
             held.retire(backend);
             Ok(())
         },

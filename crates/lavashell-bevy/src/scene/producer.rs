@@ -5,7 +5,7 @@ use super::{
     export::{self, Exports},
 };
 use crate::Error;
-use crate::vulkan_host::SharedDeviceRequest;
+use crate::vulkan_host::{SharedDeviceRequest, SharedQueue};
 use bevy::{
     camera::RenderTarget,
     prelude::*,
@@ -14,6 +14,7 @@ use bevy::{
         extract_resource::{ExtractResource, ExtractResourcePlugin},
     },
 };
+use lavashell_vulkan::DeviceQueue;
 use std::{num::NonZeroU32, sync::Arc, time::Instant};
 
 #[derive(Component)]
@@ -223,16 +224,21 @@ pub fn drain_app(app: &mut App) -> Result<(), Error> {
 
 fn with_exports(
     app: &mut App,
-    work: fn(&SceneBridge, &mut Exports) -> Result<(), Error>,
+    work: fn(&mut DeviceQueue, &SceneBridge, &mut Exports) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let world = (app.get_sub_app_mut(RenderApp))
         .ok_or(Error::RenderAppMissing)?
         .world_mut();
     let bridge = (world.get_resource::<SceneBridge>().cloned()).ok_or(Error::SceneBridgeMissing)?;
-    let exports = world
-        .get_resource_mut::<Exports>()
-        .ok_or(Error::ExportsMissing)?;
-    work(&bridge, exports.into_inner())
+    if !world.contains_resource::<Exports>() {
+        return Err(Error::ExportsMissing);
+    }
+    world.resource_scope::<Exports, _>(|world, mut exports| {
+        let mut shared_queue = world
+            .get_non_send_resource_mut::<SharedQueue>()
+            .ok_or(Error::SharedQueueMissing)?;
+        work(shared_queue.queue_mut(), &bridge, &mut exports)
+    })
 }
 
 #[cfg(test)]

@@ -9,7 +9,8 @@ use ash::vk;
 use lavashell_draw::DrawError;
 use lavashell_draw_gpu::{HeldImages, ImageKey, ImageLevels, ImageUse, LevelPlace, StagedBytes};
 use lavashell_vulkan::{
-    CopyExtent, CopyRegion, Device, ImageDescription, ImageView, Recording, ResidentImage,
+    CopyExtent, CopyRegion, Device, DeviceQueue, ImageDescription, ImageView, Recording,
+    ResidentImage,
 };
 use std::num::NonZeroU32;
 use std::sync::Arc;
@@ -135,10 +136,11 @@ impl FrameImages {
     pub(crate) fn generate_levels(
         &self,
         device: &Arc<Device>,
+        queue: &mut DeviceQueue,
         pipelines: &Pipelines,
     ) -> Result<Option<GeneratedLevels>, VulkanDrawError> {
         let generations: Vec<_> = self.generations().collect();
-        GeneratedLevels::submit(device, pipelines, &generations)
+        GeneratedLevels::submit(device, queue, pipelines, &generations)
     }
 
     pub(crate) fn level_staged_bytes(&self) -> usize {

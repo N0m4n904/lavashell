@@ -6,7 +6,7 @@ use lavashell_test_draw_reference::{PixelBuffer, PixelStorage, Rgb10A2Pixel, fro
 use lavashell_test_vulkan_readback::{
     ImageContents, ReadableImageRequest, ReadableTarget, Reader, TargetRest,
 };
-use lavashell_vulkan::{ColorFormat, Device, RenderTarget};
+use lavashell_vulkan::{ColorFormat, Device, DeviceQueue, RenderTarget};
 use std::sync::{Arc, Mutex, PoisonError};
 
 #[derive(Clone, Copy, Debug)]
@@ -105,14 +105,16 @@ pub(super) struct HeldTarget {
 impl HeldTarget {
     pub(super) fn new(
         device: &Arc<Device>,
+        queue: &mut DeviceQueue,
         reader: &TargetReader,
         extent: PixelExtent,
         output: TargetOutput,
         held: [f32; 4],
     ) -> Result<Self, VulkanTestFailure> {
         let request = target_request(extent, output.format, ImageContents::Cleared(held));
-        let target = reader
-            .with_reader(|reader| reader.target(device, &request, output.color_space, RESTING))?;
+        let target = reader.with_reader(|reader| {
+            reader.target(device, queue, &request, output.color_space, RESTING)
+        })?;
         Ok(Self {
             target,
             reader: reader.clone(),
@@ -128,15 +130,18 @@ impl HeldTarget {
         Ok(self.target.draw(frame)?)
     }
 
-    pub(super) fn pixels(&self) -> Result<PixelBuffer, VulkanTestFailure> {
+    pub(super) fn pixels(&self, queue: &mut DeviceQueue) -> Result<PixelBuffer, VulkanTestFailure> {
         let bytes = self
             .reader
-            .with_reader(|reader| reader.read(&self.target))?;
+            .with_reader(|reader| reader.read(&self.target, queue))?;
         pixels_of(self.output.format, self.extent, &bytes)
     }
 
-    pub(super) fn working(&self) -> Result<WorkingImage, VulkanTestFailure> {
-        working_image_of(&self.pixels()?)
+    pub(super) fn working(
+        &self,
+        queue: &mut DeviceQueue,
+    ) -> Result<WorkingImage, VulkanTestFailure> {
+        working_image_of(&self.pixels(queue)?)
     }
 
     pub(super) fn retire(self, backend: &mut TestBackend) {
@@ -201,10 +206,11 @@ pub(super) fn working_image_of(pixels: &PixelBuffer) -> Result<WorkingImage, Vul
 
 pub(super) fn working_of(
     reader: &TargetReader,
+    queue: &mut DeviceQueue,
     target: &ReadableTarget,
     extent: PixelExtent,
 ) -> Result<WorkingImage, VulkanTestFailure> {
-    let bytes = reader.with_reader(|reader| reader.read(target))?;
+    let bytes = reader.with_reader(|reader| reader.read(target, queue))?;
     working_image_of(&pixels_of(target.format(), extent, &bytes)?)
 }
 
@@ -222,22 +228,24 @@ pub(super) struct PairedTarget {
 impl PairedTarget {
     pub(super) fn new(
         device: &Arc<Device>,
+        queue: &mut DeviceQueue,
         reader: &TargetReader,
         extent: PixelExtent,
         space: OutputColorSpace,
     ) -> Result<Self, VulkanTestFailure> {
-        Self::with_output(device, reader, extent, target_output_of(space))
+        Self::with_output(device, queue, reader, extent, target_output_of(space))
     }
 
     pub(super) fn with_output(
         device: &Arc<Device>,
+        queue: &mut DeviceQueue,
         reader: &TargetReader,
         extent: PixelExtent,
         output: TargetOutput,
     ) -> Result<Self, VulkanTestFailure> {
         Ok(Self {
-            output: HeldTarget::new(device, reader, extent, output, [0.0; 4])?,
-            working: HeldTarget::new(device, reader, extent, WORKING_OUTPUT, [0.0; 4])?,
+            output: HeldTarget::new(device, queue, reader, extent, output, [0.0; 4])?,
+            working: HeldTarget::new(device, queue, reader, extent, WORKING_OUTPUT, [0.0; 4])?,
         })
     }
 
@@ -248,18 +256,19 @@ impl PairedTarget {
     pub(super) fn draw(
         &mut self,
         backend: &mut TestBackend,
+        queue: &mut DeviceQueue,
         plan: &ExecutionPlan,
     ) -> Result<DrawnFrame, VulkanTestFailure> {
         let completed = self
             .output
-            .draw(|target| backend.execute_plan(target, plan))??;
+            .draw(|target| backend.execute_plan(&mut target.on(queue), plan))??;
         let _working_frame = self
             .working
-            .draw(|target| backend.execute_plan(target, plan))??;
+            .draw(|target| backend.execute_plan(&mut target.on(queue), plan))??;
         Ok(DrawnFrame {
             completed,
-            output: self.output.pixels()?,
-            working: self.working.working()?,
+            output: self.output.pixels(queue)?,
+            working: self.working.working(queue)?,
         })
     }
 

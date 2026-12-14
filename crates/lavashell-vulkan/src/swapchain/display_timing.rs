@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::Swapchain;
-use crate::Error;
+use crate::{DeviceQueue, Error};
 use ash::vk;
 use std::time::Duration;
 
@@ -22,7 +22,11 @@ impl Swapchain {
         self.owner.display_timing.is_some()
     }
 
-    pub fn refresh_cycle_duration(&mut self) -> Result<Option<Duration>, Error> {
+    pub fn refresh_cycle_duration(
+        &mut self,
+        queue: &mut DeviceQueue,
+    ) -> Result<Option<Duration>, Error> {
+        self.owner.device.require_same_device(queue.device())?;
         let Some(display_timing) = &self.owner.display_timing else {
             return Ok(None);
         };
@@ -30,16 +34,18 @@ impl Swapchain {
         // synchronization on `swapchain`), and its device has VK_GOOGLE_display_timing enabled, as checked when
         // creating `display_timing`. ash 0.38 offers vkGetRefreshCycleDurationGOOGLE only as an unsafe function.
         let properties = unsafe { display_timing.get_refresh_cycle_duration(self.owner.raw) };
-        let properties = self
-            .owner
-            .device
+        let properties = queue
             .observe_result(properties)
             .map_err(Error::RefreshCycleDuration)?;
         Ok((properties.refresh_duration != 0)
             .then(|| Duration::from_nanos(properties.refresh_duration)))
     }
 
-    pub fn take_past_presentation_timings(&mut self) -> Result<Vec<PastPresentationTiming>, Error> {
+    pub fn take_past_presentation_timings(
+        &mut self,
+        queue: &mut DeviceQueue,
+    ) -> Result<Vec<PastPresentationTiming>, Error> {
+        self.owner.device.require_same_device(queue.device())?;
         let Some(display_timing) = &self.owner.display_timing else {
             return Ok(Vec::new());
         };
@@ -56,7 +62,7 @@ impl Swapchain {
             // wrapper overwrites partial results on VK_INCOMPLETE, so the raw function pointer is called directly.
             let status =
                 unsafe { get_past(device, swapchain, &raw mut count, std::ptr::null_mut()) };
-            self.owner.device.note_status(status);
+            queue.note_status(status);
             match status {
                 vk::Result::SUCCESS => {}
                 vk::Result::ERROR_OUT_OF_DATE_KHR => return Ok(collected),
@@ -75,7 +81,7 @@ impl Swapchain {
             // at most `written` entries and updates `written` with the count written.
             let status =
                 unsafe { get_past(device, swapchain, &raw mut written, buffer.as_mut_ptr()) };
-            self.owner.device.note_status(status);
+            queue.note_status(status);
             match status {
                 vk::Result::SUCCESS | vk::Result::INCOMPLETE => {
                     let written = usize::try_from(written)

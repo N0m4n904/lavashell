@@ -8,6 +8,7 @@ mod commands;
 mod descriptor;
 mod device;
 mod device_identity;
+mod device_queue;
 mod discardable_image;
 mod dma_buf;
 mod drawn_pipelines;
@@ -56,8 +57,8 @@ pub use buffer_offset_alignment::BufferOffsetAlignment;
 pub use color_format::ColorFormat;
 pub use commands::{
     BufferRangeCopy, Commands, CopyError, CopyExtent, CopyRegion, ExternalBindings, ImageState,
-    QueueFamily, Recorded, Recording, RenderPassRecording, RenderTarget, RenderTargetError,
-    ResidentImage, Submitted,
+    QueueFamily, QueuedTarget, Recorded, Recording, RenderPassRecording, RenderTarget,
+    RenderTargetError, ResidentImage, Submitted,
 };
 pub use descriptor::{
     DescriptorBinding, DescriptorError, DescriptorKind, DescriptorPool, DescriptorSet,
@@ -65,6 +66,7 @@ pub use descriptor::{
 };
 pub use device::{Device, DeviceRequest, HostDevice, MemoryInUse};
 pub use device_identity::DeviceIdentity;
+pub use device_queue::DeviceQueue;
 pub use discardable_image::DiscardableImage;
 pub use dma_buf::{
     DMA_BUF_EXTENSIONS, DRM_FORMAT_MOD_LINEAR, DmaBufAccess, DmaBufBuffer, DmaBufError,
@@ -94,7 +96,9 @@ pub use pipeline::{
     Blend, BlendEquation, BlendFactor, BlendOp, GraphicsPipeline, GraphicsPipelineSpec,
     PipelineError, PipelineLayout, PushConstantRange,
 };
-pub use pipeline_cache::{CopiedPipelineCache, OfferedPipelineCache, PipelineCache};
+pub use pipeline_cache::{
+    CopiedPipelineCache, OfferedPipelineCache, PipelineCache, PipelineCacheMerge,
+};
 pub use recordable_image::{RecordableImage, RecordedImage};
 pub use render_pass::{
     AttachmentLayout, AttachmentLoad, ColorAttachment, Framebuffer, PassError, RenderPass,

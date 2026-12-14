@@ -10,13 +10,26 @@ use bevy::render::renderer::raw_vulkan_init::RawVulkanInitSettings;
 use bevy::render::renderer::{RenderAdapter, RenderDevice, RenderQueue};
 use lavashell_enum_values::FlagSet;
 use lavashell_vulkan::{
-    Device, DeviceFeature, ExportableImage, Features, HostDevice, HostInstance,
+    Device, DeviceFeature, DeviceQueue, ExportableImage, Features, HostDevice, HostInstance,
 };
+use std::cell::{RefCell, RefMut};
 use std::sync::Arc;
 use wgpu::hal::api::Vulkan;
 
 #[derive(Resource)]
 struct SharedDevice(Arc<Device>);
+
+pub(crate) struct SharedQueue(RefCell<DeviceQueue>);
+
+impl SharedQueue {
+    pub(crate) fn queue_mut(&mut self) -> &mut DeviceQueue {
+        self.0.get_mut()
+    }
+
+    pub(crate) fn try_borrow_mut(&self) -> Result<RefMut<'_, DeviceQueue>, Error> {
+        self.0.try_borrow_mut().ok().ok_or(Error::SharedQueueInUse)
+    }
+}
 
 pub(crate) struct SharedDeviceRequest {
     pipelined: bool,
@@ -59,8 +72,9 @@ unsafe fn shared_device(world: &mut World) -> Result<Arc<Device>, Error> {
     // when the core features that wgpu-hal builds that device from enable it, and the safety contract of every device
     // creation callback says that it must not remove features. The contract of this function serializes the
     // submissions made by Bevy with the submissions made through the borrowed device.
-    let device = unsafe { Device::borrow(host) };
+    let (device, queue) = unsafe { Device::borrow(host) };
     world.insert_resource(SharedDevice(device.clone()));
+    world.insert_non_send_resource(SharedQueue(RefCell::new(queue)));
     Ok(device)
 }
 

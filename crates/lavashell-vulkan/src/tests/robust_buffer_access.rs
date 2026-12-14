@@ -71,7 +71,7 @@ fn a_device_opened_through_a_vulkan_1_0_instance_enables_requested_robust_buffer
 #[test]
 fn a_draw_reading_sixteen_mib_past_the_end_of_a_storage_buffer_completes_and_keeps_the_rest_of_the_target()
 -> Result<(), TestError> {
-    let fixture = fixture()?;
+    let mut fixture = fixture()?;
     let layout = fixture.set_layout(&[(3, DescriptorKind::StorageBuffer)])?;
     let pipeline = fixture.pipeline(
         &fixture.pass,
@@ -91,7 +91,7 @@ fn a_draw_reading_sixteen_mib_past_the_end_of_a_storage_buffer_completes_and_kee
         drawing.push_constants(ShaderStage::Fragment, &index)?;
         drawing.draw(6, 1, 0)
     })?;
-    let pixels = read_back(recording, &fixture.image)?;
+    let pixels = read_back(&mut fixture.device.queue, recording, &fixture.image)?;
     let below_the_draw = pixels.get(pixels.len() / 2..);
     assert_eq!(below_the_draw, Some(GREEN.repeat(8).as_slice()));
     Ok(())

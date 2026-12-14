@@ -266,7 +266,7 @@ impl LockscreenPainter for TestDevice {
     type Target = PairedTarget;
 
     fn open_target(&mut self) -> Result<PairedTarget, VulkanTestFailure> {
-        PairedTarget::new(&self.device, &self.reader, extent()?, LOCKSCREEN_SPACE)
+        self.paired_target(extent()?, LOCKSCREEN_SPACE)
     }
 
     fn draw(
@@ -274,7 +274,7 @@ impl LockscreenPainter for TestDevice {
         target: &mut PairedTarget,
         plan: &ExecutionPlan,
     ) -> Result<DrawnFrame, VulkanTestFailure> {
-        target.draw(&mut self.backend, plan)
+        target.draw(&mut self.backend, &mut self.queue, plan)
     }
 
     fn retire(&mut self, target: PairedTarget) {

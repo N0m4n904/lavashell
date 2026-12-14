@@ -77,10 +77,11 @@ pub(crate) fn blurred_scene_plan(
     Ok(FramePlanner::default().plan(draft.finish_borrowed())?)
 }
 
-fn blurred_scene_target(test_device: &TestDevice) -> Result<PairedTarget, VulkanTestFailure> {
+fn blurred_scene_target(test_device: &mut TestDevice) -> Result<PairedTarget, VulkanTestFailure> {
     let [width, height] = EXTENT;
     PairedTarget::new(
         &test_device.device,
+        &mut test_device.queue,
         &test_device.reader,
         PixelExtent::new(width, height)?,
         OutputColorSpace::SrgbRgba8,
@@ -89,7 +90,11 @@ fn blurred_scene_target(test_device: &TestDevice) -> Result<PairedTarget, Vulkan
 
 fn full_repaint(test_device: &mut TestDevice, shade: u8) -> Result<DrawnFrame, VulkanTestFailure> {
     let mut target = blurred_scene_target(test_device)?;
-    let full = target.draw(&mut test_device.backend, &blurred_scene_plan(shade, None)?);
+    let full = target.draw(
+        &mut test_device.backend,
+        &mut test_device.queue,
+        &blurred_scene_plan(shade, None)?,
+    );
     target.retire(&mut test_device.backend);
     full
 }
@@ -104,9 +109,9 @@ fn vulkan_partial_repaint_matches_full_repaint_inside_the_damage() -> Result<(),
     let (full, before, partial) = with_test_device(|test_device| {
         let full = full_repaint(test_device, 90)?;
         let mut target = blurred_scene_target(test_device)?;
-        let backend = &mut test_device.backend;
-        let before = target.draw(backend, &blurred_scene_plan(200, None)?);
-        let partial = target.draw(backend, &partial_plan);
+        let TestDevice { backend, queue, .. } = test_device;
+        let before = target.draw(backend, queue, &blurred_scene_plan(200, None)?);
+        let partial = target.draw(backend, queue, &partial_plan);
         target.retire(backend);
         Ok((full, before?, partial?))
     })?;
@@ -188,13 +193,15 @@ fn bright_texels_left_in_an_offscreen_target_by_one_frame_do_not_reach_the_next(
     let drawn = with_test_device(
         |TestDevice {
              device,
+             queue,
              backend,
              reader,
              ..
          }| {
-            let mut target = PairedTarget::new(device, reader, extent, space)?;
-            let bright_frame = target.draw(backend, &bright);
-            let drawn = bright_frame.and_then(|_bright_frame| target.draw(backend, &blurred));
+            let mut target = PairedTarget::new(device, queue, reader, extent, space)?;
+            let bright_frame = target.draw(backend, queue, &bright);
+            let drawn =
+                bright_frame.and_then(|_bright_frame| target.draw(backend, queue, &blurred));
             target.retire(backend);
             drawn
         },

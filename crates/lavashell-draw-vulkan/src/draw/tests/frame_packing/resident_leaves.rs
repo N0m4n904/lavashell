@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{AXIS_BAND_QUADS, AXIS_CARD_QUADS, INDEX_BYTES, PLACEMENT_BYTES};
 use crate::frame_slots::FRAMES_IN_FLIGHT;
-use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device};
+use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
 use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
@@ -48,12 +48,13 @@ fn resident_leaves_upload_only_their_instance_order_and_a_leaf_moved_by_whole_pi
     let mut session = FrameSession::default();
     let mut planner = FramePlanner::default();
     let mut plan = ExecutionPlan::empty(extent);
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
     let mut backend =
         VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_render_target(
         &device,
+        &mut queue,
         vk::Extent2D {
             width: extent.width(),
             height: extent.height(),
@@ -73,7 +74,7 @@ fn resident_leaves_upload_only_their_instance_order_and_a_leaf_moved_by_whole_pi
             frame.transformed(placements.1, |placed| placed.place_retained(&moving));
         });
         planner.plan_into(draft.finish_borrowed(), &mut plan)?;
-        let completed = backend.execute_plan(&mut target, &plan)?;
+        let completed = backend.execute_plan(&mut target.on(&mut queue), &plan)?;
         Ok(completed.metrics.uploaded_bytes)
     };
     let first_resident_frame = FRAMES_IN_FLIGHT + 1;
@@ -96,12 +97,13 @@ fn a_frame_that_fails_before_its_submission_leaves_the_resident_leaves_as_the_la
     let mut session = FrameSession::default();
     let mut planner = FramePlanner::default();
     let mut plan = ExecutionPlan::empty(extent);
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
     let mut backend =
         VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_render_target(
         &device,
+        &mut queue,
         vk::Extent2D {
             width: extent.width(),
             height: extent.height(),
@@ -139,7 +141,7 @@ fn a_frame_that_fails_before_its_submission_leaves_the_resident_leaves_as_the_la
             }
         });
         planner.plan_into(draft.finish_borrowed(), &mut plan)?;
-        let completed = backend.execute_plan(&mut target, &plan)?;
+        let completed = backend.execute_plan(&mut target.on(&mut queue), &plan)?;
         Ok(completed.metrics.uploaded_bytes)
     };
     for _ in 0..=FRAMES_IN_FLIGHT {
@@ -160,12 +162,13 @@ fn a_resident_leaf_is_packed_again_when_the_external_image_it_draws_is_bound_at_
     let mut session = FrameSession::default();
     let mut planner = FramePlanner::default();
     let mut plan = ExecutionPlan::empty(extent);
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
     let mut backend =
         VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_render_target(
         &device,
+        &mut queue,
         vk::Extent2D {
             width: extent.width(),
             height: extent.height(),
@@ -204,7 +207,7 @@ fn a_resident_leaf_is_packed_again_when_the_external_image_it_draws_is_bound_at_
         let mut draft = session.begin(extent);
         draft.draw(|frame| frame.place_retained(&leaf));
         planner.plan_into(draft.finish_borrowed(), &mut plan)?;
-        let completed = backend.execute_plan(&mut target, &plan)?;
+        let completed = backend.execute_plan(&mut target.on(&mut queue), &plan)?;
         Ok(completed.metrics.uploaded_bytes)
     };
     let first_resident_frame = FRAMES_IN_FLIGHT + 1;

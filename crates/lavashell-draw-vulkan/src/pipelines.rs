@@ -265,15 +265,6 @@ impl Pipelines {
         Ok(())
     }
 
-    pub(crate) fn built(
-        &self,
-        keys: impl IntoIterator<Item = PipelineKey>,
-    ) -> Vec<(PipelineKey, Arc<GraphicsPipeline>)> {
-        (keys.into_iter())
-            .filter_map(|key| Some((key, Arc::clone(self.built.get(&key)?))))
-            .collect()
-    }
-
     pub(crate) fn is_built(&self, key: PipelineKey) -> bool {
         self.built.contains_key(&key)
     }

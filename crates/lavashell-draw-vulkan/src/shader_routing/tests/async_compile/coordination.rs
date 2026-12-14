@@ -7,9 +7,11 @@ use super::super::{
 };
 use super::{clipped_scene, drive_until_compiled, rect_scene, shape_key};
 use crate::frame_slots::FrameCompletion;
-use crate::pipelines::{PipelineKey, Pipelines, TargetFormat};
+use crate::pipelines::{Pipelines, TargetFormat};
 use crate::shader_calibration::{CalibrationKey, ProbeReply, ProbeRequest, StoredCalibration};
-use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device};
+use crate::test_device::{
+    DeviceTestFailure, create_render_target, open_test_device, open_test_device_and_queue,
+};
 use lavashell_actor::{Closed, Receiver, Sender, mailbox};
 use lavashell_draw::{
     BlendMode, FramePlanner, FrameSession, PixelExtent, PixelRect, ProgramLayer, RoundedRect,
@@ -28,22 +30,20 @@ struct ControlledProbe {
     replies_tx: Sender<ProbeReply>,
 }
 
-fn controlled_probe(cache: &Arc<PipelineCache>) -> Result<ControlledProbe, DeviceTestFailure> {
-    let copied = cache.copied()?;
+fn controlled_probe() -> ControlledProbe {
     let (requests_tx, requests_rx) = mailbox();
     let (replies_tx, replies_rx) = mailbox();
     let link = ProbeLink {
         cancelled: Arc::new(AtomicBool::new(false)),
-        built_pipelines: copied,
         requests: Some(requests_tx),
         replies: replies_rx,
         handle: None,
     };
-    Ok(ControlledProbe {
+    ControlledProbe {
         link,
         requests_rx,
         replies_tx,
-    })
+    }
 }
 
 fn take_probe_requests(
@@ -56,14 +56,13 @@ fn take_probe_requests(
 
 #[test]
 fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let mut backend = without_a_stored_calibration(&device, ShaderProbes::Allowed)?;
-    let cache = Arc::clone(backend.resources.pipelines.cache());
     let ControlledProbe {
         link: probe_link,
         requests_rx: probe_rx,
         replies_tx: probe_replies,
-    } = controlled_probe(&cache)?;
+    } = controlled_probe();
     let calibration = (backend.resources.routing.calibration.as_mut())
         .ok_or(DeviceTestFailure::Missing("calibrating shader routing"))?;
     calibration.state = CalibrationState::Probing(probe_link);
@@ -73,8 +72,8 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
     let full_key = shape_key(ShaderGroup::full(), TargetFormat::Rgba16F);
     let rects_key = shape_key(MenuGroup::Rects.group(), TargetFormat::Rgba16F);
     let clipped_key = shape_key(MenuGroup::Clipped.group(), TargetFormat::Rgba16F);
-    let mut target = create_render_target(&device, SIDE_EXTENT)?;
-    awaited(&mut backend, &mut target, &clipped_plan)?;
+    let mut target = create_render_target(&device, &mut queue, SIDE_EXTENT)?;
+    awaited(&mut backend, &mut queue, &mut target, &clipped_plan)?;
     assert!(backend.resources.pipelines.is_built(clipped_key));
     assert!(!backend.resources.pipelines.is_built(full_key));
     assert!(!backend.resources.pipelines.is_built(rects_key));
@@ -91,12 +90,12 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
         if !initial.is_empty() {
             break;
         }
-        awaited(&mut backend, &mut target, &clipped_plan)?;
+        awaited(&mut backend, &mut queue, &mut target, &clipped_plan)?;
         initial = take_probe_requests(&probe_rx)?;
     }
     assert!(matches!(initial.as_slice(), [ProbeRequest::Tick { .. }]));
 
-    awaited(&mut backend, &mut target, &rect_plan)?;
+    awaited(&mut backend, &mut queue, &mut target, &rect_plan)?;
     assert!(!backend.resources.pipelines.is_built(rects_key));
     assert!(!backend.resources.pipelines.is_built(full_key));
     assert!(
@@ -110,7 +109,7 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
     assert!(take_probe_requests(&probe_rx)?.is_empty());
 
     drive_until_compiled(&mut backend, &[rects_key], |backend| {
-        awaited(backend, &mut target, &clipped_plan)
+        awaited(backend, &mut queue, &mut target, &clipped_plan)
     })?;
     assert!(
         backend
@@ -126,7 +125,7 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
         if !resumed.is_empty() {
             break;
         }
-        awaited(&mut backend, &mut target, &clipped_plan)?;
+        awaited(&mut backend, &mut queue, &mut target, &clipped_plan)?;
         resumed = take_probe_requests(&probe_rx)?;
     }
     backend.retire_surface(target.key());
@@ -141,7 +140,7 @@ fn probing_ticks_wait_until_in_flight_compiles_complete() -> Result<(), DeviceTe
 }
 
 #[test]
-fn prebuilt_adoption_keeps_compiler_in_flight_until_compiler_reply_arrives()
+fn prebuild_and_request_compile_share_the_async_compiler_and_switch_partition_when_ready()
 -> Result<(), DeviceTestFailure> {
     let device = open_test_device()?;
     let cache = PipelineCache::new(&device, None)?;
@@ -151,81 +150,13 @@ fn prebuilt_adoption_keeps_compiler_in_flight_until_compiler_reply_arrives()
     let record = StoredCalibration::encode(&costs, MenuGroups::new(MenuGroup::ALL), &key)?;
     let store = CalibrationStore::new(key, MeasuredShaderCalibration::default());
     let mut routing = ShaderRouting::calibrating(store, Some(&record), ShaderProbes::Allowed);
-
-    let ControlledProbe {
-        link: probe_link,
-        requests_rx: probe_rx,
-        replies_tx: probe_replies,
-    } = controlled_probe(&cache)?;
-    let rects_key = shape_key(MenuGroup::Rects.group(), TargetFormat::Rgba16F);
-
-    let mut prebuild_pipelines = pipelines.sharing_shapes(&cache);
-    prebuild_pipelines.prepare([rects_key])?;
-    let prebuilt = prebuild_pipelines.built([rects_key]);
-    let Ok(()) = probe_replies.deliver(ProbeReply::Prebuilt {
-        partition: Arc::new(Partition::specialized()),
-        pipelines: prebuilt,
-    }) else {
-        return Err(DeviceTestFailure::Missing("open probe reply mailbox"));
-    };
-
-    let calibration = (routing.calibration.as_mut())
-        .ok_or(DeviceTestFailure::Missing("calibrating shader routing"))?;
-    calibration.state = CalibrationState::Calibrated {
-        link: Some(probe_link),
-        costs,
-        pending_prebuild: Some(HashSet::from([rects_key])),
-    };
-
-    let mut compiler = AsyncCompiler::new();
-    compiler = compiler
-        .request(&pipelines, vec![rects_key])
-        .ok_or(DeviceTestFailure::Missing("async pipeline compiler"))?;
-    routing.compiler = Some(compiler);
-    assert!(
-        routing
-            .compiler
-            .as_ref()
-            .is_some_and(|active| active.is_in_flight(rects_key))
-    );
-
-    routing.calibration = (routing.calibration.take())
-        .and_then(|calibration| calibration.take_replies(&mut pipelines, &mut routing.partition));
-    assert!(pipelines.is_built(rects_key));
-    assert!(
-        routing
-            .compiler
-            .as_ref()
-            .is_some_and(|active| active.is_in_flight(rects_key))
-    );
-    assert!(take_probe_requests(&probe_rx)?.is_empty());
-    Ok(())
-}
-
-#[test]
-fn prebuild_and_request_compile_exclude_each_others_pending_keys() -> Result<(), DeviceTestFailure>
-{
-    let device = open_test_device()?;
-    let cache = PipelineCache::new(&device, None)?;
-    let pipelines = Pipelines::new(&cache, &ProgramLayer::default())?;
-    let key = CalibrationKey::of(&device.physical_device().properties());
-    let costs = smaller_groups_much_faster()?;
-    let record = StoredCalibration::encode(&costs, MenuGroups::new(MenuGroup::ALL), &key)?;
-    let store = CalibrationStore::new(key, MeasuredShaderCalibration::default());
-    let mut routing = ShaderRouting::calibrating(store, Some(&record), ShaderProbes::Allowed);
     routing.route_by(Arc::new(Partition::full()));
 
-    let ControlledProbe {
-        link: probe_link,
-        requests_rx: probe_rx,
-        replies_tx: probe_replies,
-    } = controlled_probe(&cache)?;
     let calibration = (routing.calibration.as_mut())
         .ok_or(DeviceTestFailure::Missing("calibrating shader routing"))?;
     calibration.state = CalibrationState::Calibrated {
-        link: Some(probe_link),
         costs,
-        pending_prebuild: None,
+        pending_switch: None,
     };
     calibration.frames_since_evaluation = FRAMES_BETWEEN_EVALUATIONS - 1;
 
@@ -264,25 +195,36 @@ fn prebuild_and_request_compile_exclude_each_others_pending_keys() -> Result<(),
             has_timestamps: true,
         },
     );
-    let arrived = take_probe_requests(&probe_rx)?;
-    let Some(ProbeRequest::Prebuild { partition, keys }) = arrived.into_iter().next() else {
-        return Err(DeviceTestFailure::Missing("a prebuild probe request"));
+    let expected_keys: Vec<_> = {
+        let calibration = (routing.calibration.as_ref())
+            .ok_or(DeviceTestFailure::Missing("calibrating shader routing"))?;
+        let CalibrationState::Calibrated {
+            pending_switch: Some(pending),
+            ..
+        } = &calibration.state
+        else {
+            return Err(DeviceTestFailure::Missing("a pending partition switch"));
+        };
+        pending.keys.iter().copied().collect()
     };
-    let expected_curves = PipelineKey::Draw(
-        curves_piece.brushing,
-        curves_piece.route,
-        partition.group_of(curves_piece.needs),
-        TargetFormat::Rgba16F,
-    );
-    assert!(!keys.contains(&rects_key));
-    assert_eq!(keys, vec![expected_curves]);
+    assert!(expected_keys.contains(&rects_key));
+    for &pending_key in &expected_keys {
+        assert!(
+            routing
+                .compiler
+                .as_ref()
+                .is_some_and(|compiler| compiler.is_in_flight(pending_key))
+        );
+    }
 
-    let shadows_key = shape_key(MenuGroup::PureShadows.group(), TargetFormat::Rgba16F);
-    routing.request_compile(&pipelines, vec![expected_curves, shadows_key]);
-    assert!(routing.compiler.as_ref().is_some_and(|compiler| {
-        !compiler.is_in_flight(expected_curves) && compiler.is_in_flight(shadows_key)
-    }));
-    drop(probe_replies);
+    while expected_keys
+        .iter()
+        .any(|&pending_key| !pipelines.is_built(pending_key))
+    {
+        routing.start_frame(&mut pipelines);
+    }
+    routing.start_frame(&mut pipelines);
+    assert_ne!(*routing.partition, Partition::full());
     Ok(())
 }
 
@@ -298,7 +240,7 @@ fn probe_worker_failure_keeps_async_compiler_running() -> Result<(), DeviceTestF
         link: probe_link,
         requests_rx: probe_rx,
         replies_tx: probe_replies,
-    } = controlled_probe(&cache)?;
+    } = controlled_probe();
     let calibration = (routing.calibration.as_mut())
         .ok_or(DeviceTestFailure::Missing("calibrating shader routing"))?;
     calibration.state = CalibrationState::Probing(probe_link);
@@ -313,14 +255,13 @@ fn probe_worker_failure_keeps_async_compiler_running() -> Result<(), DeviceTestF
 
 #[test]
 fn caller_whole_frame_timings_exclude_internal_calibration_span() -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let mut backend = without_a_stored_calibration(&device, ShaderProbes::Allowed)?;
-    let cache = Arc::clone(backend.resources.pipelines.cache());
     let ControlledProbe {
         link: probe_link,
         requests_rx: probe_rx,
         replies_tx: probe_replies,
-    } = controlled_probe(&cache)?;
+    } = controlled_probe();
     let calibration = (backend.resources.routing.calibration.as_mut())
         .ok_or(DeviceTestFailure::Missing("calibrating shader routing"))?;
     calibration.state = CalibrationState::Probing(probe_link);
@@ -336,8 +277,13 @@ fn caller_whole_frame_timings_exclude_internal_calibration_span() -> Result<(), 
     });
     let timed_plan = FramePlanner::default().plan(draft.finish_borrowed())?;
 
-    let mut target = create_render_target(&device, SIDE_EXTENT)?;
-    let drawn_frame = backend.draw_frame(&mut target, &timed_plan, FrameCompletion::Awaited)?;
+    let mut target = create_render_target(&device, &mut queue, SIDE_EXTENT)?;
+    let drawn_frame = backend.draw_frame(
+        &mut target,
+        &mut queue,
+        &timed_plan,
+        FrameCompletion::Awaited,
+    )?;
 
     if let Ok(pass_timings) = drawn_frame.completed.timings {
         assert_eq!(pass_timings.finished.len(), 1);
@@ -353,7 +299,7 @@ fn caller_whole_frame_timings_exclude_internal_calibration_span() -> Result<(), 
         if !ticks.is_empty() {
             break;
         }
-        awaited(&mut backend, &mut target, &timed_plan)?;
+        awaited(&mut backend, &mut queue, &mut target, &timed_plan)?;
         ticks = take_probe_requests(&probe_rx)?;
     }
     backend.retire_surface(target.key());

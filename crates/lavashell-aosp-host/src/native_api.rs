@@ -111,14 +111,18 @@ pub trait ForeignImports: ImageQueues {
 
     fn release(
         importer: &mut Self::Importer,
+        gpu: &mut Self::Gpu,
         imports: &[Rc<Self::Import>],
     ) -> Result<Option<OwnedFd>, Self::ReleaseError>;
 
-    fn completion(importer: &Self::Importer) -> Result<Self::Completion, RendererError>;
+    fn completion(
+        importer: &Self::Importer,
+        gpu: &mut Self::Gpu,
+    ) -> Result<Self::Completion, RendererError>;
 
     fn completion_status(completion: &Self::Completion) -> Result<CompletionStatus, RendererError>;
 
-    fn poll(importer: &mut Self::Importer) -> Result<(), RendererError>;
+    fn poll(importer: &mut Self::Importer, gpu: &mut Self::Gpu) -> Result<(), RendererError>;
 
     fn copy_release_fence(importer: &Self::Importer, fence: &OwnedFd) -> std::io::Result<OwnedFd>;
 }

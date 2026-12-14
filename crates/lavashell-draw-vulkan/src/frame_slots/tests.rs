@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{FRAMES_IN_FLIGHT, FrameSlots, SetCounts};
+use crate::error::VulkanDrawError;
 use crate::pipelines::SetLayouts;
 use crate::steps::{DrawRun, ImageTexture, Shading};
-use crate::test_device::{DeviceTestFailure, open_test_device};
+use crate::test_device::{DeviceTestFailure, open_test_device_and_queue};
 use lavashell_draw::{
-    AtlasFormat, ExternalImageId, ImageHandle, PixelExtent, WorkingImage, WorkingPixel,
+    AtlasFormat, ExternalImageId, FrameId, ImageHandle, PixelExtent, TimingLabel, WorkingImage,
+    WorkingPixel,
 };
-use lavashell_draw_gpu::{AtlasPage, GeometryRun, ImageKey, ImageLevels};
+use lavashell_draw_gpu::{AtlasPage, GeometryRun, ImageKey, ImageLevels, TimedSpan};
 use lavashell_draw_shaders::{Brushing, ExternalBrushing, ShaderGroup};
 use lavashell_test_draw_gpu::steps::{
     backdrop, blended, composite, copy_of, fades, geometry, reading, reading_its_destination,
@@ -20,17 +22,17 @@ mod in_flight_frames;
 #[test]
 fn every_frame_draws_in_the_least_recently_used_slot_even_when_the_device_finished_every_earlier_frame()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let sets = SetLayouts::new(&device)?;
     let mut slots = FrameSlots::default();
     let mut staged = Vec::new();
     for _ in 0..2 * FRAMES_IN_FLIGHT {
-        slots.reclaim_finished()?;
-        let (commands, mut slot) = slots.take(&device, &sets)?;
+        slots.reclaim_finished(&mut queue)?;
+        let (commands, mut slot) = slots.take(&device, &mut queue, &sets)?;
         staged.push(slot.stage(&device, &[0; 4])?);
-        let submitted = commands.record()?.finish()?.submit()?;
+        let submitted = commands.record()?.finish()?.submit(&mut queue)?;
         slots.submitted(submitted, slot);
-        device.wait_idle()?;
+        queue.wait_until_idle()?;
     }
     let (first_round, second_round) = staged.split_at(FRAMES_IN_FLIGHT);
     for (index, buffer) in first_round.iter().enumerate() {
@@ -40,6 +42,50 @@ fn every_frame_draws_in_the_least_recently_used_slot_even_when_the_device_finish
     for (first, second) in first_round.iter().zip(second_round) {
         assert!(Arc::ptr_eq(first, second));
     }
+    Ok(())
+}
+
+#[test]
+fn reclaim_finished_removes_a_completed_slot_when_reading_its_timings_fails()
+-> Result<(), DeviceTestFailure> {
+    let (device, mut queue) = open_test_device_and_queue()?;
+    let Ok(clock) = device.timestamp_clock() else {
+        return Ok(());
+    };
+    let sets = SetLayouts::new(&device)?;
+    let mut slots = FrameSlots::default();
+    let label = TimingLabel::numbered(1);
+    let spans = [TimedSpan { label, steps: 0..1 }];
+
+    let (commands, mut slot) = slots.take(&device, &mut queue, &sets)?;
+    assert!(
+        slot.time(FrameId::numbered(1), &clock, &spans, false)?
+            .is_some()
+    );
+    let submitted = commands.record()?.finish()?.submit(&mut queue)?;
+    slots.submitted(submitted, slot);
+    queue.wait_until_idle()?;
+    assert!(slots.reclaim_finished(&mut queue).is_err());
+    assert!(slots.in_flight.is_empty());
+
+    let (commands, mut slot) = slots.take(&device, &mut queue, &sets)?;
+    let timer = slot
+        .time(FrameId::numbered(2), &clock, &spans, false)?
+        .ok_or(DeviceTestFailure::Missing("frame timer"))?;
+    let mut recording = commands.record()?;
+    recording.reset_timer(&timer.timer)?;
+    let submitted = recording.finish()?.submit(&mut queue)?;
+    slots.submitted(submitted, slot);
+    queue.wait_until_idle()?;
+    assert!(matches!(
+        slots.reclaim_finished(&mut queue),
+        Err(VulkanDrawError::UnstampedPass { label: unstamped }) if unstamped == label
+    ));
+    assert!(slots.in_flight.is_empty());
+    slots.reclaim_finished(&mut queue)?;
+    let (commands, slot) = slots.take(&device, &mut queue, &sets)?;
+    assert!(Arc::ptr_eq(commands.device(), &device));
+    assert_eq!(slot.frame, 2);
     Ok(())
 }
 

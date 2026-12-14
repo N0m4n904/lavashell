@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::{
-    Commands, Device, Error, ExportableImage, Image, ImageDescription, ImageState, LentRelease,
-    PendingReturn, QueueFamily, RecordableImage, RecordedImage, Recording, RenderTarget,
-    ResidentImage, Status, Submitted,
+    Commands, Device, DeviceQueue, Error, ExportableImage, Image, ImageDescription, ImageState,
+    LentRelease, PendingReturn, QueueFamily, RecordableImage, RecordedImage, Recording,
+    RenderTarget, ResidentImage, Status, Submitted,
 };
 use ash::vk;
 use std::sync::{Arc, Weak};
@@ -29,22 +29,26 @@ pub struct HeldImage {
 }
 
 impl ExportableImage {
-    pub fn release(self, mut recording: Recording) -> Result<PendingExternalRelease, Error> {
+    pub fn release(
+        self,
+        queue: &mut DeviceQueue,
+        mut recording: Recording,
+    ) -> Result<PendingExternalRelease, Error> {
         recording.transition(&self, RELEASED)?;
         Ok(PendingExternalRelease {
-            submitted: recording.finish()?.submit()?,
+            submitted: recording.finish()?.submit(queue)?,
             image: self,
         })
     }
 }
 
 impl PendingExternalRelease {
-    pub fn status(&self) -> Result<Status, Error> {
-        self.submitted.status()
+    pub fn status(&self, queue: &mut DeviceQueue) -> Result<Status, Error> {
+        self.submitted.status(queue)
     }
 
-    pub fn finish(self) -> Result<(ExternalRelease, Commands), Error> {
-        let commands = self.submitted.reclaim()?;
+    pub fn finish(self, queue: &mut DeviceQueue) -> Result<(ExternalRelease, Commands), Error> {
+        let commands = queue.wait_for(self.submitted)?;
         Ok((ExternalRelease { image: self.image }, commands))
     }
 }
@@ -93,27 +97,36 @@ impl HeldImage {
         &self.resident
     }
 
-    pub fn release(self, recording: Recording) -> Result<PendingReturn, (Box<Self>, Error)> {
-        match self.submit_release(recording) {
+    pub fn release(
+        self,
+        queue: &mut DeviceQueue,
+        recording: Recording,
+    ) -> Result<PendingReturn, (Box<Self>, Error)> {
+        match self.submit_release(queue, recording) {
             Ok(submitted) => Ok(PendingReturn::new(submitted, self.lent)),
             Err(error) => Err((Box::new(self), error)),
         }
     }
 
-    fn submit_release(&self, mut recording: Recording) -> Result<Submitted, Error> {
+    fn submit_release(
+        &self,
+        queue: &mut DeviceQueue,
+        mut recording: Recording,
+    ) -> Result<Submitted, Error> {
         self.leave_released(&mut recording)?;
-        recording.finish()?.submit()
+        recording.finish()?.submit(queue)
     }
 
     pub fn submit_as_render_target(
         self,
+        queue: &mut DeviceQueue,
         mut recording: Recording,
         color_space: vk::ColorSpaceKHR,
     ) -> Result<(Submitted, RenderTarget), Error> {
         self.leave_released(&mut recording)?;
         let recorded = recording.finish()?;
         let image = self.resident.image();
-        recorded.submit_as_new_render_target(image, RELEASED, color_space, Some(self.lent))
+        recorded.submit_as_new_render_target(queue, image, RELEASED, color_space, Some(self.lent))
     }
 
     fn leave_released(&self, recording: &mut Recording) -> Result<(), Error> {

@@ -13,9 +13,9 @@ use lavashell_enum_values::FlagSet;
 use lavashell_error_chain::message_chain;
 use lavashell_renderer::{Sampling, StreamRejection};
 use lavashell_vulkan::{
-    BoundExternalImage, Commands, DMA_BUF_EXTENSIONS, Device, DeviceFeature, ExtensionSet,
-    ExternalSampler, ExternalSampling, ForeignMemory, Image, ImageView, ImportableForeign,
-    Recorded, ResidentImage,
+    BoundExternalImage, Commands, DMA_BUF_EXTENSIONS, Device, DeviceFeature, DeviceQueue,
+    ExtensionSet, ExternalSampler, ExternalSampling, ForeignMemory, Image, ImageView,
+    ImportableForeign, ResidentImage,
 };
 use std::cell::RefCell;
 use std::collections::BTreeMap;
@@ -74,19 +74,11 @@ impl ForeignImport {
 
 impl Drop for ForeignImport {
     fn drop(&mut self) {
-        if let Err(unpolled) = self.retired.defer(Arc::clone(self.resident.image())) {
-            drop_after_idle(vec![unpolled]);
+        if let Err(image) = self.retired.defer(Arc::clone(self.resident.image())) {
+            let device = Arc::clone(image.device());
+            device.retire_after_submitted(Box::new(image));
         }
     }
-}
-
-fn drop_after_idle(images: Vec<Arc<Image>>) {
-    if let Some(image) = images.first()
-        && let Err(error) = image.device().wait_idle()
-    {
-        log::error!("foreign imports are dropped without finishing their GPU work: {error}");
-    }
-    drop(images);
 }
 
 struct InFlight {
@@ -95,9 +87,9 @@ struct InFlight {
 }
 
 impl InFlight {
-    fn finish(self, idle: &mut Vec<Commands>) {
+    fn finish(self, queue: &mut DeviceQueue, idle: &mut Vec<Commands>) {
         drop(self.images);
-        match self.completion.reclaim() {
+        match self.completion.reclaim(queue) {
             Ok(Some(commands)) => idle.push(commands),
             Ok(None) => {}
             Err(failure) => log::warn!(
@@ -115,12 +107,6 @@ pub struct ForeignImporter {
     in_flight: Vec<InFlight>,
     idle_commands: Vec<Commands>,
     retired: ReleaseQueue<Arc<Image>>,
-}
-
-impl Drop for ForeignImporter {
-    fn drop(&mut self) {
-        drop_after_idle(self.retired.take_deferred());
-    }
 }
 
 impl VulkanRenderer {
@@ -238,6 +224,7 @@ impl ForeignImporter {
 
     pub fn release<'a>(
         &mut self,
+        queue: &mut DeviceQueue,
         imports: impl IntoIterator<Item = &'a ForeignImport>,
     ) -> Result<Option<OwnedFd>, Error> {
         let commands = match self.idle_commands.pop() {
@@ -250,7 +237,7 @@ impl ForeignImporter {
             (recording.hand_back_to_foreign(&import.resident)).map_err(Error::HandBackForeign)?;
         }
         let (submitted, fence) = (recording.finish())
-            .and_then(Recorded::submit_signaling_sync_fd)
+            .and_then(|recorded| recorded.submit_signaling_sync_fd(queue))
             .map_err(Error::SignalRelease)?;
         self.in_flight.push(InFlight {
             completion: Completion::of_commands(submitted),
@@ -259,20 +246,22 @@ impl ForeignImporter {
         Ok(fence)
     }
 
-    pub fn completion(&self) -> Result<Completion, Error> {
-        Completion::after_submitted(&self.device)
+    pub fn completion(&self, queue: &mut DeviceQueue) -> Result<Completion, Error> {
+        Completion::after_submitted(queue)
     }
 
-    pub fn poll(&mut self) -> Result<(), Error> {
+    pub fn poll(&mut self, queue: &mut DeviceQueue) -> Result<(), Error> {
+        queue.poll_retired();
         let idle = &mut self.idle_commands;
         finish_completed(
             &mut self.in_flight,
+            queue,
             |in_flight| &in_flight.completion,
-            |in_flight| in_flight.finish(idle),
+            |in_flight, queue| in_flight.finish(queue, idle),
         )?;
         let retired = self.retired.take_deferred();
         if !retired.is_empty() {
-            let completion = Completion::after_submitted(&self.device)?;
+            let completion = Completion::after_submitted(queue)?;
             self.in_flight.push(InFlight {
                 completion,
                 images: retired,

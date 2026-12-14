@@ -13,7 +13,7 @@ pub(super) struct StoredPipelineCache {
 
 pub(super) struct PersistedPipelineCache {
     cache: Arc<PipelineCache>,
-    writer: CacheWriter,
+    writer: Option<CacheWriter>,
     pipelines_at_last_attempt: u64,
 }
 
@@ -59,7 +59,7 @@ impl StoredPipelineCache {
         match CacheWriter::start(self.slot, self.bytes, warn_of_failed_write) {
             Ok(writer) => Some(PersistedPipelineCache {
                 cache,
-                writer,
+                writer: Some(writer),
                 pipelines_at_last_attempt: 0,
             }),
             Err(failure) => {
@@ -86,30 +86,32 @@ fn warn_of_failed_write(failure: CacheError) {
 }
 
 fn read_cache_bytes(cache: &PipelineCache) -> Option<Vec<u8>> {
-    if cache.device().is_lost() {
-        return None;
-    }
     (cache.bytes())
         .inspect_err(|failure| {
-            log::warn!(
-                "the renderer cannot read its pipeline cache back from the GPU, so the app builds \
-                 its GPU pipelines anew at the next start; the cause: {}. {}",
-                message_chain(failure),
-                failure.next_step()
-            );
+            if !failure.is_device_lost() {
+                log::warn!(
+                    "the renderer cannot read its pipeline cache back from the GPU, so the app \
+                     builds its GPU pipelines anew at the next start; the cause: {}. {}",
+                    message_chain(failure),
+                    failure.next_step()
+                );
+            }
         })
         .ok()
 }
 
 impl PersistedPipelineCache {
-    pub(super) fn flush(&mut self) {
+    pub(super) fn flush(&mut self, device_lost: bool) {
+        let Some(writer) = &self.writer else {
+            return;
+        };
         let built = self.cache.pipelines_built();
-        if built == self.pipelines_at_last_attempt || self.cache.device().is_lost() {
+        if built == self.pipelines_at_last_attempt || device_lost {
             return;
         }
         self.pipelines_at_last_attempt = built;
         let cache = Arc::clone(&self.cache);
-        if let Err(stopped) = self.writer.replace_from(move || read_cache_bytes(&cache)) {
+        if let Err(stopped) = writer.replace_from(move || read_cache_bytes(&cache)) {
             log::warn!(
                 "the renderer cannot hand its pipeline cache to be written, so the app builds its \
                  GPU pipelines anew at the next start; the cause: {}. {}",
@@ -118,19 +120,35 @@ impl PersistedPipelineCache {
             );
         }
     }
+
+    pub(super) fn finish(mut self, device_lost: bool) {
+        let Some(mut writer) = self.writer.take() else {
+            return;
+        };
+        let built = self.cache.pipelines_built();
+        let stopped = if built > 0 && !device_lost {
+            let cache = Arc::clone(&self.cache);
+            writer.replace_from_and_stop(move || read_cache_bytes(&cache))
+        } else {
+            writer.stop()
+        };
+        if let Err(failure) = stopped {
+            log::warn!(
+                "the thread that writes the pipeline cache failed, so the app may build its GPU \
+                 pipelines anew at the next start; the cause: {}. {}",
+                message_chain(&failure),
+                NextStep::ReportTheFailure
+            );
+        }
+    }
 }
 
 impl Drop for PersistedPipelineCache {
     fn drop(&mut self) {
-        let built = self.cache.pipelines_built();
-        let stopped = if built > 0 && !self.cache.device().is_lost() {
-            let cache = Arc::clone(&self.cache);
-            self.writer
-                .replace_from_and_stop(move || read_cache_bytes(&cache))
-        } else {
-            self.writer.stop()
+        let Some(mut writer) = self.writer.take() else {
+            return;
         };
-        if let Err(failure) = stopped {
+        if let Err(failure) = writer.stop() {
             log::warn!(
                 "the thread that writes the pipeline cache failed, so the app may build its GPU \
                  pipelines anew at the next start; the cause: {}. {}",

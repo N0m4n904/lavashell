@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device};
+use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
 use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
@@ -135,12 +135,13 @@ fn a_50_card_frame_takes_one_geometry_and_one_encode_pass_and_uploads_its_instan
     let mut session = FrameSession::default();
     let mut planner = FramePlanner::default();
     let mut plan = ExecutionPlan::empty(extent);
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
     let mut backend =
         VulkanDrawBackend::with_stores(&cache, &ProgramLayer::default(), BackendStores::default())?;
     let mut target = create_render_target(
         &device,
+        &mut queue,
         vk::Extent2D {
             width: extent.width(),
             height: extent.height(),
@@ -151,7 +152,7 @@ fn a_50_card_frame_takes_one_geometry_and_one_encode_pass_and_uploads_its_instan
         let started = ThreadCpuStamp::now()?;
         plan_50_card_frame(label, extent, &mut session, &mut planner, &mut plan)?;
         let plan_time = started.until(ThreadCpuStamp::now()?);
-        let completed = backend.execute_plan(&mut target, &plan)?;
+        let completed = backend.execute_plan(&mut target.on(&mut queue), &plan)?;
         let gpu_times = (completed.timings?.finished.iter())
             .flat_map(|finished| &finished.passes)
             .map(|pass| pass.elapsed)

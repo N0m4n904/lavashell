@@ -2,7 +2,7 @@
 use crate::frame_path::frame_pipelines;
 use crate::pipelines::{PipelineKey, TargetFormat};
 use crate::steps::Step;
-use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device};
+use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
 use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
@@ -23,7 +23,7 @@ const SIDE: u32 = 64;
 #[test]
 fn a_fade_inside_a_discarded_scope_reads_through_to_the_scratch_target_the_scope_drew_on()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let mut backend = VulkanDrawBackend::with_stores(
         &PipelineCache::new(&device, None)?,
         &ProgramLayer::default(),
@@ -31,6 +31,7 @@ fn a_fade_inside_a_discarded_scope_reads_through_to_the_scratch_target_the_scope
     )?;
     let mut target = create_render_target(
         &device,
+        &mut queue,
         vk::Extent2D {
             width: SIDE,
             height: SIDE,
@@ -60,7 +61,7 @@ fn a_fade_inside_a_discarded_scope_reads_through_to_the_scratch_target_the_scope
         });
     });
     let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
-    let _completed = backend.execute_plan(&mut target, &plan)?;
+    let _completed = backend.execute_plan(&mut target.on(&mut queue), &plan)?;
 
     let steps = &backend.resources.frame.steps;
     let (backdrop_at, group_target, fades) = (steps.iter().enumerate())

@@ -6,7 +6,7 @@ use crate::drawn_pipelines::{
     DrawnPipelinesDefect, DrawnPipelinesStore, PersistablePipelineKey, decode_manifest,
 };
 use crate::pipelines::{PipelineKey, TargetFormat};
-use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device};
+use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
 use crate::{BackendStores, VulkanDrawBackend};
 use lavashell_draw::{BlendMode, ProgramLayer};
 use lavashell_draw_shaders::{BlendRoute, Brushing, MenuGroup, Partition};
@@ -47,7 +47,7 @@ fn backend_with_manifest(
 #[test]
 fn observed_pipelines_skip_frame_one_duplicates_and_prebuild_post_frame_one_keys()
 -> Result<(), ObservedPrebuildTestError> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let key = DeviceRecordKey::of(&device.physical_device().properties());
     let first_cache = PipelineCache::new(&device, None)?;
     let recorded = RecordedDrawnPipelines::default();
@@ -58,8 +58,8 @@ fn observed_pipelines_skip_frame_one_duplicates_and_prebuild_post_frame_one_keys
     let rects_key = shape_key(MenuGroup::Rects.group(), TargetFormat::Rgba16F);
     let clipped_key = shape_key(MenuGroup::Clipped.group(), TargetFormat::Rgba16F);
 
-    let first_rect_pixels = working(&mut first_backend, &rect_plan)?;
-    let first_clipped_pixels = working(&mut first_backend, &clipped_plan)?;
+    let first_rect_pixels = working(&mut first_backend, &mut queue, &rect_plan)?;
+    let first_clipped_pixels = working(&mut first_backend, &mut queue, &clipped_plan)?;
     let published = recorded.take().ok_or(DeviceTestFailure::Missing(
         "published drawn pipelines manifest",
     ))?;
@@ -70,9 +70,12 @@ fn observed_pipelines_skip_frame_one_duplicates_and_prebuild_post_frame_one_keys
     assert!(expected_keys.contains(&rects_key));
     assert!(expected_keys.contains(&clipped_key));
 
-    assert_eq!(working(&mut first_backend, &rect_plan)?, first_rect_pixels);
     assert_eq!(
-        working(&mut first_backend, &clipped_plan)?,
+        working(&mut first_backend, &mut queue, &rect_plan)?,
+        first_rect_pixels
+    );
+    assert_eq!(
+        working(&mut first_backend, &mut queue, &clipped_plan)?,
         first_clipped_pixels
     );
     assert_eq!(recorded.take(), None);
@@ -94,8 +97,8 @@ fn observed_pipelines_skip_frame_one_duplicates_and_prebuild_post_frame_one_keys
             .is_some_and(|compiler| !compiler.has_in_flight())
     );
 
-    let mut target = create_render_target(&device, SIDE_EXTENT)?;
-    awaited(&mut second_backend, &mut target, &rect_plan)?;
+    let mut target = create_render_target(&device, &mut queue, SIDE_EXTENT)?;
+    awaited(&mut second_backend, &mut queue, &mut target, &rect_plan)?;
     assert!(second_backend.resources.pipelines.is_built(rects_key));
     assert!(!second_backend.resources.pipelines.is_built(clipped_key));
     assert!(
@@ -111,7 +114,7 @@ fn observed_pipelines_skip_frame_one_duplicates_and_prebuild_post_frame_one_keys
     let built_after_frame_one = second_cache.pipelines_built();
 
     drive_until_compiled(&mut second_backend, &[clipped_key], |backend| {
-        awaited(backend, &mut target, &rect_plan)
+        awaited(backend, &mut queue, &mut target, &rect_plan)
     })?;
     second_backend.retire_surface(target.key());
 
@@ -130,7 +133,7 @@ fn observed_pipelines_skip_frame_one_duplicates_and_prebuild_post_frame_one_keys
     assert_eq!(second_recorded.take(), None);
 
     let built_before_clipped = second_cache.pipelines_built();
-    let second_clipped_pixels = working(&mut second_backend, &clipped_plan)?;
+    let second_clipped_pixels = working(&mut second_backend, &mut queue, &clipped_plan)?;
     assert_eq!(second_clipped_pixels, first_clipped_pixels);
     assert_eq!(second_cache.pipelines_built(), built_before_clipped);
     assert_eq!(second_recorded.take(), None);
@@ -140,7 +143,7 @@ fn observed_pipelines_skip_frame_one_duplicates_and_prebuild_post_frame_one_keys
 #[test]
 fn corrupt_stored_manifest_is_ignored_at_startup_and_replaced_once_a_frame_draws()
 -> Result<(), ObservedPrebuildTestError> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let key = DeviceRecordKey::of(&device.physical_device().properties());
     let recorded = RecordedDrawnPipelines::default();
     let cache = PipelineCache::new(&device, None)?;
@@ -155,8 +158,8 @@ fn corrupt_stored_manifest_is_ignored_at_startup_and_replaced_once_a_frame_draws
     );
 
     let plan = clipped_scene()?;
-    let first_pixels = working(&mut backend, &plan)?;
-    let second_pixels = working(&mut backend, &plan)?;
+    let first_pixels = working(&mut backend, &mut queue, &plan)?;
+    let second_pixels = working(&mut backend, &mut queue, &plan)?;
     assert_eq!(first_pixels, second_pixels);
     let published = recorded
         .take()
@@ -169,7 +172,7 @@ fn corrupt_stored_manifest_is_ignored_at_startup_and_replaced_once_a_frame_draws
 #[test]
 fn adopted_unrendered_pipelines_are_not_recorded_and_partition_changes_prune_stale_keys()
 -> Result<(), ObservedPrebuildTestError> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let key = DeviceRecordKey::of(&device.physical_device().properties());
     let cache = PipelineCache::new(&device, None)?;
     let recorded = RecordedDrawnPipelines::default();
@@ -184,17 +187,18 @@ fn adopted_unrendered_pipelines_are_not_recorded_and_partition_changes_prune_sta
     );
     let mut helper_pipelines = backend.resources.pipelines.sharing_shapes(&cache);
     helper_pipelines.prepare([unrendered_key])?;
+    let adopted = Arc::clone(helper_pipelines.pipeline(unrendered_key)?);
     backend
         .resources
         .pipelines
-        .adopt(helper_pipelines.built([unrendered_key]));
+        .adopt(vec![(unrendered_key, adopted)]);
     backend
         .resources
         .routing
         .start_frame(&mut backend.resources.pipelines);
     assert_eq!(recorded.take(), None);
 
-    drawn(&mut backend, &rect_scene()?)?;
+    drawn(&mut backend, &mut queue, &rect_scene()?)?;
     let published = recorded
         .take()
         .ok_or(DeviceTestFailure::Missing("manifest after drawing rect"))?;
@@ -215,7 +219,7 @@ fn adopted_unrendered_pipelines_are_not_recorded_and_partition_changes_prune_sta
     );
 
     backend.route_by(Arc::new(Partition::full()));
-    drawn(&mut backend, &rect_scene()?)?;
+    drawn(&mut backend, &mut queue, &rect_scene()?)?;
     let pruned = recorded.take().ok_or(DeviceTestFailure::Missing(
         "manifest after switching to full partition",
     ))?;

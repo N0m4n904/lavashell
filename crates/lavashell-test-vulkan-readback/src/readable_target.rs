@@ -4,8 +4,8 @@ use crate::readable_image::{DroppedOnReturn, RELEASED, ReadableImage, ReadableIm
 use ash::vk;
 use lavashell_ids::SurfaceKey;
 use lavashell_vulkan::{
-    ColorFormat, Commands, Device, Error, ExternalRelease, ImageState, LentRelease, QueueFamily,
-    Recorded, Recording, RenderTarget, RenderTargetError,
+    ColorFormat, Commands, Device, DeviceQueue, Error, ExternalRelease, ImageState, LentRelease,
+    QueueFamily, Recorded, Recording, RenderTarget, RenderTargetError,
 };
 use std::sync::Arc;
 
@@ -41,12 +41,14 @@ pub struct ReadableTarget {
 impl ReadableTarget {
     pub(crate) fn new(
         reader: &Arc<Device>,
+        reader_queue: &mut DeviceQueue,
         consumer: &Arc<Device>,
+        consumer_queue: &mut DeviceQueue,
         request: &ReadableImageRequest,
         color_space: vk::ColorSpaceKHR,
         rest: TargetRest,
     ) -> Result<Self, ReadbackError> {
-        let (image, release) = ReadableImage::new(reader, consumer, request)?;
+        let (image, release) = ReadableImage::new(reader, reader_queue, consumer, request)?;
         let mut recording = Commands::new(consumer)
             .and_then(Commands::record)
             .map_err(ReadbackError::Fill)?;
@@ -56,16 +58,23 @@ impl ReadableTarget {
                 let held = (recording.acquire(image.imported(), lent, vk::ImageLayout::GENERAL))
                     .map_err(ReadbackError::Fill)?;
                 image.record_contents(&mut recording, &held, &request.contents)?;
-                let (created, target) = (held.submit_as_render_target(recording, color_space))
+                let (created, target) =
+                    (held.submit_as_render_target(consumer_queue, recording, color_space))
+                        .map_err(ReadbackError::Fill)?;
+                let _idle_commands: Commands = consumer_queue
+                    .wait_for(created)
                     .map_err(ReadbackError::Fill)?;
-                let _idle_commands: Commands = created.reclaim().map_err(ReadbackError::Fill)?;
                 (target, TargetSync::Held)
             }
             TargetRest::Kept(layout) => {
                 let resting = ImageState::new(layout, QueueFamily::Device);
                 let target = filled(&image, recording, request, resting)?
-                    .submit_as_render_target(image.image(), layout, color_space)
-                    .and_then(|(created, target)| created.reclaim().map(|_idle_commands| target))
+                    .submit_as_render_target(consumer_queue, image.image(), layout, color_space)
+                    .and_then(|(created, target)| {
+                        consumer_queue
+                            .wait_for(created)
+                            .map(|_idle_commands| target)
+                    })
                     .map_err(ReadbackError::Fill)?;
                 let sync = TargetSync::Kept {
                     resting,
@@ -75,8 +84,10 @@ impl ReadableTarget {
             }
             TargetRest::Hosted(exit) => {
                 let target = filled(&image, recording, request, HOSTED_ENTRY)?
-                    .submit_as_host_image(image.image(), exit)
-                    .and_then(|(cleared, host)| cleared.reclaim().map(|_idle_commands| host))
+                    .submit_as_host_image(consumer_queue, image.image(), exit)
+                    .and_then(|(cleared, host)| {
+                        consumer_queue.wait_for(cleared).map(|_idle_commands| host)
+                    })
                     .and_then(|host| RenderTarget::hosted(SurfaceKey::unique(), host, color_space))
                     .map_err(ReadbackError::Fill)?;
                 let sync = TargetSync::Hosted {

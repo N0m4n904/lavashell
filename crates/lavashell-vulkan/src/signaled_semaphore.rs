@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use crate::device_queue::retirement::RetirementWork;
 use crate::sync::Fence;
-use crate::{Device, Error, Semaphore, Submission};
+use crate::{Device, DeviceQueue, Error, Semaphore, Submission};
 use ash::vk;
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
@@ -44,43 +45,28 @@ impl Drop for SignaledSemaphore {
         // reason given in `into_waited`. `ManuallyDrop::take` requires that the field is not used again: it runs once,
         // here in `drop`, and nothing reads `self.semaphore` after it.
         let semaphore = unsafe { ManuallyDrop::take(&mut self.semaphore) };
-        if semaphore.device().is_lost() {
-            return;
-        }
-        if let Err(error) = wait_unused_signal(semaphore)
-            && !error.is_device_lost()
-        {
-            log::error!("a semaphore is released with a signal that nothing waited on: {error}");
-        }
+        let device = Arc::clone(semaphore.device());
+        device.retire(RetirementWork::ConsumeSemaphore {
+            semaphore,
+            on_complete: None,
+            payload: Box::new(()),
+        });
     }
 }
 
-fn wait_unused_signal(semaphore: Arc<Semaphore>) -> Result<(), Error> {
-    let device = Arc::clone(semaphore.device());
-    let fence = Fence::new(&device)?;
-    let waits = [semaphore.handle()];
-    let stages = [vk::PipelineStageFlags::ALL_COMMANDS];
-    let info = vk::SubmitInfo::default()
-        .wait_semaphores(&waits)
-        .wait_dst_stage_mask(&stages);
-    // SAFETY: The semaphore comes from a `SignaledSemaphore`, so it has a pending signal and nothing else waits on it.
-    // The batch signals nothing. The submission below holds the semaphore until its fence signals.
-    unsafe { device.submit(&info, &fence) }?;
-    Submission::new(fence).holding(semaphore).wait()
-}
-
-impl Device {
-    pub fn signal_semaphore(self: &Arc<Self>) -> Result<SignaledSemaphore, Error> {
-        let semaphore = Semaphore::new(self)?;
-        let fence = Fence::new(self)?;
+impl DeviceQueue {
+    pub fn signal_semaphore(&mut self) -> Result<SignaledSemaphore, Error> {
+        let semaphore = Semaphore::new(self.device())?;
+        let fence = Fence::new(self.device())?;
         let signals = [semaphore.handle()];
         let info = vk::SubmitInfo::default().signal_semaphores(&signals);
-        // SAFETY: The batch waits on nothing. The semaphore it signals was created just above, so it is unsignaled and
-        // has no pending operation. The submission below holds the semaphore until its fence signals.
+        // SAFETY: The batch has no command buffers and waits on nothing. The semaphore it signals
+        // was created just above, so it is unsignaled and has no pending operation. The submission
+        // below holds the semaphore until its fence signals.
         unsafe { self.submit(&info, &fence) }?;
-        Submission::new(fence)
-            .holding(Arc::clone(&semaphore))
-            .wait()?;
+        let submission = Submission::new(fence).holding(Arc::clone(&semaphore));
+        self.wait_for_submission(&submission)?;
+        submission.drop_completed();
         // SAFETY: The batch above signaled the semaphore and completed. Only this function has the semaphore, so nothing
         // waits on that signal.
         Ok(unsafe { SignaledSemaphore::assume(semaphore) })

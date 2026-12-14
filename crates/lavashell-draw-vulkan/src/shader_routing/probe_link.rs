@@ -1,18 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::CalibrationState;
-use crate::VulkanDrawBackend;
 use crate::pipelines::Pipelines;
 use crate::shader_calibration::{ProbeReply, ProbeRequest, ProbeWorker};
 use lavashell_actor::{Handle, Receiver, Sender, mailbox, spawn_background};
-use lavashell_draw::DrawError;
 use lavashell_error_chain::message_chain;
-use lavashell_vulkan::CopiedPipelineCache;
+use lavashell_vulkan::PipelineCacheMerge;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(super) struct ProbeLink {
     pub(super) cancelled: Arc<AtomicBool>,
-    pub(super) built_pipelines: CopiedPipelineCache,
     pub(super) requests: Option<Sender<ProbeRequest>>,
     pub(super) replies: Receiver<ProbeReply>,
     pub(super) handle: Option<Handle<ProbeWorker>>,
@@ -22,28 +19,33 @@ impl ProbeLink {
     pub(super) fn start(pipelines: &Pipelines) -> Option<Self> {
         let (requests, inbox) = mailbox();
         let (replies_to, replies) = mailbox();
-        let built_pipelines = match pipelines.cache().copied() {
-            Ok(copied) => copied,
+        let cache_bytes = match pipelines.cache().bytes() {
+            Ok(bytes) => bytes,
             Err(failure) => {
-                log::warn!(
-                    "the draw backend keeps its current shader groups, since the pipeline cache \
-                     for calibrating its shader groups cannot be created; the cause: {}",
-                    message_chain(&failure)
-                );
+                if !failure.is_device_lost() {
+                    log::warn!(
+                        "the draw backend keeps its current shader groups, since the pipeline \
+                         cache for calibrating its shader groups cannot be read; the cause: {}",
+                        message_chain(&failure)
+                    );
+                }
                 return None;
             }
         };
-        let shared = pipelines.sharing_shapes(built_pipelines.cache());
+        let device = Arc::clone(pipelines.device());
         let cancelled = Arc::new(AtomicBool::new(false));
         let worker_cancelled = Arc::clone(&cancelled);
         let started = spawn_background("lavashell-shader-probes", inbox, move || {
-            let backend = VulkanDrawBackend::probing(shared).map_err(DrawError::from)?;
-            Ok(ProbeWorker::start(backend, replies_to, worker_cancelled))
+            Ok(ProbeWorker::start(
+                device,
+                cache_bytes,
+                replies_to,
+                worker_cancelled,
+            ))
         });
         match started {
             Ok(handle) => Some(Self {
                 cancelled,
-                built_pipelines,
                 requests: Some(requests),
                 replies,
                 handle: Some(handle),
@@ -74,19 +76,6 @@ impl ProbeLink {
         }
     }
 
-    pub(super) fn keep_built_pipelines(&mut self) {
-        if self.built_pipelines.cache().device().is_lost() {
-            return;
-        }
-        if let Err(failure) = self.built_pipelines.merge_into_original() {
-            log::warn!(
-                "the draw backend does not keep the pipelines built for its shader groups in its \
-                 pipeline cache; the cause: {}",
-                message_chain(&failure)
-            );
-        }
-    }
-
     pub(super) fn stop(mut self) {
         self.join();
     }
@@ -103,6 +92,32 @@ impl ProbeLink {
                 message_chain(&failure)
             );
         }
+    }
+}
+
+pub(super) fn merge_probe_cache(
+    pipelines: &Pipelines,
+    pipeline_bytes: &[u8],
+    built_pipelines: u64,
+) {
+    match pipelines
+        .cache()
+        .merge_bytes(pipeline_bytes, built_pipelines)
+    {
+        Ok(PipelineCacheMerge::IncompatibleDevice) => {
+            log::warn!(
+                "the draw backend skipped merging shader calibration pipelines because their \
+                 cache header did not match the rendering device"
+            );
+        }
+        Err(failure) if !failure.is_device_lost() => {
+            log::warn!(
+                "the draw backend does not keep the pipelines built for its shader groups in its \
+                 pipeline cache; the cause: {}",
+                message_chain(&failure)
+            );
+        }
+        Ok(PipelineCacheMerge::Merged | PipelineCacheMerge::NothingBuilt) | Err(_) => {}
     }
 }
 

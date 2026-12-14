@@ -586,21 +586,21 @@ fn vulkan_keeps_the_pixels_of_a_full_frame_outside_the_damage_of_the_next_and_re
     draft.set_damage(rect(3.0, 3.0, 13.0, 13.0)?);
     draft.draw(|leaf| leaf.fill_rounded_rect(card, solid(240, 40, 40, 128)));
     let drawn = planner.plan(draft.finish_borrowed())?;
-    let vulkan = with_test_device(
-        |TestDevice {
-             device,
-             backend,
-             reader,
-             ..
-         }| {
-            let mut held = HeldTarget::new(device, reader, extent, WORKING_OUTPUT, [0.0; 4])?;
-            let _filled_frame = held.draw(|target| backend.execute_plan(target, &filled))??;
-            let _damaged_frame = held.draw(|target| backend.execute_plan(target, &drawn))??;
-            let working = held.working();
-            held.retire(backend);
-            working
-        },
-    )?;
+    let vulkan = with_test_device(|test_device| {
+        let TestDevice {
+            device,
+            queue,
+            backend,
+            reader,
+            ..
+        } = test_device;
+        let mut held = HeldTarget::new(device, queue, reader, extent, WORKING_OUTPUT, [0.0; 4])?;
+        let _filled_frame = held.draw(|t| backend.execute_plan(&mut t.on(queue), &filled))??;
+        let _damaged_frame = held.draw(|t| backend.execute_plan(&mut t.on(queue), &drawn))??;
+        let working = held.working(queue);
+        held.retire(backend);
+        working
+    })?;
     let mut reference = ReferenceBackend::new(ReferencePrecision::WorkingRgba16F);
     let mut host = HostTarget::new(extent, OutputColorSpace::WorkingRgba16F);
     let _filled_frame = reference.execute_plan(&mut host, &filled)?;

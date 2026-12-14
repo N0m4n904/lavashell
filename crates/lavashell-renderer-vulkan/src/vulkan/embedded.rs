@@ -6,11 +6,10 @@ use ash::vk;
 use lavashell_draw::{CompletedFrame, ExecutionPlan, select_backend};
 use lavashell_ids::SurfaceKey;
 use lavashell_store::Store;
-use lavashell_vulkan::{Device, HostImage, ImageFormat, OfferedDevice, RenderTarget};
+use lavashell_vulkan::{Device, DeviceQueue, HostImage, ImageFormat, OfferedDevice, RenderTarget};
 use std::sync::Arc;
 
 pub struct EmbeddedVulkanRenderer {
-    device: Arc<Device>,
     backend: Box<PresentingBackend>,
     surface: Option<HostSurface>,
     pub device_name: String,
@@ -35,7 +34,6 @@ impl EmbeddedVulkanRenderer {
         let selected = select_backend::<PresentingBackend>(registered, &offered)
             .map_err(Error::SelectEmbeddedBackend)?;
         Ok(Self {
-            device: Arc::clone(device),
             backend: selected.value,
             surface: None,
             device_name,
@@ -44,15 +42,17 @@ impl EmbeddedVulkanRenderer {
 
     pub fn draw(
         &mut self,
+        queue: &mut DeviceQueue,
         image: HostImage,
         color_space: vk::ColorSpaceKHR,
         plan: &ExecutionPlan,
     ) -> Result<CompletedFrame, Error> {
+        queue.poll_retired();
         let key = self.surface_of(&image);
         let mut target =
             RenderTarget::hosted(key, image, color_space).map_err(Error::EmbeddedTarget)?;
         (self.backend)
-            .execute_plan(&mut target, plan)
+            .execute_plan(&mut target.on(queue), plan)
             .map_err(Error::DrawEmbedded)
     }
 
@@ -75,19 +75,6 @@ impl EmbeddedVulkanRenderer {
             format,
         });
         surface.key.clone()
-    }
-}
-
-impl Drop for EmbeddedVulkanRenderer {
-    fn drop(&mut self) {
-        if let Err(error) = (self.device)
-            .signal()
-            .and_then(|submission| submission.wait())
-        {
-            log::error!(
-                "the embedded renderer cannot wait for its work on the host queue: {error}"
-            );
-        }
     }
 }
 

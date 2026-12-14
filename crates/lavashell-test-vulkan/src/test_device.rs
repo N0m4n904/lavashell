@@ -3,7 +3,7 @@ use crate::debug_messenger::{DebugMessenger, DebugMessengerError};
 use ash::vk;
 use lavashell_test_ash::SoleDeviceError;
 use lavashell_vulkan::{
-    Device, DeviceRequest, Error, Features, Instance, InstanceRequest, PhysicalDevice,
+    Device, DeviceQueue, DeviceRequest, Error, Features, Instance, InstanceRequest, PhysicalDevice,
 };
 use std::sync::Arc;
 
@@ -32,14 +32,14 @@ pub fn sole_graphics_device(
 
 pub fn open_test_device(
     features: Features,
-) -> Result<(Arc<Device>, DebugMessenger), TestDeviceError> {
+) -> Result<(Arc<Device>, DeviceQueue, DebugMessenger), TestDeviceError> {
     let instance = Instance::create(&InstanceRequest {
         api_version: vk::API_VERSION_1_2,
         extensions: &[ash::ext::debug_utils::NAME],
     })?;
     let messenger = DebugMessenger::new(&instance)?;
     let (physical, queue_family) = sole_graphics_device(&instance)?;
-    let device = Device::create(
+    let (device, queue) = Device::create(
         physical,
         &DeviceRequest {
             queue_family,
@@ -51,5 +51,5 @@ pub fn open_test_device(
             features,
         },
     )?;
-    Ok((device, messenger))
+    Ok((device, queue, messenger))
 }

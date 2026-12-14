@@ -4,20 +4,20 @@ use super::*;
 #[test]
 fn every_menu_partition_draws_the_working_pixels_the_full_group_draws()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
     let mut backend =
         VulkanDrawBackend::probing(Pipelines::new(&cache, &ProgramLayer::default())?)?;
     let plan = every_class_scene()?;
     let mut reader = Reader::new(&device)?;
-    let mut target = readable_working_target(&device, &mut reader)?;
+    let mut target = readable_working_target(&device, &mut queue, &mut reader)?;
     backend.route_by(Arc::new(Partition::full()));
-    let full = read_working(&mut backend, &mut reader, &mut target, &plan);
+    let full = read_working(&mut backend, &mut queue, &mut reader, &mut target, &plan);
     let checked = full.and_then(|full| {
         let smallest_serving = |_menu, _needs| Some(0);
         for members in MenuGroups::partitions() {
             backend.route_by(Arc::new(Partition::of(members, smallest_serving)));
-            let drawn = read_working(&mut backend, &mut reader, &mut target, &plan)?;
+            let drawn = read_working(&mut backend, &mut queue, &mut reader, &mut target, &plan)?;
             assert!(drawn == full, "{members:?}");
         }
         Ok(())
@@ -29,7 +29,7 @@ fn every_menu_partition_draws_the_working_pixels_the_full_group_draws()
 #[test]
 fn axis_rrect_band_and_cutout_draw_identical_working_pixels_under_full_and_specialized_partitions()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let cache = PipelineCache::new(&device, None)?;
     let mut backend =
         VulkanDrawBackend::probing(Pipelines::new(&cache, &ProgramLayer::default())?)?;
@@ -69,12 +69,12 @@ fn axis_rrect_band_and_cutout_draw_identical_working_pixels_under_full_and_speci
     });
     let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
     let mut reader = Reader::new(&device)?;
-    let mut target = readable_working_target(&device, &mut reader)?;
+    let mut target = readable_working_target(&device, &mut queue, &mut reader)?;
     backend.route_by(Arc::new(Partition::full()));
-    let full = read_working(&mut backend, &mut reader, &mut target, &plan);
+    let full = read_working(&mut backend, &mut queue, &mut reader, &mut target, &plan);
     let checked = full.and_then(|full| {
         backend.route_by(Arc::new(Partition::specialized()));
-        let specialized = read_working(&mut backend, &mut reader, &mut target, &plan)?;
+        let specialized = read_working(&mut backend, &mut queue, &mut reader, &mut target, &plan)?;
         assert_eq!(specialized, full);
         Ok(())
     });
@@ -97,10 +97,17 @@ fn a_stored_calibration_routes_the_first_frame_by_its_partition_without_probing(
         stored.backend.resources.routing.partition.members(),
         members
     );
-    let _drawn_pixels_are_not_the_subject = working(&mut stored.backend, &every_class_scene()?)?;
+    let _drawn_pixels_are_not_the_subject = working(
+        &mut stored.backend,
+        &mut stored.queue,
+        &every_class_scene()?,
+    )?;
     assert!(matches!(
         calibration_of(&mut stored.backend),
-        Some(CalibrationState::Calibrated { link: None, .. })
+        Some(CalibrationState::Calibrated {
+            pending_switch: None,
+            ..
+        })
     ));
     assert_eq!(stored.measured.take(), None);
     Ok(())
@@ -128,7 +135,11 @@ fn a_calibration_stored_by_another_driver_is_measured_again_from_the_specialized
         calibration_of(&mut stored.backend),
         Some(CalibrationState::BeforeAFinishedFrame)
     ));
-    let _drawn_pixels_are_not_the_subject = working(&mut stored.backend, &every_class_scene()?)?;
+    let _drawn_pixels_are_not_the_subject = working(
+        &mut stored.backend,
+        &mut stored.queue,
+        &every_class_scene()?,
+    )?;
     assert!(matches!(
         calibration_of(&mut stored.backend),
         Some(CalibrationState::Probing(ProbeLink {
@@ -151,33 +162,38 @@ fn a_cheaper_partition_found_by_an_evaluation_is_prebuilt_by_the_worker_into_the
         )?)
     })?;
     let plan = every_class_scene()?;
-    let full = working(&mut stored.backend, &plan)?;
+    let full = working(&mut stored.backend, &mut stored.queue, &plan)?;
     for _ in 1..FRAMES_BETWEEN_EVALUATIONS {
-        drawn(&mut stored.backend, &plan)?;
+        drawn(&mut stored.backend, &mut stored.queue, &plan)?;
     }
     let renderer_cache = Arc::clone(stored.backend.resources.pipelines.cache());
     let built_by_the_renderer = renderer_cache.pipelines_built();
     let Some(CalibrationState::Calibrated {
-        link: Some(link),
-        pending_prebuild: Some(pending),
+        pending_switch: Some(pending),
         ..
     }) = calibration_of(&mut stored.backend)
     else {
         return Err(DeviceTestFailure::Missing("a prebuild request"));
     };
-    assert!(!pending.is_empty());
-    link.join();
-    let built_by_the_worker = link.built_pipelines.cache().pipelines_built();
-    assert_ne!(built_by_the_worker, 0);
-    assert_eq!(renderer_cache.pipelines_built(), built_by_the_renderer);
+    let expected_keys: Vec<_> = pending.keys.iter().copied().collect();
+    assert_ne!(expected_keys, Vec::new());
     assert_eq!(
         *stored.backend.resources.routing.partition,
         Partition::full()
     );
-    assert_eq!(working(&mut stored.backend, &plan)?, full);
+    while expected_keys
+        .iter()
+        .any(|&key| !stored.backend.resources.pipelines.is_built(key))
+    {
+        drawn(&mut stored.backend, &mut stored.queue, &plan)?;
+    }
     assert_eq!(
-        renderer_cache.pipelines_built(),
-        built_by_the_renderer + built_by_the_worker
+        working(&mut stored.backend, &mut stored.queue, &plan)?,
+        full
+    );
+    assert!(
+        renderer_cache.pipelines_built()
+            >= built_by_the_renderer + u64::try_from(expected_keys.len())?
     );
     let routed = Arc::clone(&stored.backend.resources.routing.partition);
     assert_ne!(*routed, Partition::full());
@@ -197,7 +213,7 @@ fn a_cheaper_partition_found_by_an_evaluation_is_prebuilt_by_the_worker_into_the
 #[test]
 fn a_backend_without_a_stored_calibration_draws_its_first_frame_with_the_specialized_partition_and_then_probes()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let mut backend = without_a_stored_calibration(&device, ShaderProbes::Allowed)?;
     assert_eq!(
         *backend.resources.routing.partition,
@@ -207,7 +223,8 @@ fn a_backend_without_a_stored_calibration_draws_its_first_frame_with_the_special
         calibration_of(&mut backend),
         Some(CalibrationState::BeforeAFinishedFrame)
     ));
-    let _drawn_pixels_are_not_the_subject = working(&mut backend, &every_class_scene()?)?;
+    let _drawn_pixels_are_not_the_subject =
+        working(&mut backend, &mut queue, &every_class_scene()?)?;
     assert!(matches!(
         calibration_of(&mut backend),
         Some(CalibrationState::Probing(ProbeLink {
@@ -221,17 +238,17 @@ fn a_backend_without_a_stored_calibration_draws_its_first_frame_with_the_special
 #[test]
 fn a_backend_without_a_stored_calibration_starts_probing_only_once_one_of_its_frames_finished()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let mut backend = without_a_stored_calibration(&device, ShaderProbes::Allowed)?;
     let plan = every_class_scene()?;
-    let mut target = create_render_target(&device, SIDE_EXTENT)?;
-    submitted(&mut backend, &mut target, &plan)?;
+    let mut target = create_render_target(&device, &mut queue, SIDE_EXTENT)?;
+    submitted(&mut backend, &mut queue, &mut target, &plan)?;
     assert!(matches!(
         calibration_of(&mut backend),
         Some(CalibrationState::BeforeAFinishedFrame)
     ));
-    device.wait_idle()?;
-    submitted(&mut backend, &mut target, &plan)?;
+    queue.wait_until_idle()?;
+    submitted(&mut backend, &mut queue, &mut target, &plan)?;
     backend.retire_surface(target.key());
     assert!(matches!(
         calibration_of(&mut backend),
@@ -246,10 +263,10 @@ fn a_backend_without_a_stored_calibration_starts_probing_only_once_one_of_its_fr
 #[test]
 fn a_backend_forbidden_to_probe_without_a_stored_calibration_keeps_the_specialized_partition_and_never_probes()
 -> Result<(), DeviceTestFailure> {
-    let device = open_test_device()?;
+    let (device, mut queue) = open_test_device_and_queue()?;
     let mut backend = without_a_stored_calibration(&device, ShaderProbes::Forbidden)?;
-    drawn(&mut backend, &every_class_scene()?)?;
-    drawn(&mut backend, &every_class_scene()?)?;
+    drawn(&mut backend, &mut queue, &every_class_scene()?)?;
+    drawn(&mut backend, &mut queue, &every_class_scene()?)?;
     assert_eq!(
         *backend.resources.routing.partition,
         Partition::specialized()
@@ -271,7 +288,7 @@ fn a_backend_forbidden_to_probe_routes_by_its_stored_calibration_and_never_probe
     })?;
     let plan = every_class_scene()?;
     for _ in 0..=FRAMES_BETWEEN_EVALUATIONS {
-        drawn(&mut stored.backend, &plan)?;
+        drawn(&mut stored.backend, &mut stored.queue, &plan)?;
     }
     assert_eq!(
         stored.backend.resources.routing.partition.members(),

@@ -1,8 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::Error;
 use lavashell_renderer::{CompletionStatus, FailureList};
-use lavashell_vulkan::{Commands, Device, Status, Submission, Submitted};
-use std::sync::Arc;
+use lavashell_vulkan::{Commands, DeviceQueue, Status, Submission, Submitted};
 
 pub struct Completion(Pending);
 
@@ -12,8 +11,8 @@ enum Pending {
 }
 
 impl Completion {
-    pub(super) fn after_submitted(device: &Arc<Device>) -> Result<Self, Error> {
-        (device.signal())
+    pub(super) fn after_submitted(queue: &mut DeviceQueue) -> Result<Self, Error> {
+        (queue.signal())
             .map(|signal| Self(Pending::Signal(signal)))
             .map_err(Error::SubmitCompletion)
     }
@@ -22,19 +21,30 @@ impl Completion {
         Self(Pending::Commands(submitted))
     }
 
-    pub(super) fn reclaim(self) -> Result<Option<Commands>, Error> {
+    pub(super) fn reclaim(self, queue: &mut DeviceQueue) -> Result<Option<Commands>, Error> {
         match self.0 {
             Pending::Signal(_) => Ok(None),
-            Pending::Commands(submitted) => (submitted.reclaim())
-                .map(Some)
-                .map_err(Error::CompletionStatus),
+            Pending::Commands(mut submitted) => {
+                (submitted.try_reclaim(queue)).map_err(Error::CompletionStatus)
+            }
         }
     }
 
-    pub fn status(&self) -> Result<CompletionStatus, Error> {
+    pub fn status(&self, queue: &mut DeviceQueue) -> Result<CompletionStatus, Error> {
         let status = match &self.0 {
-            Pending::Signal(submission) => submission.status(),
-            Pending::Commands(submitted) => submitted.status(),
+            Pending::Signal(submission) => submission.status(queue),
+            Pending::Commands(submitted) => submitted.status(queue),
+        };
+        match status.map_err(Error::CompletionStatus)? {
+            Status::Pending => Ok(CompletionStatus::Pending),
+            Status::Complete => Ok(CompletionStatus::Complete),
+        }
+    }
+
+    pub fn poll_status(&self) -> Result<CompletionStatus, Error> {
+        let status = match &self.0 {
+            Pending::Signal(submission) => submission.poll_status(),
+            Pending::Commands(submitted) => submitted.poll_status(),
         };
         match status.map_err(Error::CompletionStatus)? {
             Status::Pending => Ok(CompletionStatus::Pending),
@@ -45,13 +55,14 @@ impl Completion {
 
 pub(super) fn finish_completed<T>(
     entries: &mut Vec<T>,
+    queue: &mut DeviceQueue,
     completion: impl Fn(&T) -> &Completion,
-    mut finish: impl FnMut(T),
+    mut finish: impl FnMut(T, &mut DeviceQueue),
 ) -> Result<(), Error> {
     let mut failures = FailureList::default();
     for entry in std::mem::take(entries) {
-        match completion(&entry).status() {
-            Ok(CompletionStatus::Complete) => finish(entry),
+        match completion(&entry).status(queue) {
+            Ok(CompletionStatus::Complete) => finish(entry, queue),
             Ok(CompletionStatus::Pending) => entries.push(entry),
             Err(error) => {
                 failures.push(error);

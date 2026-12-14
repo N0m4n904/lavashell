@@ -41,8 +41,8 @@ impl Reader {
         Ok(bytes)
     }
 
-    fn abandon(&self, copy: ReadbackCopy) {
-        match self.device.wait_idle() {
+    fn abandon(&mut self, copy: ReadbackCopy) {
+        match self.device_queue.wait_until_idle() {
             Ok(()) => drop(copy),
             Err(_lost) => std::mem::forget(copy),
         }

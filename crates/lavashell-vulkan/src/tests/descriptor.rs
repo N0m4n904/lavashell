@@ -45,7 +45,7 @@ fn a_pool_of_one_set_allocates_again_after_each_set_drops() -> Result<(), TestEr
 #[test]
 fn a_storage_write_binds_the_whole_buffer_so_its_runtime_array_ends_at_the_last_element()
 -> Result<(), TestError> {
-    let fixture = fixture()?;
+    let mut fixture = fixture()?;
     let layout = fixture.set_layout(&[(3, DescriptorKind::StorageBuffer)])?;
     let pipeline = fixture.pipeline(
         &fixture.pass,
@@ -70,7 +70,10 @@ fn a_storage_write_binds_the_whole_buffer_so_its_runtime_array_ends_at_the_last_
         drawing.draw(6, 1, 0)
     })?;
     let expected = [BLUE.repeat(8), GREEN.repeat(8)].concat();
-    assert_eq!(read_back(recording, &fixture.image)?, expected);
+    assert_eq!(
+        read_back(&mut fixture.device.queue, recording, &fixture.image)?,
+        expected
+    );
     Ok(())
 }
 
@@ -95,7 +98,7 @@ fn pool_capacity(sets: usize) -> Result<NonZeroU32, TestError> {
 #[test]
 fn a_set_layout_declared_out_of_binding_order_samples_the_image_written_to_its_binding()
 -> Result<(), TestError> {
-    let fixture = fixture()?;
+    let mut fixture = fixture()?;
     let layout = fixture.set_layout(&[
         (2, DescriptorKind::Sampler),
         (0, DescriptorKind::StorageBuffer),
@@ -124,14 +127,17 @@ fn a_set_layout_declared_out_of_binding_order_samples_the_image_written_to_its_b
         drawing.draw(6, 1, 0)
     })?;
     let expected = [BLUE.repeat(8), GREEN.repeat(8)].concat();
-    assert_eq!(read_back(recording, &fixture.image)?, expected);
+    assert_eq!(
+        read_back(&mut fixture.device.queue, recording, &fixture.image)?,
+        expected
+    );
     Ok(())
 }
 
 #[test]
 fn a_pool_allocates_every_set_it_holds_when_several_bindings_share_a_descriptor_type()
 -> Result<(), TestError> {
-    let fixture = fixture()?;
+    let mut fixture = fixture()?;
     let layout = fixture.set_layout(&[
         (3, DescriptorKind::StorageBuffer),
         (0, DescriptorKind::StorageBuffer),
@@ -164,7 +170,10 @@ fn a_pool_allocates_every_set_it_holds_when_several_bindings_share_a_descriptor_
         Ok(())
     })?;
     let expected = [columns.concat().repeat(2), GREEN.repeat(8)].concat();
-    assert_eq!(read_back(recording, &fixture.image)?, expected);
+    assert_eq!(
+        read_back(&mut fixture.device.queue, recording, &fixture.image)?,
+        expected
+    );
     Ok(())
 }
 

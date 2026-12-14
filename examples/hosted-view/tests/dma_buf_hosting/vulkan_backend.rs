@@ -31,8 +31,8 @@ use lavashell_test_vulkan_readback::{
     ImageContents, ReadableImageRequest, ReadableTarget, ReadbackError, Reader, TargetRest,
 };
 use lavashell_vulkan::{
-    ColorFormat, Device, DeviceFeatureRequests, ExternalBindings, OfferedDevice, RenderTarget,
-    RequestableFeature,
+    ColorFormat, Device, DeviceFeatureRequests, DeviceQueue, ExternalBindings, OfferedDevice,
+    QueuedTarget, RequestableFeature,
 };
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
@@ -157,6 +157,7 @@ impl CapturingDrawBackend {
     fn capture_twin(
         &mut self,
         device: &Arc<Device>,
+        queue: &mut DeviceQueue,
         extent: vk::Extent2D,
         external: &ExternalBindings,
         plan: &ExecutionPlan,
@@ -174,21 +175,19 @@ impl CapturingDrawBackend {
                     contents: ImageContents::Cleared([0.0; 4]),
                 };
                 let resting = TargetRest::Kept(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-                self.twin.insert(
-                    self.reader
-                        .target(device, &request, WORKING_SPACE, resting)?,
-                )
+                let target = self
+                    .reader
+                    .target(device, queue, &request, WORKING_SPACE, resting)?;
+                self.twin.insert(target)
             }
         };
-        let completed = twin.draw(|target| {
+        let _completed = twin.draw(|target| {
             for (id, image) in external {
                 target.bind_external(id.clone(), image.clone());
             }
-            self.presenting.execute_plan(target, plan)
+            self.presenting.execute_plan(&mut target.on(queue), plan)
         })??;
-        drop(completed);
-        let bytes = self.reader.read(twin)?;
-        working_image_from_rgba16f(extent, &bytes)
+        working_image_from_rgba16f(extent, &self.reader.read(twin, queue)?)
     }
 }
 
@@ -215,23 +214,24 @@ fn working_image_from_rgba16f(
     Ok(WorkingImage::from_pixels(extent, pixels)?)
 }
 
-impl CanvasBackend<RenderTarget> for CapturingDrawBackend {
+impl CanvasBackend<QueuedTarget<'_>> for CapturingDrawBackend {
     fn pass_timing(&self) -> Result<(), UntimedPasses> {
         self.presenting.pass_timing()
     }
 
     fn execute_plan(
         &mut self,
-        target: &mut RenderTarget,
+        queued: &mut QueuedTarget<'_>,
         plan: &ExecutionPlan,
     ) -> Result<CompletedFrame, DrawError> {
+        let (target, queue) = queued.parts_mut();
         let external = target.take_external_bindings();
-        let captured = self.capture_twin(target.device(), target.extent(), &external, plan);
+        let captured = self.capture_twin(target.device(), queue, target.extent(), &external, plan);
         *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(captured);
         for (id, image) in external {
             target.bind_external(id, image);
         }
-        self.presenting.execute_plan(target, plan)
+        self.presenting.execute_plan(&mut target.on(queue), plan)
     }
 
     fn retire(&mut self, surface: &SurfaceKey) {
@@ -239,7 +239,7 @@ impl CanvasBackend<RenderTarget> for CapturingDrawBackend {
     }
 }
 
-impl SurfaceBackend<RenderTarget, vk::SurfaceFormatKHR> for CapturingDrawBackend {
+impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR> for CapturingDrawBackend {
     fn surface_encoding(&self, format: vk::SurfaceFormatKHR) -> Option<OutputColorSpace> {
         self.presenting.surface_encoding(format)
     }

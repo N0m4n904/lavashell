@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{Commands, Recording, Submitted};
-use crate::{Error, GpuTimer, SpanEdge, SpanTime};
+use super::{Commands, PendingCommands, Recording, Submitted};
+use crate::{DeviceQueue, Error, GpuTimer, SpanEdge, SpanTime, Status};
 use ash::vk;
 use std::sync::Arc;
 
@@ -18,22 +18,68 @@ impl ResetTimer {
 }
 
 impl Submitted {
-    pub fn reclaim_timed(self, timer: &Arc<GpuTimer>) -> Result<(Commands, Vec<SpanTime>), Error> {
-        self.submission.wait()?;
-        let reset = (self.recorded.timers.iter())
-            .find(|known| Arc::ptr_eq(&known.timer, timer))
-            .ok_or(Error::TimerNotReset)?;
-        let span_times = (0..timer.spans().get())
-            .map(|span| {
-                if reset.stamped_both(span) {
-                    timer.read_stamped(span).map(SpanTime::Elapsed)
-                } else {
-                    Ok(SpanTime::Unstamped)
-                }
-            })
-            .collect::<Result<_, Error>>()?;
-        Ok((self.recorded.commands, span_times))
+    pub fn try_reclaim_timed(
+        &mut self,
+        queue: &mut DeviceQueue,
+        timer: &Arc<GpuTimer>,
+    ) -> Result<Option<(Commands, Vec<SpanTime>)>, Error> {
+        let Some(pending) = &self.pending else {
+            return Ok(None);
+        };
+        if pending.submission.status(queue)? == Status::Pending {
+            return Ok(None);
+        }
+        let Some(PendingCommands {
+            submission,
+            recorded,
+        }) = self.pending.take()
+        else {
+            return Ok(None);
+        };
+        submission.drop_completed();
+        let span_times = read_span_times(queue, &recorded.timers, timer)?;
+        Ok(Some((recorded.commands, span_times)))
     }
+
+    pub(crate) fn wait_reclaim_timed(
+        mut self,
+        queue: &mut DeviceQueue,
+        timer: &Arc<GpuTimer>,
+    ) -> Result<(Commands, Vec<SpanTime>), Error> {
+        let Some(pending) = &self.pending else {
+            return Err(Error::NoCommandBuffer);
+        };
+        pending.submission.wait_on(queue)?;
+        let Some(PendingCommands {
+            submission,
+            recorded,
+        }) = self.pending.take()
+        else {
+            return Err(Error::NoCommandBuffer);
+        };
+        submission.drop_completed();
+        let span_times = read_span_times(queue, &recorded.timers, timer)?;
+        Ok((recorded.commands, span_times))
+    }
+}
+
+fn read_span_times(
+    queue: &mut DeviceQueue,
+    timers: &[ResetTimer],
+    timer: &Arc<GpuTimer>,
+) -> Result<Vec<SpanTime>, Error> {
+    let reset = (timers.iter())
+        .find(|known| Arc::ptr_eq(&known.timer, timer))
+        .ok_or(Error::TimerNotReset)?;
+    (0..timer.spans().get())
+        .map(|span| {
+            if reset.stamped_both(span) {
+                timer.read_stamped(queue, span)
+            } else {
+                Ok(SpanTime::Unstamped)
+            }
+        })
+        .collect()
 }
 
 impl Recording {

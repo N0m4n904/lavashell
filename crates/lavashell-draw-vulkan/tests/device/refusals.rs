@@ -574,20 +574,20 @@ fn failure_of(
         draft.draw(|leaf| (variant.drawing)(leaf));
     });
     let plan = FramePlanner::default().plan(scene)?;
-    let mut held = HeldTarget::new(
-        &test_device.device,
-        &test_device.reader,
-        extent,
-        WORKING_OUTPUT,
-        [0.0; 4],
-    )?;
+    let TestDevice {
+        device,
+        queue,
+        reader,
+        backend,
+        ..
+    } = test_device;
+    let mut held = HeldTarget::new(device, queue, reader, extent, WORKING_OUTPUT, [0.0; 4])?;
     held.draw(|target| {
         for image in &inputs.external {
             target.bind_external(image.id.clone(), image.bound.clone());
         }
     })?;
-    let backend = &mut test_device.backend;
-    let drawn = held.draw(|target| backend.execute_plan(target, &plan))?;
+    let drawn = held.draw(|target| backend.execute_plan(&mut target.on(queue), &plan))?;
     held.retire(backend);
     Ok(drawn.err())
 }

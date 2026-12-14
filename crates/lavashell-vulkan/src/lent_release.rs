@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::{Commands, Error, ExternalRelease, Status, Submitted};
+use crate::{Commands, DeviceQueue, Error, ExternalRelease, Status, Submitted};
 use std::mem::ManuallyDrop;
 use std::sync::Arc;
 
@@ -48,12 +48,12 @@ impl PendingReturn {
         Self { submitted, lent }
     }
 
-    pub fn status(&self) -> Result<Status, Error> {
-        self.submitted.status()
+    pub fn status(&self, queue: &mut DeviceQueue) -> Result<Status, Error> {
+        self.submitted.status(queue)
     }
 
-    pub fn finish(self) -> Result<Commands, Error> {
-        let commands = self.submitted.reclaim()?;
+    pub fn finish(self, queue: &mut DeviceQueue) -> Result<Commands, Error> {
+        let commands = queue.wait_for(self.submitted)?;
         drop(self.lent);
         Ok(commands)
     }

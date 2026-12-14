@@ -4,8 +4,8 @@ use ash::vk;
 use lavashell_enum_values::FlagSet;
 use lavashell_vulkan::{
     Buffer, BufferDescription, BufferMemoryKind, BufferUse, BufferUses, ColorFormat, Commands,
-    CopyExtent, CopyRegion, Device, Error, ExternalRelease, Image, ImageDescription, ImageState,
-    ImportedImage, KeepAlive, QueueFamily, RecordableImage, Recording, ReleaseLender,
+    CopyExtent, CopyRegion, Device, DeviceQueue, Error, ExternalRelease, Image, ImageDescription,
+    ImageState, ImportedImage, KeepAlive, QueueFamily, RecordableImage, Recording, ReleaseLender,
 };
 use std::num::{NonZeroU32, NonZeroU64};
 use std::sync::Arc;
@@ -51,6 +51,7 @@ pub(crate) struct ReadableImage {
 impl ReadableImage {
     pub(crate) fn new(
         reader: &Arc<Device>,
+        reader_queue: &mut DeviceQueue,
         consumer: &Arc<Device>,
         request: &ReadableImageRequest,
     ) -> Result<(Self, ExternalRelease), ReadbackError> {
@@ -71,7 +72,9 @@ impl ReadableImage {
             .and_then(Commands::record)
             .and_then(|mut recording| {
                 recording.discard(&exportable, vk::ImageLayout::GENERAL)?;
-                exportable.release(recording)?.finish()
+                exportable
+                    .release(reader_queue, recording)?
+                    .finish(reader_queue)
             })
             .map_err(ReadbackError::ReleaseFromReader)?;
         let imported =

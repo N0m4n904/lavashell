@@ -15,6 +15,13 @@ pub struct PipelineCache {
     pipelines_built: AtomicU64,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PipelineCacheMerge {
+    Merged,
+    NothingBuilt,
+    IncompatibleDevice,
+}
+
 #[derive(Default)]
 pub struct OfferedPipelineCache {
     initial: Option<Vec<u8>>,
@@ -55,6 +62,38 @@ impl PipelineCache {
         CopiedPipelineCache::of(self)
     }
 
+    pub fn merge_bytes(
+        &self,
+        bytes: &[u8],
+        built_pipelines: u64,
+    ) -> Result<PipelineCacheMerge, Error> {
+        if built_pipelines == 0 || bytes.is_empty() {
+            return Ok(PipelineCacheMerge::NothingBuilt);
+        }
+        let properties = self.device.physical_device().properties();
+        if !written_for(bytes, &properties) {
+            return Ok(PipelineCacheMerge::IncompatibleDevice);
+        }
+        let source = Self::new(&self.device, Some(bytes))?;
+        let into = exclusive(&self.access);
+        let from = shared(&source.access);
+        // SAFETY: ash 0.38 offers vkMergePipelineCaches only as an unsafe function. `source` was created on the same
+        // live device just above and is distinct from `self`. The exclusive lock on `self.access` prevents concurrent
+        // use of `self.handle`, and the shared lock on `source.access` prevents concurrent mutation of `source`.
+        let merged = unsafe {
+            self.device
+                .ash()
+                .merge_pipeline_caches(self.handle, &[source.handle])
+        };
+        drop((into, from));
+        merged.map_err(Error::MergePipelineCaches)?;
+        let previous = self
+            .pipelines_built
+            .fetch_add(built_pipelines, Ordering::Relaxed);
+        debug_assert!(previous <= u64::MAX - built_pipelines);
+        Ok(PipelineCacheMerge::Merged)
+    }
+
     #[must_use]
     pub fn device(&self) -> &Arc<Device> {
         &self.device
@@ -73,7 +112,8 @@ impl PipelineCache {
     }
 
     pub(crate) fn count_built_pipeline(&self) {
-        let _count_before = self.pipelines_built.fetch_add(1, Ordering::Relaxed);
+        let previous = self.pipelines_built.fetch_add(1, Ordering::Relaxed);
+        debug_assert!(previous < u64::MAX);
     }
 }
 

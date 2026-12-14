@@ -11,9 +11,9 @@ use lavashell_test_vulkan::{
     sole_graphics_device,
 };
 use lavashell_vulkan::{
-    Acquisition, ColorFormat, Commands, Device, DeviceFeature, DeviceRequest, Features, Image,
-    ImageDescription, ImageState, Instance, InstanceRequest, QueueFamily, RenderTarget, Surface,
-    Swapchain, SwapchainRequest,
+    Acquisition, ColorFormat, Commands, Device, DeviceFeature, DeviceQueue, DeviceRequest,
+    Features, Image, ImageDescription, ImageState, Instance, InstanceRequest, QueueFamily,
+    RenderTarget, Surface, Swapchain, SwapchainRequest,
 };
 use std::sync::Arc;
 
@@ -56,14 +56,25 @@ pub(crate) fn open_test_device() -> Result<Arc<Device>, DeviceTestFailure> {
 }
 
 pub(crate) fn open_test_device_with(features: Features) -> Result<Arc<Device>, DeviceTestFailure> {
-    let (device, _unread_messages) = open_validated_device(features)?;
+    let (device, queue, messenger) = open_validated_device(features)?;
+    queue.retire_device();
+    assert_eq!(messenger.errors(), Vec::<String>::new());
     Ok(device)
+}
+
+pub(crate) fn open_test_device_and_queue() -> Result<(Arc<Device>, DeviceQueue), DeviceTestFailure>
+{
+    let (device, queue, messenger) =
+        open_validated_device(Features::new([DeviceFeature::RobustBufferAccess]))?;
+    assert_eq!(messenger.errors(), Vec::<String>::new());
+    Ok((device, queue))
 }
 
 const WORKING_SPACE: vk::ColorSpaceKHR = vk::ColorSpaceKHR::BT2020_LINEAR_EXT;
 
 pub(crate) fn create_render_target(
     device: &Arc<Device>,
+    queue: &mut DeviceQueue,
     extent: vk::Extent2D,
 ) -> Result<RenderTarget, DeviceTestFailure> {
     let image = Image::new(
@@ -78,13 +89,14 @@ pub(crate) fn create_render_target(
     let mut recording = Commands::new(device)?.record()?;
     recording.discard(&image, resting)?;
     let (created, target) =
-        (recording.finish()?).submit_as_render_target(&image, resting, WORKING_SPACE)?;
-    let _idle_commands: Commands = created.reclaim()?;
+        (recording.finish()?).submit_as_render_target(queue, &image, resting, WORKING_SPACE)?;
+    let _idle_commands: Commands = queue.wait_for(created)?;
     Ok(target)
 }
 
 pub(crate) fn create_hosted_target(
     device: &Arc<Device>,
+    queue: &mut DeviceQueue,
     extent: vk::Extent2D,
 ) -> Result<RenderTarget, DeviceTestFailure> {
     let image = Image::new(
@@ -98,8 +110,8 @@ pub(crate) fn create_hosted_target(
     let mut recording = Commands::new(device)?.record()?;
     recording.discard(&image, vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL)?;
     let exit = ImageState::new(vk::ImageLayout::TRANSFER_SRC_OPTIMAL, QueueFamily::Device);
-    let (discarded, host) = (recording.finish()?).submit_as_host_image(&image, exit)?;
-    drop(discarded.reclaim()?);
+    let (discarded, host) = (recording.finish()?).submit_as_host_image(queue, &image, exit)?;
+    drop(queue.wait_for(discarded)?);
     Ok(RenderTarget::hosted(
         SurfaceKey::unique(),
         host,
@@ -130,7 +142,7 @@ fn check_presenting_target<T>(
 ) -> Result<T, DeviceTestFailure> {
     let surface = Surface::new(instance, Arc::new(HeadlessWindow))?;
     let (physical, queue_family) = sole_graphics_device(instance)?;
-    let device = Device::create(
+    let (device, mut queue) = Device::create(
         physical,
         &DeviceRequest {
             queue_family,
@@ -156,12 +168,15 @@ fn check_presenting_target<T>(
         composite_alpha: vk::CompositeAlphaFlagsKHR::OPAQUE,
         present_mode: vk::PresentModeKHR::FIFO,
     };
-    let mut swapchain = Swapchain::new(&device, &surface, request, None)?;
-    let Acquisition::Image(acquired) = swapchain.acquire()? else {
+    let mut swapchain = Swapchain::new(&mut queue, &surface, request, None)?;
+    let Acquisition::Image(acquired) = swapchain.acquire(&mut queue)? else {
         return Err(DeviceTestFailure::Missing("an image of the swapchain"));
     };
     let target = RenderTarget::presenting(SurfaceKey::unique(), acquired, format.color_space);
-    check(&device, &target)
+    let checked = check(&device, &target);
+    drop((target, swapchain));
+    queue.wait_until_idle()?;
+    checked
 }
 
 pub(crate) fn copy_offset_alignment(

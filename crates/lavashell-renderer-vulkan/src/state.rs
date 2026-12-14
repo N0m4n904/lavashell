@@ -44,12 +44,12 @@ pub struct RendererState<C: SurfaceControl, S = NoStreams> {
     backend: Box<PresentingBackend>,
     surfaces: BTreeMap<SurfaceId, AttachedSurface<C>>,
     scene: Option<SceneImages>,
-    gpu: VulkanRenderer,
     streams: S,
-    damage: DamageMode,
     pipeline_cache: Option<PersistedPipelineCache>,
     shader_calibration: Option<PersistedShaderCalibration>,
     drawn_pipelines: Option<PersistedDrawnPipelines>,
+    gpu: VulkanRenderer,
+    damage: DamageMode,
 }
 
 impl<C: SurfaceControl> RendererState<C> {
@@ -120,12 +120,12 @@ impl<C: SurfaceControl, S: StreamBackend<Gpu = VulkanRenderer, Import = ForeignI
             backend: selected.value,
             surfaces: BTreeMap::new(),
             scene: scene.map(|make| SceneImages::new(make())),
-            gpu,
             streams,
-            damage: setup.damage,
             pipeline_cache,
             shader_calibration,
             drawn_pipelines,
+            gpu,
+            damage: setup.damage,
         })
     }
 
@@ -234,6 +234,7 @@ impl<C: SurfaceControl, S: RendererStreams> SurfaceRenderer<C, VulkanWindow, S>
         if let Some(drawn) = attached.target.drawn_key() {
             self.backend.retire(drawn);
         }
+        self.gpu.retire_target(attached.target);
         Some(attached.control)
     }
 
@@ -254,6 +255,7 @@ impl<C: SurfaceControl, S: RendererStreams> SurfaceRenderer<C, VulkanWindow, S>
 
     fn run_on_streams(&mut self, task: StreamTask<S>) {
         task(&mut self.streams, &self.painter);
+        self.gpu.queue_mut().poll_retired();
     }
 
     fn service_exported_surfaces(&mut self) -> ExportedSurfaceService {
@@ -308,7 +310,7 @@ impl<C: SurfaceControl, S: RendererStreams> SurfaceRenderer<C, VulkanWindow, S>
             attached.present(device, backend.as_mut(), inputs)
         });
         if let Some(cache) = pipeline_cache {
-            cache.flush();
+            cache.flush(gpu.is_lost());
         }
         if let Some(calibration) = shader_calibration {
             calibration.flush();
@@ -339,12 +341,15 @@ impl<C: SurfaceControl, S: RendererStreams> SurfaceRenderer<C, VulkanWindow, S>
     }
 
     fn device_lost(&self) -> bool {
-        self.gpu.device().is_lost()
+        self.gpu.is_lost()
     }
 }
 
 impl<C: SurfaceControl, S> Drop for RendererState<C, S> {
     fn drop(&mut self) {
+        if let Some(cache) = self.pipeline_cache.take() {
+            cache.finish(self.gpu.is_lost());
+        }
         self.painter.retire_gpu_resources();
     }
 }

@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{CompletionStatus, Completions, FrameSampler, ProducedFrame};
+use super::{CompletionStatus, FrameSampler, ImportHandBack, ProducedFrame};
 use crate::error::FailureList;
 use std::rc::Rc;
 
 enum Work<C> {
     Submitted(Rc<C>),
+    NeedsCompletion,
     Unknown,
 }
 
@@ -12,6 +13,7 @@ impl<C> Clone for Work<C> {
     fn clone(&self) -> Self {
         match self {
             Self::Submitted(completion) => Self::Submitted(Rc::clone(completion)),
+            Self::NeedsCompletion => Self::NeedsCompletion,
             Self::Unknown => Self::Unknown,
         }
     }
@@ -35,12 +37,12 @@ impl<C, F> Held<C, F> {
 
 type ReleaseFence<S> = <<S as FrameSampler>::Frame as ProducedFrame>::ReleaseFence;
 
-pub(super) struct ReleaseTracker<S: FrameSampler> {
+pub(super) struct ReleaseTracker<S: ImportHandBack> {
     after: ReleaseAfter<S::Completion, ReleaseFence<S>>,
     held: Vec<Held<S::Completion, S::Frame>>,
 }
 
-impl<S: FrameSampler> Default for ReleaseTracker<S> {
+impl<S: ImportHandBack> Default for ReleaseTracker<S> {
     fn default() -> Self {
         Self {
             after: ReleaseAfter::Fence(None),
@@ -49,10 +51,29 @@ impl<S: FrameSampler> Default for ReleaseTracker<S> {
     }
 }
 
-impl<S: FrameSampler> ReleaseTracker<S> {
+impl<S: ImportHandBack> ReleaseTracker<S> {
+    pub fn attach_completions(&mut self, importer: &S, gpu: &mut S::Gpu) -> Result<(), S::Error> {
+        let needs = self
+            .held
+            .iter()
+            .any(|held| matches!(held.work, Work::NeedsCompletion));
+        if !needs {
+            return Ok(());
+        }
+        let mut failures = FailureList::default();
+        let work = submitted_work(importer, gpu, &mut failures);
+        for held in &mut self.held {
+            if matches!(held.work, Work::NeedsCompletion) {
+                held.work = work.clone();
+            }
+        }
+        failures.into_result()
+    }
+
     pub fn wait_for(
         &mut self,
-        sampler: &S,
+        importer: &S,
+        gpu: &mut S::Gpu,
         handed_back: Result<Option<ReleaseFence<S>>, S::Error>,
     ) -> Result<(), S::Error> {
         let mut failures = FailureList::default();
@@ -60,7 +81,7 @@ impl<S: FrameSampler> ReleaseTracker<S> {
             Ok(fence) => ReleaseAfter::Fence(fence),
             Err(error) => {
                 failures.push(error);
-                ReleaseAfter::Work(submitted_work(sampler, &mut failures))
+                ReleaseAfter::Work(submitted_work(importer, gpu, &mut failures))
             }
         };
         if let ReleaseAfter::Work(Work::Submitted(work)) = std::mem::replace(&mut self.after, after)
@@ -87,11 +108,8 @@ impl<S: FrameSampler> ReleaseTracker<S> {
                 Ok(())
             }
             Err(error) => {
-                let mut failures = FailureList::default();
-                failures.push(error);
-                let work = submitted_work(sampler, &mut failures);
-                self.hold(Some(frame), work);
-                failures.into_result()
+                self.hold(Some(frame), Work::NeedsCompletion);
+                Err(error)
             }
         }
     }
@@ -101,7 +119,7 @@ impl<S: FrameSampler> ReleaseTracker<S> {
         for held in std::mem::take(&mut self.held) {
             let status = match &held.work {
                 Work::Submitted(completion) => sampler.status(completion),
-                Work::Unknown => Ok(CompletionStatus::Pending),
+                Work::NeedsCompletion | Work::Unknown => Ok(CompletionStatus::Pending),
             };
             match status {
                 Ok(CompletionStatus::Complete) => held.finish(),
@@ -120,11 +138,12 @@ impl<S: FrameSampler> ReleaseTracker<S> {
     }
 }
 
-fn submitted_work<C: Completions>(
-    completions: &C,
-    failures: &mut FailureList<C::Error>,
-) -> Work<C::Completion> {
-    match completions.completion() {
+fn submitted_work<I: ImportHandBack>(
+    importer: &I,
+    gpu: &mut I::Gpu,
+    failures: &mut FailureList<I::Error>,
+) -> Work<I::Completion> {
+    match importer.completion(gpu) {
         Ok(completion) => Work::Submitted(Rc::new(completion)),
         Err(error) => {
             failures.push(error);

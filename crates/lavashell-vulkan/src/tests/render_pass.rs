@@ -25,40 +25,13 @@ fn top_half(@builtin(vertex_index) index: u32) -> @builtin(position) vec4<f32> {
     return vec4<f32>(corners[index], 0.0, 1.0);
 }
 
-@vertex
-fn with_input(@location(0) position: vec4<f32>) -> @builtin(position) vec4<f32> {
-    return position;
-}
-
-@fragment
-fn masked() -> @location(0) vec4<f32> {
-    return color.value * constants.mask;
-}
-
-@fragment
-fn last_color() -> @location(0) vec4<f32> {
-    return colors[arrayLength(&colors) - 1u];
-}
-
-@fragment
-fn color_at_pushed_index() -> @location(0) vec4<f32> {
-    return colors[u32(constants.mask.x)];
-}
-
-@fragment
-fn sampled() -> @location(0) vec4<f32> {
-    return textureSample(picture, linear, vec2(0.5, 0.5));
-}
-
-@fragment
-fn with_varying(@location(1) shade: vec4<f32>) -> @location(0) vec4<f32> {
-    return shade;
-}
-
-@fragment
-fn uniform_tint() -> @location(0) vec4<f32> {
-    return tint;
-}
+@vertex fn with_input(@location(0) position: vec4<f32>) -> @builtin(position) vec4<f32> { return position; }
+@fragment fn masked() -> @location(0) vec4<f32> { return color.value * constants.mask; }
+@fragment fn last_color() -> @location(0) vec4<f32> { return colors[arrayLength(&colors) - 1u]; }
+@fragment fn color_at_pushed_index() -> @location(0) vec4<f32> { return colors[u32(constants.mask.x)]; }
+@fragment fn sampled() -> @location(0) vec4<f32> { return textureSample(picture, linear, vec2(0.5, 0.5)); }
+@fragment fn with_varying(@location(1) shade: vec4<f32>) -> @location(0) vec4<f32> { return shade; }
+@fragment fn uniform_tint() -> @location(0) vec4<f32> { return tint; }
 ";
 
 pub(super) const BLUE: [u8; 4] = [0, 0, 255, 255];
@@ -262,8 +235,17 @@ impl Fixture {
     }
 
     fn picture(&self) -> Result<Arc<Image>, TestError> {
-        let usage = vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED;
-        image(&self.device, FORMAT, usage)
+        image(
+            &self.device,
+            FORMAT,
+            vk::ImageUsageFlags::TRANSFER_DST | vk::ImageUsageFlags::SAMPLED,
+        )
+    }
+
+    fn record_discarded(&self) -> Result<Recording, TestError> {
+        let mut recording = Commands::new(&self.device)?.record()?;
+        recording.discard(&self.image, vk::ImageLayout::GENERAL)?;
+        Ok(recording)
     }
 
     pub(super) fn refusal(
@@ -271,12 +253,15 @@ impl Fixture {
         prepare: impl FnOnce(&mut Recording) -> Result<(), Error>,
         record: impl FnOnce(&mut RenderPassRecording<'_>) -> Result<(), Error>,
     ) -> Result<Error, TestError> {
-        let mut recording = Commands::new(&self.device)?.record()?;
-        recording.discard(&self.image, vk::ImageLayout::GENERAL)?;
+        let mut recording = self.record_discarded()?;
         prepare(&mut recording)?;
-        let recorded =
-            recording.record_cleared_render_pass(&self.framebuffer, unorm(GREEN), record);
-        recorded.err().ok_or(TestError::Accepted)
+        (recording.record_cleared_render_pass(&self.framebuffer, unorm(GREEN), record))
+            .err()
+            .ok_or(TestError::Accepted)
+    }
+
+    fn read_back(&mut self, recording: Recording) -> Result<Vec<u8>, TestError> {
+        read_back(&mut self.device.queue, recording, &self.image)
     }
 
     fn sampled_refusal(
@@ -296,11 +281,10 @@ impl Fixture {
 
 #[test]
 fn a_pass_draws_the_top_half_inside_its_scissor_with_the_pushed_mask() -> Result<(), TestError> {
-    let fixture = fixture()?;
+    let mut fixture = fixture()?;
     let (pipeline, layout) = fixture.masked()?;
     let set = fixture.yellow_set(&layout)?;
-    let mut recording = Commands::new(&fixture.device)?.record()?;
-    recording.discard(&fixture.image, vk::ImageLayout::GENERAL)?;
+    let mut recording = fixture.record_discarded()?;
     let left_half = vk::Rect2D::default().extent(vk::Extent2D {
         width: 2,
         height: 4,
@@ -315,18 +299,17 @@ fn a_pass_draws_the_top_half_inside_its_scissor_with_the_pushed_mask() -> Result
     })?;
     let top_row = [RED, RED, GREEN, GREEN].concat();
     let expected = [top_row.repeat(2), GREEN.repeat(8)].concat();
-    assert_eq!(read_back(recording, &fixture.image)?, expected);
+    assert_eq!(fixture.read_back(recording)?, expected);
     Ok(())
 }
 
 #[test]
 fn a_pass_samples_an_image_that_a_clear_wrote_before_a_barrier() -> Result<(), TestError> {
-    let fixture = fixture()?;
+    let mut fixture = fixture()?;
     let picture = fixture.picture()?;
     let (pipeline, layout) = fixture.sampling()?;
     let set = fixture.sampled_set(&layout, &picture, SampledLayout::ShaderReadOnly)?;
-    let mut recording = Commands::new(&fixture.device)?.record()?;
-    recording.discard(&fixture.image, vk::ImageLayout::GENERAL)?;
+    let mut recording = fixture.record_discarded()?;
     recording.discard(&picture, vk::ImageLayout::GENERAL)?;
     recording.clear(&picture, clear_value(BLUE))?;
     let readable = ImageState::new(
@@ -340,15 +323,14 @@ fn a_pass_samples_an_image_that_a_clear_wrote_before_a_barrier() -> Result<(), T
         drawing.draw(6, 1, 0)
     })?;
     let expected = [BLUE.repeat(8), GREEN.repeat(8)].concat();
-    assert_eq!(read_back(recording, &fixture.image)?, expected);
+    assert_eq!(fixture.read_back(recording)?, expected);
     Ok(())
 }
 
 #[test]
 fn a_pass_clears_a_rectangle_of_its_attachment_to_another_color() -> Result<(), TestError> {
-    let fixture = fixture()?;
-    let mut recording = Commands::new(&fixture.device)?.record()?;
-    recording.discard(&fixture.image, vk::ImageLayout::GENERAL)?;
+    let mut fixture = fixture()?;
+    let mut recording = fixture.record_discarded()?;
     let right_half = vk::Rect2D {
         offset: vk::Offset2D { x: 2, y: 0 },
         extent: vk::Extent2D {
@@ -360,7 +342,7 @@ fn a_pass_clears_a_rectangle_of_its_attachment_to_another_color() -> Result<(), 
         drawing.clear_attachment(unorm(BLUE), right_half)
     })?;
     let row = [GREEN, GREEN, BLUE, BLUE].concat();
-    assert_eq!(read_back(recording, &fixture.image)?, row.repeat(4));
+    assert_eq!(fixture.read_back(recording)?, row.repeat(4));
     Ok(())
 }
 
@@ -427,7 +409,7 @@ impl Fixture {
 #[test]
 fn a_pass_over_a_rectangle_draws_inside_it_and_keeps_every_pixel_outside_it()
 -> Result<(), TestError> {
-    let fixture = fixture()?;
+    let mut fixture = fixture()?;
     let framebuffer = fixture.loading_framebuffer()?;
     let (pipeline, layout) = fixture.masked()?;
     let set = fixture.yellow_set(&layout)?;
@@ -441,14 +423,14 @@ fn a_pass_over_a_rectangle_draws_inside_it_and_keeps_every_pixel_outside_it()
     })?;
     let top_row = [GREEN, GREEN, RED, RED].concat();
     let expected = [top_row.repeat(2), GREEN.repeat(8)].concat();
-    assert_eq!(read_back(recording, &fixture.image)?, expected);
+    assert_eq!(fixture.read_back(recording)?, expected);
     Ok(())
 }
 
 #[test]
 fn a_cleared_pass_over_a_rectangle_clears_inside_it_and_keeps_every_pixel_outside_it()
 -> Result<(), TestError> {
-    let fixture = fixture()?;
+    let mut fixture = fixture()?;
     let mut recording = fixture.green_before_a_pass()?;
     recording.record_cleared_render_pass_over(
         &fixture.framebuffer,
@@ -457,7 +439,7 @@ fn a_cleared_pass_over_a_rectangle_clears_inside_it_and_keeps_every_pixel_outsid
         |_| Ok(()),
     )?;
     let row = [GREEN, GREEN, BLUE, BLUE].concat();
-    assert_eq!(read_back(recording, &fixture.image)?, row.repeat(4));
+    assert_eq!(fixture.read_back(recording)?, row.repeat(4));
     Ok(())
 }
 
@@ -547,8 +529,7 @@ fn a_pass_over_a_rectangle_refuses_a_scissor_or_a_clear_reaching_outside_it()
 fn a_pass_that_clears_its_attachment_does_not_start_without_a_clear_color() -> Result<(), TestError>
 {
     let fixture = fixture()?;
-    let mut recording = Commands::new(&fixture.device)?.record()?;
-    recording.discard(&fixture.image, vk::ImageLayout::GENERAL)?;
+    let mut recording = fixture.record_discarded()?;
     let started = recording.record_render_pass(&fixture.framebuffer, |_| Ok(()));
     assert!(matches!(
         started,
@@ -596,11 +577,10 @@ pub(super) fn column(x: i32) -> vk::Rect2D {
 #[test]
 fn a_draw_after_binding_the_bound_pipeline_again_keeps_its_sets_and_push_constants()
 -> Result<(), TestError> {
-    let fixture = fixture()?;
+    let mut fixture = fixture()?;
     let (pipeline, layout) = fixture.masked()?;
     let set = fixture.yellow_set(&layout)?;
-    let mut recording = Commands::new(&fixture.device)?.record()?;
-    recording.discard(&fixture.image, vk::ImageLayout::GENERAL)?;
+    let mut recording = fixture.record_discarded()?;
     recording.record_cleared_render_pass(&fixture.framebuffer, unorm(GREEN), |drawing| {
         drawing.set_scissor(vk::Rect2D::default().extent(vk::Extent2D {
             width: 2,
@@ -615,14 +595,14 @@ fn a_draw_after_binding_the_bound_pipeline_again_keeps_its_sets_and_push_constan
         drawing.draw(6, 1, 0)
     })?;
     let expected = [RED.repeat(8), GREEN.repeat(8)].concat();
-    assert_eq!(read_back(recording, &fixture.image)?, expected);
+    assert_eq!(fixture.read_back(recording)?, expected);
     Ok(())
 }
 
 #[test]
 fn a_draw_after_binding_another_pipeline_fails_until_the_render_pass_binds_its_sets_again()
 -> Result<(), TestError> {
-    let fixture = fixture()?;
+    let mut fixture = fixture()?;
     let (pipeline, layout) = fixture.masked()?;
     let other = fixture.masked_with(&layout)?;
     let set = fixture.yellow_set(&layout)?;
@@ -640,8 +620,7 @@ fn a_draw_after_binding_another_pipeline_fails_until_the_render_pass_binds_its_s
         },
     )?;
     assert!(matches!(refused, Error::Pass(PassError::SetsUnbound)));
-    let mut recording = Commands::new(&fixture.device)?.record()?;
-    recording.discard(&fixture.image, vk::ImageLayout::GENERAL)?;
+    let mut recording = fixture.record_discarded()?;
     recording.record_cleared_render_pass(&fixture.framebuffer, unorm(GREEN), |drawing| {
         for bound in [&pipeline, &other] {
             drawing.bind_pipeline(bound)?;
@@ -652,20 +631,19 @@ fn a_draw_after_binding_another_pipeline_fails_until_the_render_pass_binds_its_s
         Ok(())
     })?;
     let expected = [RED.repeat(8), GREEN.repeat(8)].concat();
-    assert_eq!(read_back(recording, &fixture.image)?, expected);
+    assert_eq!(fixture.read_back(recording)?, expected);
     Ok(())
 }
 
 #[test]
 fn each_draw_sees_the_bytes_pushed_last_when_equal_and_changed_pushes_alternate()
 -> Result<(), TestError> {
-    let fixture = fixture()?;
+    let mut fixture = fixture()?;
     let (pipeline, layout) = fixture.masked()?;
     let set = fixture.yellow_set(&layout)?;
     let red_only = bytes_of([1.0, 0.0, 1.0, 1.0]);
     let green_only = bytes_of([0.0, 1.0, 1.0, 1.0]);
-    let mut recording = Commands::new(&fixture.device)?.record()?;
-    recording.discard(&fixture.image, vk::ImageLayout::GENERAL)?;
+    let mut recording = fixture.record_discarded()?;
     recording.record_cleared_render_pass(&fixture.framebuffer, unorm(BLUE), |drawing| {
         drawing.bind_pipeline(&pipeline)?;
         drawing.bind_descriptor_sets(&[&set])?;
@@ -680,14 +658,14 @@ fn each_draw_sees_the_bytes_pushed_last_when_equal_and_changed_pushes_alternate(
     })?;
     let top_row = [RED, RED, GREEN, RED].concat();
     let expected = [top_row.repeat(2), BLUE.repeat(8)].concat();
-    assert_eq!(read_back(recording, &fixture.image)?, expected);
+    assert_eq!(fixture.read_back(recording)?, expected);
     Ok(())
 }
 
 #[test]
 fn a_draw_that_changes_only_a_later_set_keeps_the_earlier_sets_and_sees_each_change()
 -> Result<(), TestError> {
-    let fixture = fixture()?;
+    let mut fixture = fixture()?;
     let (colored, unread) = (fixture.storage_layout()?, fixture.storage_layout()?);
     let pipeline = fixture.pipeline(
         &fixture.pass,
@@ -698,8 +676,7 @@ fn a_draw_that_changes_only_a_later_set_keeps_the_earlier_sets_and_sees_each_cha
     let yellow = fixture.yellow_set(&colored)?;
     let cyan = fixture.color_set(&colored, [0.0, 1.0, 1.0, 1.0])?;
     let [first, second] = [fixture.yellow_set(&unread)?, fixture.yellow_set(&unread)?];
-    let mut recording = Commands::new(&fixture.device)?.record()?;
-    recording.discard(&fixture.image, vk::ImageLayout::GENERAL)?;
+    let mut recording = fixture.record_discarded()?;
     recording.record_cleared_render_pass(&fixture.framebuffer, unorm(GREEN), |drawing| {
         drawing.bind_pipeline(&pipeline)?;
         drawing.push_constants(ShaderStage::Fragment, &bytes_of([1.0, 0.0, 1.0, 1.0]))?;
@@ -718,7 +695,7 @@ fn a_draw_that_changes_only_a_later_set_keeps_the_earlier_sets_and_sees_each_cha
     })?;
     let top_row = [RED, RED, BLUE, RED].concat();
     let expected = [top_row.repeat(2), GREEN.repeat(8)].concat();
-    assert_eq!(read_back(recording, &fixture.image)?, expected);
+    assert_eq!(fixture.read_back(recording)?, expected);
     Ok(())
 }
 
