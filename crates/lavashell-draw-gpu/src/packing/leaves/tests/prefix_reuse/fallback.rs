@@ -4,6 +4,7 @@ use super::{
     pack_leaf_at, resident_blocks_and_packed, resident_packed,
 };
 use crate::frame_inputs::RootInputs;
+use crate::packing::leaves::prefix_reuse::OpReuseEligibility;
 use crate::packing::test_support::{
     NoExternalImages, NoPrograms, SurfacePacker, UnlimitedAtlasHost,
 };
@@ -115,7 +116,7 @@ fn shared_curved_clip_falls_back_to_full_pack_and_matches_fresh_pack()
     let mut packer = SurfacePacker::new(SIDE)?;
     pack_leaf_at(&mut packer, &frame_1, [4.0, 6.0], None, true)?;
     let packed_1 = resident_packed(&packer, &frame_1)?;
-    assert!(packed_1.op_ends[0].has_shared_geometry_tables);
+    assert_eq!(packed_1.op_ends[0].reuse, OpReuseEligibility::Blocked);
 
     pack_leaf_at(&mut packer, &frame_2, [4.0, 6.0], None, true)?;
     let (blocks_2, packed_2) = resident_blocks_and_packed(&packer, &frame_2)?;
@@ -156,7 +157,7 @@ fn no_room_fallback_in_prefix_retries_caching_once_atlas_room_frees_up()
         &constrained,
     )?;
     let packed_1 = resident_packed(&packer, &frame_1)?;
-    assert!(packed_1.op_ends[0].used_optional_fallback);
+    assert_eq!(packed_1.op_ends[0].reuse, OpReuseEligibility::Blocked);
     assert!(packed_1.pieces[0].iter().all(|piece| piece.mask.is_none()));
 
     let open = UnlimitedAtlasHost {
@@ -165,7 +166,7 @@ fn no_room_fallback_in_prefix_retries_caching_once_atlas_room_frees_up()
     };
     pack_leaf_with_host(&mut packer, &mut session, &mut planner, &frame_2, &open)?;
     let (blocks_2, packed_2) = resident_blocks_and_packed(&packer, &frame_2)?;
-    assert!(!packed_2.op_ends[0].used_optional_fallback);
+    assert_eq!(packed_2.op_ends[0].reuse, OpReuseEligibility::PrefixAndTail);
     assert!(packed_2.pieces[0].iter().any(|piece| piece.mask.is_some()));
     assert_eq!(packer.frame.mask_uploads.len(), 1);
     let mut fresh = SurfacePacker::new(atlas_side)?;

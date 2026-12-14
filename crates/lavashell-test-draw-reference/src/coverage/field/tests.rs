@@ -171,7 +171,7 @@ fn a_lone_member_fills_exactly_like_its_rounded_rect() -> Result<(), FieldCovera
                 None,
                 Placement::ROOT,
                 &shapes,
-            );
+            )?;
             let by_rect = PixelCoverage::new(
                 vec![CoverageRegion::convex(&rect, ClipSide::Inside)],
                 None,
@@ -179,7 +179,7 @@ fn a_lone_member_fills_exactly_like_its_rounded_rect() -> Result<(), FieldCovera
                 None,
                 Placement::ROOT,
                 &shapes,
-            );
+            )?;
             let mut covered = 0;
             for y in 0..48 {
                 let (field_row, rect_row) = (by_field.row(y), by_rect.row(y));
@@ -215,8 +215,8 @@ fn inside_and_outside_shares_of_a_blend_make_a_whole_pixel() -> Result<(), Field
     let mut shapes = ShapeArena::default();
     let transform = AffineTransform::rotation(0.2)?;
     let shape = lowered(&field, FieldArea::INSIDE, transform, &mut shapes)?;
-    let inside = FieldRegion::new(&shape, ClipSide::Inside, [0.0, 0.0], &shapes);
-    let outside = FieldRegion::new(&shape, ClipSide::Outside, [0.0, 0.0], &shapes);
+    let inside = FieldRegion::new(&shape, ClipSide::Inside, [0.0, 0.0], &shapes)?;
+    let outside = FieldRegion::new(&shape, ClipSide::Outside, [0.0, 0.0], &shapes)?;
     let mut partial = 0;
     for y in -4..24 {
         for x in -6..34 {
@@ -266,7 +266,7 @@ fn a_rect_clipped_inside_and_outside_a_field_adds_up_to_the_unclipped_rect()
             clip,
             Placement::ROOT,
             &shapes,
-        );
+        )?;
         Ok((0..40)
             .flat_map(|y| {
                 let row = coverage.row(y);

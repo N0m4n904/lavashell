@@ -4,14 +4,14 @@ use crate::error::GpuDrawError;
 use crate::steps::RootStart;
 use crate::word_space::narrow_to_f32;
 use lavashell_draw::{
-    BackdropBlurPass, BlendMode, Brush, ExecutionPlan, FrameCache, GeometryPass, GlyphAtlas,
-    GlyphMaskKind, GradientSpec, GradientStops, InterpolationSpace, MaskPrecision,
-    OutputColorSpace, OutputHeadroom, Paint, PassKind, PositiveScalar, PrimitiveOp, PrimitivePaint,
-    PrimitiveShape, RampEncoding, RampMaskKey, RampMaskSpec, TargetStart, UnitInterval,
-    WorkingColor, WorkingTargetId,
+    BackdropBlurPass, BatchOpSegment, BlendMode, Brush, ExecutionPlan, FrameCache, GeometryPass,
+    GlyphAtlas, GlyphMaskKind, GradientSpec, GradientStops, InterpolationSpace, LoweredLeafOps,
+    MaskPrecision, OutputColorSpace, OutputHeadroom, Paint, PassKind, PositiveScalar, PrimitiveOp,
+    PrimitivePaint, PrimitiveShape, RampEncoding, RampMaskKey, RampMaskSpec, TargetStart,
+    UnitInterval, WorkingColor, WorkingTargetId,
 };
 pub(super) use prepared_ramps::PreparedSrgbRamps;
-use prepared_ramps::{CachedRamp, CachedRampOutcome};
+use prepared_ramps::{CachedRamp, CachedRampOutcome, LeafSrgbSupport};
 use std::sync::Arc;
 
 mod prepared_ramps;
@@ -76,6 +76,40 @@ pub(super) fn ramp_encoding_for(
 enum SrgbSupport {
     Eligible,
     RequiresRec2020,
+}
+
+enum OpSrgbClass<'op> {
+    Eligible,
+    Gradient(&'op Arc<GradientSpec>),
+    RequiresRec2020,
+}
+
+fn classify_op_srgb(op: &PrimitiveOp) -> OpSrgbClass<'_> {
+    if let PrimitiveShape::Glyphs(glyphs) = op.shape()
+        && matches!(
+            glyphs.run().kind(),
+            GlyphMaskKind::SubpixelRgb | GlyphMaskKind::SubpixelBgr
+        )
+    {
+        return OpSrgbClass::RequiresRec2020;
+    }
+    match op.paint() {
+        PrimitivePaint::Program(_) | PrimitivePaint::Image(_) => OpSrgbClass::RequiresRec2020,
+        PrimitivePaint::Brushed(Paint {
+            brush: Brush::Solid(color),
+            ..
+        }) => {
+            if color.to_srgb_premultiplied().is_none() {
+                OpSrgbClass::RequiresRec2020
+            } else {
+                OpSrgbClass::Eligible
+            }
+        }
+        PrimitivePaint::Brushed(Paint {
+            brush: Brush::Gradient(spec),
+            ..
+        }) => OpSrgbClass::Gradient(spec),
+    }
 }
 
 struct SrgbEligibility<'frame> {
@@ -168,44 +202,68 @@ impl SrgbEligibility<'_> {
             if !batch.blend().is_linear_srgb_target_invariant() {
                 return Ok(SrgbSupport::RequiresRec2020);
             }
-            for op in self.plan.ops_of(batch) {
-                if self.check_op(op)? == SrgbSupport::RequiresRec2020 {
-                    return Ok(SrgbSupport::RequiresRec2020);
+            for segment in self.plan.batch_segments(batch) {
+                if let Some(leaf) = segment.shared_leaf() {
+                    match self.leaf_srgb_support(leaf) {
+                        LeafSrgbSupport::Eligible => continue,
+                        LeafSrgbSupport::RequiresRec2020
+                            if matches!(segment, BatchOpSegment::SharedLeaf { .. }) =>
+                        {
+                            return Ok(SrgbSupport::RequiresRec2020);
+                        }
+                        LeafSrgbSupport::NeedsGradientCheck => {
+                            for op in segment.ops() {
+                                if let PrimitivePaint::Brushed(Paint {
+                                    brush: Brush::Gradient(spec),
+                                    ..
+                                }) = op.paint()
+                                    && self.check_gradient(spec, op)?
+                                        == SrgbSupport::RequiresRec2020
+                                {
+                                    return Ok(SrgbSupport::RequiresRec2020);
+                                }
+                            }
+                            continue;
+                        }
+                        LeafSrgbSupport::RequiresRec2020 => {}
+                    }
+                }
+                for op in segment.ops() {
+                    if self.check_op(op)? == SrgbSupport::RequiresRec2020 {
+                        return Ok(SrgbSupport::RequiresRec2020);
+                    }
                 }
             }
         }
         Ok(SrgbSupport::Eligible)
     }
 
-    fn check_op(&mut self, op: &PrimitiveOp) -> Result<SrgbSupport, GpuDrawError> {
-        if let PrimitiveShape::Glyphs(glyphs) = op.shape()
-            && matches!(
-                glyphs.run().kind(),
-                GlyphMaskKind::SubpixelRgb | GlyphMaskKind::SubpixelBgr
-            )
-        {
-            return Ok(SrgbSupport::RequiresRec2020);
+    fn leaf_srgb_support(&mut self, leaf: &LoweredLeafOps) -> LeafSrgbSupport {
+        if let Some(cached) = self.prepared_ramps.cached_leaf_srgb(leaf.lowering()) {
+            return cached;
         }
-        match op.paint() {
-            PrimitivePaint::Program(_) | PrimitivePaint::Image(_) => {
-                return Ok(SrgbSupport::RequiresRec2020);
-            }
-            PrimitivePaint::Brushed(Paint {
-                brush: Brush::Solid(color),
-                ..
-            }) => {
-                if color.to_srgb_premultiplied().is_none() {
-                    return Ok(SrgbSupport::RequiresRec2020);
+        let mut support = LeafSrgbSupport::Eligible;
+        for op in leaf.ops() {
+            match classify_op_srgb(op) {
+                OpSrgbClass::Eligible => {}
+                OpSrgbClass::Gradient(_) => support = LeafSrgbSupport::NeedsGradientCheck,
+                OpSrgbClass::RequiresRec2020 => {
+                    support = LeafSrgbSupport::RequiresRec2020;
+                    break;
                 }
             }
-            PrimitivePaint::Brushed(Paint {
-                brush: Brush::Gradient(spec),
-                ..
-            }) => {
-                return self.check_gradient(spec, op);
-            }
         }
-        Ok(SrgbSupport::Eligible)
+        self.prepared_ramps
+            .cache_leaf_srgb(leaf.lowering().clone(), support);
+        support
+    }
+
+    fn check_op(&mut self, op: &PrimitiveOp) -> Result<SrgbSupport, GpuDrawError> {
+        match classify_op_srgb(op) {
+            OpSrgbClass::Eligible => Ok(SrgbSupport::Eligible),
+            OpSrgbClass::RequiresRec2020 => Ok(SrgbSupport::RequiresRec2020),
+            OpSrgbClass::Gradient(spec) => self.check_gradient(spec, op),
+        }
     }
 
     fn check_gradient(

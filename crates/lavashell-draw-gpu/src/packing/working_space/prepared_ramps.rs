@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use lavashell_draw::{
     AtlasMaskKey, AtlasSlot, FastHashBuilder, FrameCache, GlyphMask, GradientStops,
-    InterpolationSpace, RampMaskKey, ValidatedSrgbStops,
+    InterpolationSpace, LoweringIdentity, RampMaskKey, ValidatedSrgbStops,
 };
 use std::borrow::Borrow;
 use std::collections::HashSet;
@@ -121,6 +121,13 @@ impl CachedStopsOutcome {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum LeafSrgbSupport {
+    Eligible,
+    NeedsGradientCheck,
+    RequiresRec2020,
+}
+
 #[derive(Default)]
 pub(in super::super) struct PreparedSrgbRamps {
     existing: Vec<AtlasMaskKey>,
@@ -129,6 +136,7 @@ pub(in super::super) struct PreparedSrgbRamps {
     existing_keys: HashSet<AtlasMaskKey, FastHashBuilder>,
     missing_keys: HashSet<RampMaskKey, FastHashBuilder>,
     cached_stops: FrameCache<OwnedStopsKey, CachedStopsOutcome>,
+    cached_leaves: FrameCache<LoweringIdentity, LeafSrgbSupport>,
 }
 
 impl PreparedSrgbRamps {
@@ -163,6 +171,18 @@ impl PreparedSrgbRamps {
     pub(super) fn start_frame(&mut self) {
         self.clear();
         self.cached_stops.start_frame();
+        self.cached_leaves.start_frame();
+    }
+
+    pub(super) fn cached_leaf_srgb(
+        &mut self,
+        lowering: &LoweringIdentity,
+    ) -> Option<LeafSrgbSupport> {
+        self.cached_leaves.get(lowering).copied()
+    }
+
+    pub(super) fn cache_leaf_srgb(&mut self, lowering: LoweringIdentity, support: LeafSrgbSupport) {
+        self.cached_leaves.insert(lowering, support);
     }
 
     pub(in super::super) fn take_missing(&mut self, key: &RampMaskKey) -> Option<GlyphMask> {

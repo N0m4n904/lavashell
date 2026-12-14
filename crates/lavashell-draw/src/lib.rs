@@ -97,9 +97,10 @@ pub use path::{
 pub use path_area::{FlattenedPath, PathArea, cells_inside_areas};
 pub use placement::Placement;
 pub use planner::{
-    BackdropBlurPass, CompositePass, EnclosingGroup, ExecutionPlan, FramePlanner, GeometryPass,
-    LoweringIdentity, OpenedGroup, PassKind, PlannedBatch, PlannedLeaf, PlannerMetrics,
-    PlanningScratch, TargetStart, WorkingTargetId,
+    BackdropBlurPass, BatchOpSegment, BatchOpSegments, CompositePass, EnclosingGroup,
+    ExecutionPlan, FramePlanner, GeometryPass, LoweredLeafOps, LoweringIdentity, OpenedGroup,
+    PassKind, PlanLeafOps, PlannedBatch, PlannedLeaf, PlannerMetrics, PlanningScratch, TargetStart,
+    WorkingTargetId,
 };
 pub use primitive::{LoweringScope, PathCache, PrimitiveOp, PrimitivePaint, PrimitiveShape};
 pub use program::{

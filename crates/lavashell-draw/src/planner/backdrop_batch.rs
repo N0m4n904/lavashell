@@ -6,6 +6,7 @@ use super::{
 };
 use crate::DrawError;
 use crate::geometry::{PixelExtent, PixelRect};
+use crate::placement::Placement;
 use crate::primitive::{PrimitiveOp, PrimitivePaint};
 use crate::timing::TimingLabel;
 use split::{SplitOutcome, SplitTarget, find_split_target, try_split_geometry_pass};
@@ -48,14 +49,19 @@ impl<'timing> HoistedBackdrop<'timing> {
     }
 }
 
-fn op_write_bounds(op: &PrimitiveOp, scissor: PixelRect) -> Option<PixelRect> {
-    op.visible_bounds()
+fn op_write_bounds(
+    op: &PrimitiveOp,
+    placement: Placement,
+    scissor: PixelRect,
+) -> Option<PixelRect> {
+    op.visible_bounds_with_placement(placement)
         .and_then(|bounds| bounds.intersect(scissor))
         .map(PixelRect::covered_pixels)
 }
 
 fn op_destination_read_bounds(
     op: &PrimitiveOp,
+    placement: Placement,
     scissor: PixelRect,
     extent: PixelExtent,
 ) -> Result<Option<PixelRect>, DrawError> {
@@ -66,7 +72,7 @@ fn op_destination_read_bounds(
         return Ok(None);
     };
     let Some(written) = op
-        .visible_bounds()
+        .visible_bounds_with_placement(placement)
         .and_then(|bounds| bounds.intersect(scissor))
     else {
         return Ok(None);
@@ -81,12 +87,13 @@ fn op_destination_read_bounds(
 
 fn op_footprint(
     op: &PrimitiveOp,
+    placement: Placement,
     scissor: PixelRect,
     extent: PixelExtent,
 ) -> Result<OpFootprint, DrawError> {
     Ok(OpFootprint {
-        write: op_write_bounds(op, scissor),
-        read: op_destination_read_bounds(op, scissor, extent)?,
+        write: op_write_bounds(op, placement, scissor),
+        read: op_destination_read_bounds(op, placement, scissor, extent)?,
     })
 }
 
@@ -102,6 +109,94 @@ fn ops_conflict(first: OpFootprint, second: OpFootprint) -> bool {
         || rects_overlap(first.read, second.write)
 }
 
+fn visit_op_range(
+    plan: &ExecutionPlan,
+    ops: std::ops::Range<usize>,
+    only_destination_readers: bool,
+    mut check: impl FnMut(&PrimitiveOp, Placement) -> Result<PassRelation, DrawError>,
+) -> Result<PassRelation, DrawError> {
+    for segment in plan.op_segments(ops) {
+        if only_destination_readers
+            && segment
+                .shared_leaf()
+                .is_some_and(|leaf| !leaf.reads_destination())
+        {
+            continue;
+        }
+        for op in segment.ops() {
+            if check(op, segment.op_placement(op))? == PassRelation::Dependent {
+                return Ok(PassRelation::Dependent);
+            }
+        }
+    }
+    Ok(PassRelation::Independent)
+}
+
+fn geometry_pass_relation(
+    plan: &ExecutionPlan,
+    geometry: &GeometryPass,
+    moving: &MovingFootprint<'_>,
+) -> Result<PassRelation, DrawError> {
+    let extent = plan.extent;
+    if geometry.target == moving.target {
+        if geometry.start.is_some() {
+            return Ok(PassRelation::Dependent);
+        }
+        for batch in &plan.batches[geometry.batches.clone()] {
+            let batch_box = Some(batch.bounds.covered_pixels());
+            if !batch.reads_destination
+                && !rects_overlap(batch_box, moving.footprint.write)
+                && !rects_overlap(batch_box, moving.footprint.read)
+            {
+                continue;
+            }
+            let relation = visit_op_range(plan, batch.ops.clone(), false, |op, placement| {
+                Ok(
+                    if ops_conflict(
+                        op_footprint(op, placement, geometry.scissor, extent)?,
+                        moving.footprint,
+                    ) {
+                        PassRelation::Dependent
+                    } else {
+                        PassRelation::Independent
+                    },
+                )
+            })?;
+            if relation == PassRelation::Dependent {
+                return Ok(PassRelation::Dependent);
+            }
+        }
+        return Ok(PassRelation::Independent);
+    }
+    if geometry.start == Some(TargetStart::CopyOf(moving.target))
+        && moving
+            .footprint
+            .write
+            .is_some_and(|written| written.overlaps(geometry.scissor.covered_pixels()))
+    {
+        return Ok(PassRelation::Dependent);
+    }
+    if geometry.reads_destination && reads_through_fades(&geometry.enclosing, moving.target) {
+        for batch in &plan.batches[geometry.batches.clone()] {
+            if !batch.reads_destination {
+                continue;
+            }
+            let relation = visit_op_range(plan, batch.ops.clone(), true, |op, placement| {
+                let read = op_destination_read_bounds(op, placement, geometry.scissor, extent)?;
+                Ok(if rects_overlap(moving.footprint.write, read) {
+                    PassRelation::Dependent
+                } else {
+                    PassRelation::Independent
+                })
+            })?;
+            if relation == PassRelation::Dependent {
+                return Ok(PassRelation::Dependent);
+            }
+        }
+    }
+    Ok(PassRelation::Independent)
+}
+
 fn footprint_relation_to_pass(
     plan: &ExecutionPlan,
     pass: &PassKind,
@@ -112,43 +207,7 @@ fn footprint_relation_to_pass(
     }
     let extent = plan.extent;
     match pass {
-        PassKind::Geometry(geometry) => {
-            if geometry.target == moving.target {
-                if geometry.start.is_some() {
-                    return Ok(PassRelation::Dependent);
-                }
-                for batch in &plan.batches[geometry.batches.clone()] {
-                    for op in &plan.ops[batch.ops.clone()] {
-                        if ops_conflict(
-                            op_footprint(op, geometry.scissor, extent)?,
-                            moving.footprint,
-                        ) {
-                            return Ok(PassRelation::Dependent);
-                        }
-                    }
-                }
-                return Ok(PassRelation::Independent);
-            }
-            if geometry.start == Some(TargetStart::CopyOf(moving.target))
-                && moving
-                    .footprint
-                    .write
-                    .is_some_and(|written| written.overlaps(geometry.scissor.covered_pixels()))
-            {
-                return Ok(PassRelation::Dependent);
-            }
-            if reads_through_fades(&geometry.enclosing, moving.target) {
-                for batch in &plan.batches[geometry.batches.clone()] {
-                    for op in &plan.ops[batch.ops.clone()] {
-                        let read = op_destination_read_bounds(op, geometry.scissor, extent)?;
-                        if rects_overlap(moving.footprint.write, read) {
-                            return Ok(PassRelation::Dependent);
-                        }
-                    }
-                }
-            }
-            Ok(PassRelation::Independent)
-        }
+        PassKind::Geometry(geometry) => geometry_pass_relation(plan, geometry, moving),
         PassKind::BackdropBlur(other) => {
             let other_read = other.read_area(extent)?.covered_pixels();
             if other.target == moving.target {
@@ -227,6 +286,7 @@ fn coalesce_geometry_passes(passes: &mut Vec<PassKind>, first_pass: usize) {
             && can_merge_geometry(left, right)
         {
             left.batches.end = right.batches.end;
+            left.reads_destination |= right.reads_destination;
             continue;
         }
         passes.push(pass);

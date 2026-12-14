@@ -79,7 +79,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
     ) -> Result<Vec<CurvedAxisClip>, GpuDrawError> {
         let mut clips = Vec::new();
         for clip_id in clip_stack.shape_ids() {
-            let clip_shape = self.shape(clip_id);
+            let clip_shape = self.shape(clip_id)?;
             let Some(geometry) = AxisRrectGeometry::of(&clip_shape) else {
                 continue;
             };
@@ -108,7 +108,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         if self.must_keep_op_together(op) {
             return Ok(AxisPackOutcome::Ineligible);
         }
-        let shape = self.shape(shape_id);
+        let shape = self.shape(shape_id)?;
         let Some(shape_geo) = AxisRrectGeometry::of(&shape) else {
             return Ok(AxisPackOutcome::Ineligible);
         };
@@ -332,8 +332,8 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         if self.must_keep_op_together(op) {
             return Ok(AxisPackOutcome::Ineligible);
         }
-        let outer = self.shape(outer_id);
-        let inner = self.shape(inner_id);
+        let outer = self.shape(outer_id)?;
+        let inner = self.shape(inner_id)?;
         let (Some(outer_geo), Some(inner_geo)) =
             (AxisRrectGeometry::of(&outer), AxisRrectGeometry::of(&inner))
         else {

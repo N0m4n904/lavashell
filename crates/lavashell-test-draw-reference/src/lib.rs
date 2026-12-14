@@ -189,7 +189,7 @@ impl ReferenceBackend {
                     &mut at[0],
                     &open_groups(below, blur.enclosing_groups()),
                     &Backdrop {
-                        region: shapes.shape(blur.region()),
+                        region: shapes.shape(blur.region()).ok_or(DrawError::MissingShape)?,
                         clip: blur.clip(),
                         placement: blur.placement(),
                         plan: blur.plan(),

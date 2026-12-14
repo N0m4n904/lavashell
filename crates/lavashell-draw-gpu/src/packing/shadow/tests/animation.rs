@@ -456,6 +456,13 @@ fn retained_leaf_shadow_caches_immediately_across_space_relocation_and_reuses_re
     let shadow_leaf = RetainedLeaf::record(|leaf| {
         leaf.rounded_shadow(shadow);
     })?;
+    let mut cooling = session.begin(extent);
+    cooling.draw(|leaf| {
+        leaf.place_retained(&tail);
+    });
+    let cooling_plan = planner.plan(cooling.finish_borrowed())?;
+    pack_srgb_frame(&mut packer, &cooling_plan)?;
+
     let mut hovered = session.begin(extent);
     hovered.draw(|leaf| {
         leaf.place_retained(&tail);

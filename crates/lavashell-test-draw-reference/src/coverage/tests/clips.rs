@@ -47,7 +47,7 @@ fn coverage_under(
     let mut draft = session.begin(PixelExtent::new(32, 32)?);
     draft.draw(|leaf| leaf.clipped(clip, fill));
     let plan = FramePlanner::default().plan(draft.finish_borrowed())?;
-    let coverage = coverage_of_primitive(first_op(&plan)?, plan.shapes());
+    let coverage = coverage_of_primitive(first_op(&plan)?, plan.shapes())?;
     Ok((pixels.iter())
         .map(|&(x, y)| coverage.row(y).at(x))
         .collect())

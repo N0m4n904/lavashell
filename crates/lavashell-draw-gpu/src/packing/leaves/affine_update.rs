@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{LeafHeader, PackedLeaf, PackedLeafParts};
+use super::{LeafHeader, PackedLeaf, PackedLeafParts, PlanLeafView, StoredLeafOps};
 use crate::error::GpuDrawError;
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::packing::Packing;
@@ -29,10 +29,11 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         plan: &ExecutionPlan,
         leaf: &PlannedLeaf,
     ) -> Result<Option<(PackedLeaf<Sampling>, LeafHeader)>, GpuDrawError> {
-        let ops = &plan.ops()[leaf.ops()];
+        let leaf_view = PlanLeafView::of(plan, leaf);
+        let ops = leaf_view.ops();
         if packed.working_space != self.working_space
             || ops.is_empty()
-            || packed.ops.len() != ops.len()
+            || packed.ops.ops().len() != ops.len()
         {
             return Ok(None);
         }
@@ -42,13 +43,13 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         }
         let mut mapped = [None; HEADER_RECORDS];
         let mut updates = Vec::with_capacity(ops.len());
-        for (op_index, (old_op, new_op)) in packed.ops.iter().zip(ops).enumerate() {
+        for (op_index, old_op) in packed.ops.ops().iter().enumerate() {
             let Some(update) = self.plan_affine_op_update(
                 packed,
                 old_header,
                 op_index,
                 old_op,
-                new_op,
+                leaf_view,
                 &mut mapped,
             )?
             else {
@@ -83,8 +84,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             PackedLeaf::new(PackedLeafParts {
                 working_space: packed.working_space,
                 lowering: leaf.lowering().cloned(),
-                ops: ops.to_vec(),
-                shapes: packed.shapes.clone(),
+                ops: StoredLeafOps::from_plan(plan, leaf)?,
                 path_mask_support: packed.path_mask_support.clone(),
                 inputs: packed.inputs.clone(),
                 pieces,
@@ -101,9 +101,11 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         old_header: &[Placement],
         op_index: usize,
         old_op: &PrimitiveOp,
-        new_op: &PrimitiveOp,
+        leaf_view: PlanLeafView<'_>,
         mapped: &mut [Option<Placement>; HEADER_RECORDS],
     ) -> Result<Option<AffineOpUpdate>, GpuDrawError> {
+        let new_op = &leaf_view.ops()[op_index];
+        let new_placement = leaf_view.op_placement(new_op);
         if old_op.clip().is_some()
             || new_op.clip().is_some()
             || old_op.paint() != new_op.paint()
@@ -144,7 +146,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         let Some(quad) = new_op.visible_local_bounds().map(PixelRect::covered_pixels) else {
             return Ok(None);
         };
-        if self.placement_clip_path_mask_support(new_op.placement(), quad)?
+        if self.placement_clip_path_mask_support(new_placement, quad)?
             != PathMaskClipSupport::Allowed
         {
             return Ok(None);
@@ -152,12 +154,13 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         let Some((origin, inverse_to_device)) = PathMaskSpec::affine_mapping(new_path) else {
             return Ok(None);
         };
-        let Some(slot) = old_header.iter().position(|&p| p == old_op.placement()) else {
+        let old_placement = packed.ops.op_placement(old_op);
+        let Some(slot) = old_header.iter().position(|&p| p == old_placement) else {
             return Ok(None);
         };
         match mapped[slot] {
-            None => mapped[slot] = Some(new_op.placement()),
-            Some(existing) if existing == new_op.placement() => {}
+            None => mapped[slot] = Some(new_placement),
+            Some(existing) if existing == new_placement => {}
             Some(_) => return Ok(None),
         }
         let record = affine_mask_record(tile, origin, inverse_to_device)?;

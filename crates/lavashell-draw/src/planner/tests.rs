@@ -104,7 +104,7 @@ fn planner_folds_disjoint_opacity_groups_and_renders_overlapping_ones_offscreen(
     assert_eq!(disjoint.metrics().folded_groups, 1);
     assert_eq!(disjoint.metrics().offscreen_targets, 0);
     assert!(
-        (disjoint.ops.iter()).all(|op| op.group_opacity().map(UnitInterval::get) == Some(0.5)),
+        (disjoint.ops().iter()).all(|op| op.group_opacity().map(UnitInterval::get) == Some(0.5)),
         "folded ops keep the group opacity apart from their paint"
     );
 
@@ -116,7 +116,7 @@ fn planner_folds_disjoint_opacity_groups_and_renders_overlapping_ones_offscreen(
     let overlapping = plan_of_group([sharp(0.0, 0.0, 30.0, 30.0)?, sharp(15.0, 0.0, 45.0, 30.0)?])?;
     assert_eq!(overlapping.metrics().folded_groups, 0);
     assert_eq!(overlapping.metrics().offscreen_targets, 1);
-    assert!((overlapping.ops.iter()).all(|op| op.group_opacity().is_none()));
+    assert!((overlapping.ops().iter()).all(|op| op.group_opacity().is_none()));
     assert_eq!(
         only_composite(&overlapping)?.bounds(),
         rect(0.0, 0.0, 45.0, 30.0)?
@@ -335,9 +335,11 @@ fn clip_stack_keeps_every_clip_that_its_bounds_do_not_draw_exactly() -> Result<(
     };
     let turned_inner = RoundedRectShape::new(inner, turn)?;
     let clip = op.clip().ok_or(PlanTestFailure::UnexpectedPasses)?;
-    assert_eq!(plan.shapes().clip_shapes(clip), [turned_inner]);
-    let shapes: Vec<_> = clip.shape_ids().map(|id| plan.shapes().shape(id)).collect();
-    assert_eq!(shapes, [&turned_inner]);
+    assert_eq!(plan.shapes().clip_shapes(clip), Some(&[turned_inner][..]));
+    let shapes: Vec<_> = (clip.shape_ids())
+        .map(|id| plan.shapes().shape(id))
+        .collect();
+    assert_eq!(shapes, [Some(&turned_inner)]);
     assert_eq!(clip.bounds(), outer.rect.intersect(turned_inner.bounds()));
     Ok(())
 }
@@ -405,7 +407,7 @@ fn plan_into_reuses_its_buffers_and_matches_the_plan_from_a_fresh_planner()
     let buffers = (
         plan.passes.as_ptr(),
         plan.batches.as_ptr(),
-        plan.ops.as_ptr(),
+        plan.direct_ops.as_ptr(),
     );
     for _frame in 0..8 {
         record_and_plan(&mut planner, &mut plan)?;
@@ -417,7 +419,7 @@ fn plan_into_reuses_its_buffers_and_matches_the_plan_from_a_fresh_planner()
         (
             plan.passes.as_ptr(),
             plan.batches.as_ptr(),
-            plan.ops.as_ptr()
+            plan.direct_ops.as_ptr()
         ),
         buffers
     );

@@ -46,25 +46,38 @@ impl FieldRegion {
         side: ClipSide,
         to_local: [f64; 2],
         shapes: &ShapeArena,
-    ) -> Self {
+    ) -> Result<Self, lavashell_draw::DrawError> {
         let member_regions = (shape.members().iter())
             .map(|member| {
-                let region = match member.exact()? {
+                let Some(exact) = member.exact() else {
+                    return Ok(None);
+                };
+                let region = match exact {
                     ExactMemberArea::Rings(rings) => {
-                        let rings: Vec<_> = rings.iter().map(|ring| shapes.shape(*ring)).collect();
-                        CoverageRegion::rings(&rings, side)?
+                        let rings: Vec<_> = rings
+                            .iter()
+                            .map(|ring| {
+                                shapes
+                                    .shape(*ring)
+                                    .ok_or(lavashell_draw::DrawError::MissingShape)
+                            })
+                            .collect::<Result<_, _>>()?;
+                        let Some(region) = CoverageRegion::rings(&rings, side) else {
+                            return Ok(None);
+                        };
+                        region
                     }
                     ExactMemberArea::Polygon(polygon) => CoverageRegion::path(polygon, side),
                 };
-                Some(region.moved_to_local(to_local))
+                Ok(Some(region.moved_to_local(to_local)))
             })
-            .collect();
-        Self {
+            .collect::<Result<_, lavashell_draw::DrawError>>()?;
+        Ok(Self {
             shape: shape.clone(),
             side,
             to_local,
             member_regions,
-        }
+        })
     }
 
     pub(super) const fn side(&self) -> ClipSide {

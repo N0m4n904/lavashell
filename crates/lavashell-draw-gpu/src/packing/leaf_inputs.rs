@@ -1,10 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{Packing, RangeId};
+use crate::error::GpuDrawError;
 use crate::frame_inputs::{ExternalSamplingKey, SampledExternal};
 use crate::uploaded_images::ImageUse;
 use lavashell_draw::{
-    AtlasMaskKey, AtlasSlot, ClipStack, ExternalImageId, ExternalToneMap, ImageHandle, ImageSource,
-    OutlineClip, ResidentHandle, RoundedRectShape, SampledTransfer, ShapeId,
+    AtlasMaskKey, AtlasSlot, ClipStack, DrawError, ExternalImageId, ExternalToneMap, ImageHandle,
+    ImageSource, OutlineClip, ResidentHandle, RoundedRectShape, SampledTransfer, ShapeId,
 };
 
 #[derive(Clone, Debug, PartialEq)]
@@ -33,8 +34,11 @@ impl<'frame, Sampling: ExternalSamplingKey> Packing<'frame, Sampling> {
         }
     }
 
-    pub(super) fn shape(&self, id: ShapeId) -> RoundedRectShape {
-        *self.shapes.shape(id)
+    pub(super) fn shape(&self, id: ShapeId) -> Result<RoundedRectShape, GpuDrawError> {
+        self.shapes
+            .shape(id)
+            .copied()
+            .ok_or_else(|| GpuDrawError::from(DrawError::MissingShape))
     }
 
     pub(super) fn clips_of(&self, clip: ClipStack) -> &'frame [OutlineClip] {

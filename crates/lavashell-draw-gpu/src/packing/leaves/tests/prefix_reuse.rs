@@ -369,3 +369,127 @@ fn outgrowing_held_blocks_relocates_base_address_and_repacks_without_stale_point
     assert_range_matches(&packed_grown, &fresh_grown);
     Ok(())
 }
+
+#[test]
+fn changed_op_zero_reuses_unchanged_tail_ops_and_matches_fresh_pack()
+-> Result<(), LeafPackTestFailure> {
+    let atlas_side = 256;
+    let bar_a = RoundedRect::new(
+        PixelRect::from_origin_size(2.0, 2.0, 8.0, 14.0)?,
+        CornerRadii::uniform(2.0)?,
+    );
+    let bar_b = RoundedRect::new(
+        PixelRect::from_origin_size(2.0, 2.0, 8.0, 28.0)?,
+        CornerRadii::uniform(2.0)?,
+    );
+    let bar_sharp = RoundedRect::sharp(PixelRect::from_origin_size(2.0, 2.0, 8.0, 20.0)?);
+    let badge = RoundedRect::new(
+        PixelRect::from_origin_size(40.0, 4.0, 20.0, 16.0)?,
+        CornerRadii::uniform(5.0)?,
+    );
+    let icon = curved_path(12.0)?;
+    let bar_paint = Paint::solid(WorkingColor::from_srgb_u8(64, 190, 240, 255));
+    let bar_alt = Paint::solid(WorkingColor::from_srgb_u8(240, 140, 64, 255));
+    let ramp_paint = gradient_paint()?;
+    let badge_paint = Paint::solid(WorkingColor::from_srgb_u8(90, 120, 210, 255));
+
+    let frame_1 = RetainedLeaf::record(|leaf| {
+        leaf.fill_rounded_rect(bar_a, bar_paint.clone());
+        leaf.fill_path(Arc::clone(&icon), FillRule::NonZero, ramp_paint.clone());
+        leaf.fill_rounded_rect(badge, badge_paint.clone());
+    })?;
+    let resident_id = frame_1.resident_id().clone();
+    let frame_2 = RetainedLeaf::record_with_resident_id(resident_id.clone(), |leaf| {
+        leaf.fill_rounded_rect(bar_b, bar_alt.clone());
+        leaf.fill_path(Arc::clone(&icon), FillRule::NonZero, ramp_paint.clone());
+        leaf.fill_rounded_rect(badge, badge_paint.clone());
+    })?;
+    let frame_3 = RetainedLeaf::record_with_resident_id(resident_id, |leaf| {
+        leaf.fill_rounded_rect(bar_sharp, bar_paint.clone());
+        leaf.fill_path(Arc::clone(&icon), FillRule::NonZero, ramp_paint.clone());
+        leaf.fill_rounded_rect(badge, badge_paint.clone());
+    })?;
+
+    let mut packer = SurfacePacker::new(atlas_side)?;
+    pack_leaf_at(&mut packer, &frame_1, [8.0, 8.0], None, true)?;
+    let (blocks_1, packed_1) = resident_blocks_and_packed(&packer, &frame_1)?;
+    assert_eq!(packed_1.inputs.len(), 2);
+
+    let fresh_at = |leaf: &RetainedLeaf,
+                    offset: [f64; 2],
+                    target_block: usize|
+     -> Result<Arc<PackedLeaf<StandInSampling>>, LeafPackTestFailure> {
+        let mut fresh = SurfacePacker::new(atlas_side)?;
+        if target_block > 0 {
+            assert_eq!(fresh.space.allocate(target_block), 0);
+        }
+        pack_leaf_at(&mut fresh, leaf, offset, None, true)?;
+        let (blocks, result) = resident_blocks_and_packed(&fresh, leaf)?;
+        assert_eq!(blocks.start, target_block);
+        Ok(result)
+    };
+
+    pack_leaf_at(&mut packer, &frame_2, [8.0, 8.0], None, true)?;
+    let (blocks_2, packed_2) = resident_blocks_and_packed(&packer, &frame_2)?;
+    assert_eq!(blocks_2, blocks_1);
+    assert_eq!(packer.frame.mask_uploads.len(), 0);
+    assert_eq!(packed_2.op_ends[1..], packed_1.op_ends[1..]);
+    let fresh_2 = fresh_at(&frame_2, [8.0, 8.0], blocks_2.start)?;
+    assert_range_matches(&packed_2, &fresh_2);
+
+    pack_leaf_at(&mut packer, &frame_3, [8.0, 24.0], None, true)?;
+    let (blocks_3, packed_3) = resident_blocks_and_packed(&packer, &frame_3)?;
+    assert_eq!(blocks_3, blocks_1);
+    assert_eq!(packer.frame.mask_uploads.len(), 0);
+    let fresh_3 = fresh_at(&frame_3, [8.0, 24.0], blocks_3.start)?;
+    assert_range_matches(&packed_3, &fresh_3);
+    Ok(())
+}
+
+#[test]
+fn shared_rounded_placement_clip_at_origin_repacks_tail_ops_bit_for_bit()
+-> Result<(), LeafPackTestFailure> {
+    let outer_clip = RoundedRect::new(
+        PixelRect::from_origin_size(0.0, 0.0, 48.0, 48.0)?,
+        CornerRadii::uniform(12.0)?,
+    );
+    let corner_a = RoundedRect::sharp(PixelRect::from_origin_size(0.0, 0.0, 24.0, 24.0)?);
+    let interior_a = RoundedRect::sharp(PixelRect::from_origin_size(14.0, 14.0, 12.0, 12.0)?);
+    let rounded_a = RoundedRect::new(
+        PixelRect::from_origin_size(0.0, 0.0, 24.0, 24.0)?,
+        CornerRadii::uniform(6.0)?,
+    );
+    let corner_b = RoundedRect::sharp(PixelRect::from_origin_size(24.0, 0.0, 24.0, 24.0)?);
+    let blue = Paint::solid(WorkingColor::from_srgb_u8(60, 140, 220, 255));
+    let coral = Paint::solid(WorkingColor::from_srgb_u8(220, 90, 70, 255));
+
+    let frame_1 = RetainedLeaf::record(|leaf| {
+        leaf.fill_rounded_rect(corner_a, blue.clone());
+        leaf.fill_rounded_rect(corner_b, coral.clone());
+    })?;
+    let resident_id = frame_1.resident_id().clone();
+    let frame_2_unpromoted = RetainedLeaf::record_with_resident_id(resident_id.clone(), |leaf| {
+        leaf.fill_rounded_rect(interior_a, blue.clone());
+        leaf.fill_rounded_rect(corner_b, coral.clone());
+    })?;
+    let frame_3_rounded = RetainedLeaf::record_with_resident_id(resident_id, |leaf| {
+        leaf.fill_rounded_rect(rounded_a, blue.clone());
+        leaf.fill_rounded_rect(corner_b, coral.clone());
+    })?;
+
+    let mut packer = SurfacePacker::new(SIDE)?;
+    pack_leaf_at(&mut packer, &frame_1, [0.0, 0.0], Some(outer_clip), true)?;
+    let packed_1 = resident_packed(&packer, &frame_1)?;
+    assert_ne!(
+        packed_1.op_ends[1].reuse,
+        crate::packing::leaves::prefix_reuse::OpReuseEligibility::PrefixAndTail
+    );
+
+    for mutated in [&frame_2_unpromoted, &frame_3_rounded] {
+        pack_leaf_at(&mut packer, mutated, [0.0, 0.0], Some(outer_clip), true)?;
+        let (blocks, actual) = resident_blocks_and_packed(&packer, mutated)?;
+        let fresh = fresh_packed_at_block(mutated, [0.0, 0.0], Some(outer_clip), blocks.start)?;
+        assert_range_matches(&actual, &fresh);
+    }
+    Ok(())
+}

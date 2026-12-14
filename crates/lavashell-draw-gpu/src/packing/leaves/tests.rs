@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod lowering_shortcut;
 mod prefix_reuse;
+mod retention_and_runs;
 
 use super::*;
 use crate::error::GpuDrawError;
@@ -140,16 +141,20 @@ fn uncommitted_scroll_and_eviction_roll_back_cleanly_on_the_next_frame()
         committed_header
     );
 
+    pack_leaf_at(&mut packer, &second, [4.0, 8.0], None, true)?;
+    assert!(packer.space.leaf(&first_key).is_some());
+
     pack_leaf_at(&mut packer, &second, [4.0, 8.0], None, false)?;
     assert!(packer.space.leaf(&first_key).is_none());
 
     pack_leaf_at(&mut packer, &first, [4.0, 8.0], None, true)?;
-    assert_eq!(packer.space.end(), committed_end);
     assert!(Arc::ptr_eq(
         &committed_packed,
         &resident_packed(&packer, &first)?
     ));
     assert_eq!(packer.frame.space_writes, Vec::new());
+    pack_leaf_at(&mut packer, &first, [4.0, 8.0], None, true)?;
+    assert_eq!(packer.space.end(), committed_end);
     Ok(())
 }
 
@@ -284,7 +289,6 @@ fn clone_packed_with_range(
         working_space: source.working_space,
         lowering: source.lowering.clone(),
         ops: source.ops.clone(),
-        shapes: source.shapes.clone(),
         path_mask_support: source.path_mask_support.clone(),
         inputs: source.inputs.clone(),
         pieces: source.pieces.clone(),
@@ -320,9 +324,8 @@ fn body_placement_leaf_with_clip_repacks_instead_of_reusing_stale_body_records()
         )
     };
     let mut range = RangePack::default();
-    range
-        .placement_at
-        .extend([(initial.ops[0].placement(), 0_u32)]);
+    let op_placement = initial.ops.op_placement(&initial.ops.ops()[0]);
+    range.placement_at.extend([(op_placement, 0_u32)]);
     let body_placed = clone_packed_with_range(&initial, range.take_packed_leaf());
     packer.space.hold_leaf(
         key,
@@ -361,7 +364,7 @@ fn unmapped_header_slot_prevents_leaf_reuse() -> Result<(), LeafPackTestFailure>
     let mut range = RangePack::default();
     range.words = initial.range.words.clone();
     range.instances = initial.range.instances.clone();
-    let op_placement = initial.ops[0].placement();
+    let op_placement = initial.ops.op_placement(&initial.ops.ops()[0]);
     range.header.push(op_placement);
     range.header.push(Placement::ROOT);
     range

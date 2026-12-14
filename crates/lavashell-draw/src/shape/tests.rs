@@ -19,7 +19,7 @@ fn sharp_clips_at_one_place_in_the_arena_differ_by_their_bounds() -> Result<(), 
     let left = sharp_clip(&mut shapes, [0.0, 0.0, 8.0, 8.0])?;
     let right = sharp_clip(&mut shapes, [8.0, 0.0, 16.0, 8.0])?;
     let left_again = sharp_clip(&mut shapes, [0.0, 0.0, 8.0, 8.0])?;
-    assert!(left.is_some_and(|clip| shapes.clip_shapes(clip).is_empty()));
+    assert!(left.is_some_and(|clip| shapes.clip_shapes(clip) == Some(&[][..])));
     assert_ne!(left, right);
     assert_eq!(left, left_again);
     let clips: HashMap<_, _> = [(left, "left"), (right, "right")].into_iter().collect();
@@ -67,9 +67,19 @@ fn shape_arena_snapshot_matches_identical_shapes_and_clips_at_shifted_indices()
     let start_outline = first_arena.outline_clip_count();
     let first_id = first_arena.push(shape);
     let first_clip = first_arena.clip_within(None, shape);
-    let snapshot = first_arena.snapshot(
-        start_shape..first_arena.shape_count(),
-        start_outline..first_arena.outline_clip_count(),
+    let snapshot = first_arena
+        .snapshot(
+            start_shape..first_arena.shape_count(),
+            start_outline..first_arena.outline_clip_count(),
+        )
+        .ok_or(DrawError::MissingShape)?;
+    assert!(
+        first_arena
+            .snapshot(
+                start_shape..first_arena.shape_count() + 1,
+                start_outline..first_arena.outline_clip_count(),
+            )
+            .is_none()
     );
 
     let mut second_arena = ShapeArena::default();

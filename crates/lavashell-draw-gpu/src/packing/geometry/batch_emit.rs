@@ -1,0 +1,318 @@
+// SPDX-License-Identifier: GPL-3.0-only
+use super::PlacedOp;
+use super::clustered::BatchSink;
+use crate::error::GpuDrawError;
+use crate::frame_inputs::ExternalSamplingKey;
+use crate::packing::leaves::{LeafClipInterior, LeafPiecesCursor, OpPieces, leaf_clip_interior};
+use crate::packing::runs::{PieceBlend, RunPiece};
+use crate::packing::{Packing, RangeId};
+use crate::steps::PassStart;
+use lavashell_draw::{
+    BatchOpSegment, BlendMode, DeviceProgramRead, ExecutionPlan, GeometryPass, LoweredLeafOps,
+    PixelRange, Placement, PlannedBatch, PrimitiveOp, PrimitivePaint, ShapeArena,
+};
+use std::sync::Arc;
+
+pub(super) struct BatchEmitContext<'ctx, Sampling> {
+    pub(super) geometry: &'ctx GeometryPass,
+    pub(super) plan: &'ctx ExecutionPlan,
+    pub(super) written: &'ctx PixelRange,
+    pub(super) start: &'ctx mut Option<PassStart>,
+    pub(super) overwrite_clear: &'ctx mut Option<PixelRange>,
+    pub(super) sink: &'ctx mut BatchSink<'ctx, Sampling>,
+}
+
+#[derive(Clone, Copy)]
+struct SharedLeafSegment<'seg> {
+    leaf_index: usize,
+    leaf: &'seg LoweredLeafOps,
+    shape_base: usize,
+    outline_base: usize,
+    placement: Placement,
+}
+
+#[derive(Clone, Copy)]
+enum EmittedOp<'op> {
+    Direct(&'op PrimitiveOp),
+    Shared {
+        op: &'op PrimitiveOp,
+        shapes: &'op ShapeArena,
+        shape_base: usize,
+        outline_base: usize,
+        placement: Placement,
+    },
+}
+
+impl<'op> EmittedOp<'op> {
+    const fn op(self) -> &'op PrimitiveOp {
+        match self {
+            Self::Direct(op) | Self::Shared { op, .. } => op,
+        }
+    }
+
+    const fn placement(self) -> Placement {
+        match self {
+            Self::Direct(op) => op.placement(),
+            Self::Shared { placement, .. } => placement,
+        }
+    }
+
+    fn shapes<'a>(self, frame_shapes: &'a ShapeArena) -> &'a ShapeArena
+    where
+        'op: 'a,
+    {
+        match self {
+            Self::Direct(_) => frame_shapes,
+            Self::Shared { shapes, .. } => shapes,
+        }
+    }
+
+    fn with_rebased<T>(self, use_op: impl FnOnce(&PrimitiveOp) -> T) -> T {
+        match self {
+            Self::Direct(op) => use_op(op),
+            Self::Shared {
+                op,
+                shape_base,
+                outline_base,
+                placement,
+                ..
+            } => {
+                let rebased = op.rebased(shape_base, outline_base, placement);
+                use_op(&rebased)
+            }
+        }
+    }
+}
+
+impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
+    pub(super) fn emit_batch(
+        &mut self,
+        batch: &PlannedBatch,
+        current_leaf: &mut Option<LeafPiecesCursor<Sampling>>,
+        ctx: &mut BatchEmitContext<'_, Sampling>,
+    ) -> Result<(), GpuDrawError> {
+        let blend = batch.blend();
+        for segment in ctx.plan.batch_segments(batch) {
+            match segment {
+                BatchOpSegment::Direct { op_start, ops } => {
+                    for (offset, op) in ops.iter().enumerate() {
+                        self.emit_direct_op(op_start + offset, op, blend, current_leaf, ctx)?;
+                    }
+                }
+                BatchOpSegment::SharedLeaf {
+                    leaf_index,
+                    leaf,
+                    shape_base,
+                    outline_base,
+                    placement,
+                } => {
+                    self.emit_shared_leaf(
+                        SharedLeafSegment {
+                            leaf_index,
+                            leaf,
+                            shape_base,
+                            outline_base,
+                            placement,
+                        },
+                        blend,
+                        ctx,
+                    )?;
+                }
+                BatchOpSegment::SharedSlice {
+                    op_start,
+                    slice_start,
+                    leaf,
+                    shape_base,
+                    outline_base,
+                    placement,
+                    len,
+                } => {
+                    for (offset, op) in leaf.ops()[slice_start..slice_start + len]
+                        .iter()
+                        .enumerate()
+                    {
+                        let rebased = op.rebased(shape_base, outline_base, placement);
+                        self.emit_direct_op(op_start + offset, &rebased, blend, current_leaf, ctx)?;
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn emit_shared_leaf(
+        &mut self,
+        segment: SharedLeafSegment<'_>,
+        blend: BlendMode,
+        ctx: &mut BatchEmitContext<'_, Sampling>,
+    ) -> Result<(), GpuDrawError> {
+        let Some(placed) = self.data.leaves.get(segment.leaf_index) else {
+            return self.emit_shared_leaf_direct(segment, blend, ctx);
+        };
+        let packed = Arc::clone(&placed.packed);
+        let clip_interior = leaf_clip_interior(self, &packed, segment.placement)?;
+        let range = RangeId::Leaf(segment.leaf_index);
+        if !segment.leaf.reads_destination()
+            && ctx.overwrite_clear.is_none()
+            && packed.pieces.len() == segment.leaf.ops().len()
+            && let LeafClipInterior::ZeroNeeds {
+                placement: fast_placement,
+                encloses_box,
+            } = clip_interior
+            && fast_placement == segment.placement
+        {
+            let src_or_src_over = matches!(blend, BlendMode::SrcOver | BlendMode::Src);
+            for piece in &packed.cached_run_pieces {
+                let drawn = if encloses_box {
+                    piece.drawn.translated_by(segment.placement)
+                } else {
+                    piece.drawn.placed_by(segment.placement)
+                };
+                let piece_blend = if src_or_src_over && piece.overwrite_if_src_or_src_over {
+                    PieceBlend::Overwrite
+                } else {
+                    PieceBlend::Batch
+                };
+                ctx.sink.add_piece(
+                    RunPiece {
+                        coverage: piece.coverage,
+                        blend: piece_blend,
+                        source: piece.source.clone(),
+                        drawn,
+                        range,
+                        instances: piece.instances.clone(),
+                        needs: piece.needs,
+                    },
+                    self.extent,
+                    ctx.written,
+                );
+            }
+            return Ok(());
+        }
+        for (local_index, op) in segment.leaf.ops().iter().enumerate() {
+            let emitted = EmittedOp::Shared {
+                op,
+                shapes: segment.leaf.shapes(),
+                shape_base: segment.shape_base,
+                outline_base: segment.outline_base,
+                placement: segment.placement,
+            };
+            let (op_pieces, op_clip_interior) = match packed.pieces.get(local_index) {
+                Some(pieces) => (
+                    OpPieces::Leaf {
+                        range,
+                        pieces: pieces.as_slice(),
+                    },
+                    clip_interior,
+                ),
+                None => (
+                    OpPieces::Frame(emitted.with_rebased(|rebased| self.op_pieces(rebased))?),
+                    LeafClipInterior::PerPiece,
+                ),
+            };
+            self.emit_op_pieces(emitted, blend, op_pieces, op_clip_interior, ctx)?;
+        }
+        Ok(())
+    }
+
+    fn emit_shared_leaf_direct(
+        &mut self,
+        segment: SharedLeafSegment<'_>,
+        blend: BlendMode,
+        ctx: &mut BatchEmitContext<'_, Sampling>,
+    ) -> Result<(), GpuDrawError> {
+        for op in segment.leaf.ops() {
+            let emitted = EmittedOp::Shared {
+                op,
+                shapes: segment.leaf.shapes(),
+                shape_base: segment.shape_base,
+                outline_base: segment.outline_base,
+                placement: segment.placement,
+            };
+            let op_pieces =
+                OpPieces::Frame(emitted.with_rebased(|rebased| self.op_pieces(rebased))?);
+            self.emit_op_pieces(emitted, blend, op_pieces, LeafClipInterior::PerPiece, ctx)?;
+        }
+        Ok(())
+    }
+
+    fn emit_direct_op(
+        &mut self,
+        index: usize,
+        op: &PrimitiveOp,
+        blend: BlendMode,
+        current_leaf: &mut Option<LeafPiecesCursor<Sampling>>,
+        ctx: &mut BatchEmitContext<'_, Sampling>,
+    ) -> Result<(), GpuDrawError> {
+        let (op_pieces, clip_interior) =
+            match LeafPiecesCursor::select(current_leaf, self, ctx.plan, index)? {
+                Some(selected) => selected,
+                None => (
+                    OpPieces::Frame(self.op_pieces(op)?),
+                    LeafClipInterior::PerPiece,
+                ),
+            };
+        self.emit_op_pieces(EmittedOp::Direct(op), blend, op_pieces, clip_interior, ctx)
+    }
+
+    fn emit_op_pieces(
+        &mut self,
+        emitted: EmittedOp<'_>,
+        blend: BlendMode,
+        op_pieces: OpPieces<'_, Sampling>,
+        clip_interior: LeafClipInterior,
+        ctx: &mut BatchEmitContext<'_, Sampling>,
+    ) -> Result<(), GpuDrawError> {
+        let op = emitted.op();
+        if let PrimitivePaint::Program(call) = op.paint()
+            && let DeviceProgramRead::Destination { reach, blur } = call.read()
+        {
+            let sight = emitted.with_rebased(|rebased| {
+                self.sight_run(
+                    rebased,
+                    call,
+                    reach,
+                    blur,
+                    ctx.geometry,
+                    op_pieces.into_owned_pieces(),
+                )
+            })?;
+            if let Some(sight) = sight {
+                *ctx.overwrite_clear = None;
+                ctx.sink.add_closed(self, ctx.written, sight)?;
+            }
+            return Ok(());
+        }
+        if op_pieces.is_empty() {
+            return Ok(());
+        }
+        if let Some(clear_range) = ctx.overwrite_clear.take()
+            && let Some(run) = emitted.with_rebased(|rebased| {
+                op_pieces.with_patched_slice(|slice| {
+                    self.try_overwrite_clear_run(rebased, blend, &clear_range, ctx.written, slice)
+                })
+            })?
+        {
+            if matches!(ctx.start, Some(PassStart::Clear(_)))
+                && let Some(PassStart::Clear(clear)) = ctx.start.take()
+            {
+                *ctx.start = Some(PassStart::ClearReplaced(clear));
+            }
+            ctx.sink.add_closed(self, ctx.written, run)?;
+            return Ok(());
+        }
+        let shapes = emitted.shapes(self.shapes);
+        self.add_op_pieces(
+            PlacedOp {
+                op,
+                placement: emitted.placement(),
+                shapes,
+            },
+            blend,
+            &op_pieces,
+            clip_interior,
+            ctx.sink,
+            ctx.written,
+        )
+    }
+}

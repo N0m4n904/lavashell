@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{
     HoistedBackdrop, MovingFootprint, OpFootprint, PassRelation, compatible_geometry_header,
-    footprint_relation_to_pass, op_footprint, ops_conflict, pass_relation,
+    footprint_relation_to_pass, op_footprint, ops_conflict, pass_relation, visit_op_range,
 };
 use crate::DrawError;
 use crate::geometry::PixelRect;
@@ -44,6 +44,7 @@ fn build_batches(
     for (offset, op) in ops.iter().enumerate() {
         let bounds = op.visible_bounds()?.intersect(scissor)?;
         let blend = op.blend();
+        let reads_destination = op.reads_destination();
         let end = first_op + offset + 1;
         match batches.last_mut() {
             Some(last)
@@ -53,11 +54,13 @@ fn build_batches(
             {
                 last.bounds = last.bounds.union(bounds);
                 last.ops.end = end;
+                last.reads_destination |= reads_destination;
             }
             _ => batches.push(PlannedBatch {
                 blend,
                 bounds,
                 ops: end - 1..end,
+                reads_destination,
             }),
         }
     }
@@ -111,6 +114,48 @@ pub(super) fn find_split_target(
     Ok(None)
 }
 
+struct SplitFootprints {
+    footprints: Vec<OpFootprint>,
+    is_early: Vec<bool>,
+}
+
+fn collect_split_footprints(
+    plan: &ExecutionPlan,
+    ops: Range<usize>,
+    scissor: PixelRect,
+    hoisted: &HoistedBackdrop<'_>,
+) -> Result<Option<SplitFootprints>, DrawError> {
+    let op_count = ops.len();
+    let extent = plan.extent;
+    let mut footprints = Vec::with_capacity(op_count);
+    let mut is_early = vec![false; op_count];
+    let mut op_offset = 0;
+    let relation = visit_op_range(plan, ops, false, |op, placement| {
+        let footprint = op_footprint(op, placement, scissor, extent)?;
+        if footprint
+            .read
+            .is_some_and(|read| read.overlaps(hoisted.written))
+        {
+            return Ok(PassRelation::Dependent);
+        }
+        if footprint
+            .write
+            .is_some_and(|written| written.overlaps(hoisted.read))
+        {
+            is_early[op_offset] = true;
+        }
+        footprints.push(footprint);
+        op_offset += 1;
+        Ok(PassRelation::Independent)
+    })?;
+    Ok(
+        (relation == PassRelation::Independent).then_some(SplitFootprints {
+            footprints,
+            is_early,
+        }),
+    )
+}
+
 fn select_early_ops(
     plan: &ExecutionPlan,
     pair: SplitPair,
@@ -132,26 +177,13 @@ fn select_early_ops(
         return Ok(None);
     }
     let scissor = blocking.scissor;
-    let extent = plan.extent;
-    let op_count = end_op - first_op;
-    let mut footprints = Vec::with_capacity(op_count);
-    let mut is_early = vec![false; op_count];
-    for (op_offset, op) in plan.ops[first_op..end_op].iter().enumerate() {
-        let footprint = op_footprint(op, scissor, extent)?;
-        if footprint
-            .read
-            .is_some_and(|read| read.overlaps(hoisted.written))
-        {
-            return Ok(None);
-        }
-        if footprint
-            .write
-            .is_some_and(|written| written.overlaps(hoisted.read))
-        {
-            is_early[op_offset] = true;
-        }
-        footprints.push(footprint);
-    }
+    let Some(SplitFootprints {
+        footprints,
+        mut is_early,
+    }) = collect_split_footprints(plan, first_op..end_op, scissor, hoisted)?
+    else {
+        return Ok(None);
+    };
     if !is_early.iter().any(|&early| early) {
         return Ok(None);
     }
@@ -281,7 +313,8 @@ fn apply_geometry_split(
     let mut early_ops = Vec::with_capacity(early_count);
     let mut late_ops = Vec::with_capacity(op_count - early_count);
     let mut old_to_new = vec![0; op_count];
-    for (op_offset, op) in plan.ops[first_op..end_op].iter().enumerate() {
+    let ops = plan.materialize_into_direct();
+    for (op_offset, op) in ops[first_op..end_op].iter().enumerate() {
         if selection.is_early[op_offset] {
             old_to_new[op_offset] = first_op + early_ops.len();
             early_ops.push(op.clone());
@@ -296,9 +329,11 @@ fn apply_geometry_split(
     ) else {
         return SplitOutcome::NotSplit;
     };
+    let early_reads_destination = early_batches.iter().any(|batch| batch.reads_destination);
+    let late_reads_destination = late_batches.iter().any(|batch| batch.reads_destination);
     let early_batch_count = early_batches.len();
     let late_batch_count = late_batches.len();
-    for (slot, op) in plan.ops[first_op..end_op]
+    for (slot, op) in ops[first_op..end_op]
         .iter_mut()
         .zip(early_ops.into_iter().chain(late_ops))
     {
@@ -324,9 +359,11 @@ fn apply_geometry_split(
     ));
     if let PassKind::Geometry(earlier) = &mut plan.passes[pair.earlier_pass] {
         earlier.batches.end = first_batch + early_batch_count;
+        earlier.reads_destination |= early_reads_destination;
     }
     if let PassKind::Geometry(blocking) = &mut plan.passes[pair.blocking_pass] {
         blocking.batches = (first_batch + early_batch_count)..(first_batch + new_batch_count);
+        blocking.reads_destination = late_reads_destination;
     }
     for (pass_index, pass) in plan.passes.iter_mut().enumerate() {
         if pass_index == pair.earlier_pass || pass_index == pair.blocking_pass {

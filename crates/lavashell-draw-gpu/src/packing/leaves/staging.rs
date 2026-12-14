@@ -9,11 +9,13 @@ use lavashell_draw::FramesInFlight;
 use lavashell_draw_shaders::records::{BLOCK_WORDS, PlacementRecord, words_of};
 
 impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
-    pub(in crate::packing) fn leaf_headers(
+    pub(in crate::packing) fn fill_leaf_headers(
         &mut self,
         leaves: &[PlacedLeaf<Sampling>],
-    ) -> Result<Vec<LeafHeaderRecords>, GpuDrawError> {
-        let mut headers = Vec::with_capacity(leaves.len());
+        headers: &mut Vec<LeafHeaderRecords>,
+    ) -> Result<(), GpuDrawError> {
+        headers.clear();
+        headers.reserve(leaves.len());
         for leaf in leaves {
             let mut records = LeafHeaderRecords::EMPTY;
             for &placement in leaf.header.as_slice() {
@@ -21,17 +23,17 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             }
             headers.push(records);
         }
-        Ok(headers)
+        Ok(())
     }
 
     pub(in crate::packing) fn stage_leaves<Buffer: Clone>(
         &mut self,
         leaves: &mut Vec<PlacedLeaf<Sampling>>,
-        headers: Vec<LeafHeaderRecords>,
+        headers: &mut Vec<LeafHeaderRecords>,
         space: &mut InstanceSpace<Sampling, Buffer>,
         progress: FramesInFlight,
     ) -> Result<(), GpuDrawError> {
-        for (leaf, header) in leaves.drain(..).zip(headers) {
+        for (leaf, header) in leaves.drain(..).zip(headers.drain(..)) {
             let PlacedLeaf {
                 key,
                 blocks,

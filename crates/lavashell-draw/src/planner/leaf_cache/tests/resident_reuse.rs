@@ -4,7 +4,7 @@ use crate::blur::BlurEdgeMode;
 use crate::scene::BackdropBlur;
 
 #[test]
-fn repainted_resident_leaf_reuses_cache_entry_and_ops_capacity_in_place() -> Result<(), DrawError> {
+fn repainted_resident_leaf_reuses_cache_entry_in_place() -> Result<(), DrawError> {
     let bg = RoundedRect::new(
         PixelRect::from_origin_size(0.0, 0.0, 64.0, 16.0)?,
         CornerRadii::uniform(4.0)?,
@@ -30,14 +30,6 @@ fn repainted_resident_leaf_reuses_cache_entry_and_ops_capacity_in_place() -> Res
     let first_plan = planner.plan(scene)?;
     assert_eq!(first_plan, FramePlanner::default().plan(scene)?);
     assert_eq!(planner.scratch.leaves.entries.len(), 1);
-    let initial_capacity = planner
-        .scratch
-        .leaves
-        .entries
-        .values()
-        .next()
-        .map_or(0, |cached| cached.ops.ops.capacity());
-    assert!(initial_capacity >= 2);
     let mut previous_lowering = first_plan.leaves()[0].lowering().cloned();
 
     for width in [24.0, 36.0, 48.0] {
@@ -55,19 +47,12 @@ fn repainted_resident_leaf_reuses_cache_entry_and_ops_capacity_in_place() -> Res
         let fresh_plan = FramePlanner::default().plan(scene)?;
         assert_eq!(cached_plan, fresh_plan);
         assert_eq!(planner.scratch.leaves.entries.len(), 1);
-        let current_capacity = planner
-            .scratch
-            .leaves
-            .entries
-            .values()
-            .next()
-            .map_or(0, |cached| cached.ops.ops.capacity());
-        assert_eq!(current_capacity, initial_capacity);
         let current_lowering = cached_plan.leaves()[0].lowering().cloned();
         assert!(current_lowering.is_some());
         assert_ne!(current_lowering, previous_lowering);
         previous_lowering = current_lowering;
     }
+    assert_eq!(first_plan.leaves().len(), 1);
     Ok(())
 }
 
@@ -290,5 +275,107 @@ fn non_destination_reading_leaf_still_reports_transform_overflow_during_damage_w
             ..
         })
     ));
+    Ok(())
+}
+
+#[test]
+fn zero_copy_cached_leaf_plan_avoids_eager_materialization_and_matches_fresh_plan()
+-> Result<(), DrawError> {
+    let (top_leaf, tracked_leaf) = sample_cards()?;
+    let extent = PixelExtent::new(160, 160)?;
+    let shift = AffineTransform::translation(10.0, 14.0)?;
+    let below = AffineTransform::translation(0.0, 30.0)?;
+    let mut session = FrameSession::default();
+    let mut planner = FramePlanner::default();
+
+    let mut draft = session.begin(extent);
+    draft.draw(|frame| {
+        frame.transformed(shift, |moved| {
+            moved.place_retained(&top_leaf);
+            moved.transformed(below, |placed| placed.place_retained(&tracked_leaf));
+        });
+    });
+    let scene = draft.finish_borrowed();
+    let plan = planner.plan(scene)?;
+    assert_eq!(plan.leaves().len(), 2);
+    assert!(plan.materialized_ops.get().is_none());
+    assert!(matches!(
+        plan.leaf_ops(&plan.leaves()[0]),
+        crate::PlanLeafOps::Shared { .. }
+    ));
+    assert!(matches!(
+        plan.leaf_ops(&plan.leaves()[1]),
+        crate::PlanLeafOps::Shared { .. }
+    ));
+    let mut shared_segments = 0;
+    for pass in plan.passes() {
+        if let crate::PassKind::Geometry(geometry) = pass {
+            for batch in plan.batches_of(geometry) {
+                for segment in plan.batch_segments(batch) {
+                    if matches!(segment, crate::BatchOpSegment::SharedLeaf { .. }) {
+                        shared_segments += 1;
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(shared_segments, 2);
+    assert!(plan.materialized_ops.get().is_none());
+
+    let mut fresh_draft = session.begin(extent);
+    fresh_draft.draw(|frame| {
+        frame.transformed(shift, |moved| {
+            moved.place_retained(&top_leaf);
+            moved.transformed(below, |placed| placed.place_retained(&tracked_leaf));
+        });
+    });
+    let fresh = FramePlanner::default().plan(fresh_draft.finish_borrowed())?;
+    assert_eq!(plan.ops(), fresh.ops());
+    assert_eq!(plan.shapes(), fresh.shapes());
+    Ok(())
+}
+
+#[test]
+fn leaf_lowering_cache_survives_one_frame_cull_and_evicts_after_two_missed_frames()
+-> Result<(), DrawError> {
+    let (leaf, _other) = sample_cards()?;
+    let extent = PixelExtent::new(128, 128)?;
+    let visible = AffineTransform::translation(12.0, 12.0)?;
+    let offscreen = AffineTransform::translation(500.0, 500.0)?;
+    let mut session = FrameSession::default();
+    let mut planner = FramePlanner::default();
+
+    let mut plan_at =
+        |planner: &mut FramePlanner, at: AffineTransform| -> Result<ExecutionPlan, DrawError> {
+            let mut draft = session.begin(extent);
+            draft.draw(|frame| {
+                frame.transformed(at, |moved| moved.place_retained(&leaf));
+            });
+            planner.plan(draft.finish_borrowed())
+        };
+
+    let frame_1 = plan_at(&mut planner, visible)?;
+    let first_lowering = frame_1.leaves()[0].lowering().cloned();
+    assert!(first_lowering.is_some());
+    assert_eq!(planner.scratch.leaves.entries.len(), 1);
+
+    let frame_2_culled = plan_at(&mut planner, offscreen)?;
+    assert_eq!(frame_2_culled.leaves(), []);
+    assert_eq!(planner.scratch.leaves.entries.len(), 1);
+
+    let frame_3_returned = plan_at(&mut planner, visible)?;
+    assert_eq!(
+        frame_3_returned.leaves()[0].lowering(),
+        first_lowering.as_ref()
+    );
+    assert_eq!(planner.scratch.leaves.entries.len(), 1);
+
+    let frame_4_culled = plan_at(&mut planner, offscreen)?;
+    assert_eq!(frame_4_culled.leaves(), []);
+    assert_eq!(planner.scratch.leaves.entries.len(), 1);
+
+    let frame_5_culled = plan_at(&mut planner, offscreen)?;
+    assert_eq!(frame_5_culled.leaves(), []);
+    assert_eq!(planner.scratch.leaves.entries.len(), 0);
     Ok(())
 }

@@ -163,7 +163,9 @@ fn cutout_holes_of(op: &PrimitiveOp, shapes: &ShapeArena) -> Vec<PixelRect> {
     let clips = op.clip().map_or(&[][..], |clip| shapes.outline_clips(clip));
     (clips.iter())
         .filter_map(|clip| match (clip.side(), clip.outline()) {
-            (ClipSide::Outside, ClipOutline::RoundedRect(id)) => covered_hole(shapes.shape(*id)),
+            (ClipSide::Outside, ClipOutline::RoundedRect(id)) => {
+                shapes.shape(*id).and_then(covered_hole)
+            }
             _ => None,
         })
         .collect()
@@ -173,7 +175,8 @@ fn quads_of(op: &PrimitiveOp, shapes: &ShapeArena) -> Vec<PixelRect> {
     let Some(quad) = op.visible_local_bounds().map(PixelRect::covered_pixels) else {
         return Vec::new();
     };
-    let shape_hole = shape_hole_id(op.shape()).and_then(|id| covered_hole(shapes.shape(id)));
+    let shape_hole =
+        shape_hole_id(op.shape()).and_then(|id| shapes.shape(id).and_then(covered_hole));
     let clip_holes = cutout_holes_of(op, shapes);
     instance_quads(quad, shape_hole, &clip_holes).to_vec()
 }

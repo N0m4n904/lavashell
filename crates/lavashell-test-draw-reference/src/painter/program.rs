@@ -28,7 +28,7 @@ impl Painter<'_> {
         };
         let placement = ProgramPlacement::new(op.paint_from_device()?)?;
         let program = (self.programs.bind(call.call(), placement)).map_err(draw_error_of)?;
-        let coverage = coverage_of_primitive(op, shapes);
+        let coverage = coverage_of_primitive(op, shapes)?;
         let mut covered = Vec::new();
         for y in region.rows.clone() {
             let row = coverage.row(y);

@@ -11,8 +11,7 @@ use crate::error::{CountedValue, GpuDrawError};
 use crate::frame_inputs::ExternalSamplingKey;
 use crate::instance_space::{InstanceSpace, LeafKey};
 use lavashell_draw::{
-    ExecutionPlan, LoweringIdentity, PixelRect, Placement, PlannedLeaf, PrimitiveOp,
-    PrimitiveShape, ShapeArena,
+    ExecutionPlan, LoweringIdentity, PixelRect, Placement, PlannedLeaf, PrimitiveOp, PrimitiveShape,
 };
 use std::ops::Range;
 use std::sync::Arc;
@@ -21,9 +20,11 @@ mod affine_update;
 mod pieces;
 mod prefix_reuse;
 mod staging;
+mod stored;
 
-pub(super) use pieces::{LeafClipInterior, LeafPiecesCursor, OpPieces};
+pub(super) use pieces::{LeafClipInterior, LeafPiecesCursor, OpPieces, leaf_clip_interior};
 use prefix_reuse::{HeldLeaf, OpPackEnd, PackedLeafOps};
+use stored::{CachedLeafRunPiece, PlanLeafView, StoredLeafOps, build_cached_run_pieces};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PlacementCompatibility {
@@ -78,11 +79,11 @@ pub(crate) struct PackedLeaf<Sampling> {
     pub(super) local_drawn_bounds: Option<PixelRect>,
     pub(super) all_drawn_non_empty: bool,
     uniform_placement: Option<Placement>,
-    ops: Vec<PrimitiveOp>,
-    shapes: ShapeArena,
+    ops: StoredLeafOps,
     path_mask_support: Vec<PathMaskClipSupport>,
     inputs: Vec<LeafInput<Sampling>>,
-    pieces: Vec<Vec<OpPiece<Sampling>>>,
+    pub(super) pieces: Vec<Vec<OpPiece<Sampling>>>,
+    pub(super) cached_run_pieces: Box<[CachedLeafRunPiece<Sampling>]>,
     op_ends: Vec<OpPackEnd>,
     range: RangePack,
 }
@@ -90,8 +91,7 @@ pub(crate) struct PackedLeaf<Sampling> {
 struct PackedLeafParts<Sampling> {
     working_space: WorkingSpace,
     lowering: Option<LoweringIdentity>,
-    ops: Vec<PrimitiveOp>,
-    shapes: ShapeArena,
+    ops: StoredLeafOps,
     path_mask_support: Vec<PathMaskClipSupport>,
     inputs: Vec<LeafInput<Sampling>>,
     pieces: Vec<Vec<OpPiece<Sampling>>>,
@@ -99,14 +99,14 @@ struct PackedLeafParts<Sampling> {
     range: RangePack,
 }
 
-impl<Sampling> PackedLeaf<Sampling> {
+impl<Sampling: ExternalSamplingKey> PackedLeaf<Sampling> {
     fn new(parts: PackedLeafParts<Sampling>) -> Self {
         let mut has_placement_dependence = false;
         let mut can_fast_reuse_under_box_placement = true;
         let mut placement_check_bounds: Option<PixelRect> = None;
         let mut local_drawn_bounds: Option<PixelRect> = None;
         let mut all_drawn_non_empty = true;
-        for (op_index, (op, op_pieces)) in parts.ops.iter().zip(&parts.pieces).enumerate() {
+        for (op_index, (op, op_pieces)) in parts.ops.ops().iter().zip(&parts.pieces).enumerate() {
             for piece in op_pieces {
                 match piece.axis_placement {
                     AxisPlacementDependence::None => {}
@@ -148,15 +148,12 @@ impl<Sampling> PackedLeaf<Sampling> {
             }
         }
         let uniform_placement = match parts.range.header.as_slice() {
-            [only]
-                if parts.range.placement_count() == 1
-                    && !parts.ops.is_empty()
-                    && parts.ops.iter().all(|op| op.placement() == *only) =>
-            {
+            [only] if parts.range.placement_count() == 1 && parts.ops.all_have_placement(*only) => {
                 Some(*only)
             }
             _ => None,
         };
+        let cached_run_pieces = build_cached_run_pieces(parts.ops.ops(), &parts.pieces);
         Self {
             working_space: parts.working_space,
             lowering: parts.lowering,
@@ -167,10 +164,10 @@ impl<Sampling> PackedLeaf<Sampling> {
             all_drawn_non_empty,
             uniform_placement,
             ops: parts.ops,
-            shapes: parts.shapes,
             path_mask_support: parts.path_mask_support,
             inputs: parts.inputs,
             pieces: parts.pieces,
+            cached_run_pieces,
             op_ends: parts.op_ends,
             range: parts.range,
         }
@@ -230,14 +227,18 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         Ok(())
     }
 
-    fn op_path_mask_support(&self, op: &PrimitiveOp) -> Result<PathMaskClipSupport, GpuDrawError> {
+    fn op_path_mask_support_with_placement(
+        &self,
+        op: &PrimitiveOp,
+        placement: Placement,
+    ) -> Result<PathMaskClipSupport, GpuDrawError> {
         if !matches!(op.shape(), PrimitiveShape::Path(_)) {
             return Ok(PathMaskClipSupport::Allowed);
         }
         let Some(quad) = op.visible_local_bounds().map(PixelRect::covered_pixels) else {
             return Ok(PathMaskClipSupport::Allowed);
         };
-        self.placement_clip_path_mask_support(op.placement(), quad)
+        self.placement_clip_path_mask_support(placement, quad)
     }
 
     fn match_reused_header(
@@ -246,8 +247,8 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         plan: &ExecutionPlan,
         leaf: &PlannedLeaf,
     ) -> Result<Option<LeafHeader>, GpuDrawError> {
-        let ops = &plan.ops()[leaf.ops()];
-        if packed.working_space != self.working_space || packed.ops.len() != ops.len() {
+        if packed.working_space != self.working_space || packed.ops.ops().len() != leaf.ops().len()
+        {
             return Ok(None);
         }
         let old_header = &packed.range.header;
@@ -273,29 +274,39 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             placements[0] = leaf.placement();
             return Ok(Some(LeafHeader::from_parts(placements, 1)));
         }
+        let leaf_view = PlanLeafView::of(plan, leaf);
+        let ops = leaf_view.ops();
+        let new_shapes = leaf_view.shapes(self.shapes);
         let has_body_placements = packed.range.placement_count() > old_header.len();
         let mut mapped = [None; HEADER_RECORDS];
-        for (op_index, (old_op, new_op)) in packed.ops.iter().zip(ops).enumerate() {
+        for (op_index, (old_op, new_op)) in packed.ops.ops().iter().zip(ops).enumerate() {
             if !same_lowering
-                && !old_op.same_without_placement_in(&packed.shapes, new_op, self.shapes)
+                && !old_op.same_without_placement_in(packed.ops.shapes(), new_op, new_shapes)
             {
                 return Ok(None);
             }
-            if self.op_placement_compatible(packed, op_index, old_op, new_op)?
-                != PlacementCompatibility::Compatible
+            let new_placement = leaf_view.op_placement(new_op);
+            if self.op_placement_compatible_with_placement(
+                packed,
+                op_index,
+                old_op,
+                new_op,
+                new_placement,
+            )? != PlacementCompatibility::Compatible
             {
                 return Ok(None);
             }
-            if let Some(slot) = old_header.iter().position(|&p| p == old_op.placement()) {
+            let old_placement = packed.ops.op_placement(old_op);
+            if let Some(slot) = old_header.iter().position(|&p| p == old_placement) {
                 match mapped[slot] {
-                    None => mapped[slot] = Some(new_op.placement()),
-                    Some(existing) if existing == new_op.placement() => {}
+                    None => mapped[slot] = Some(new_placement),
+                    Some(existing) if existing == new_placement => {}
                     Some(_) => return Ok(None),
                 }
             } else if has_body_placements
-                && (old_op.placement().offset() != new_op.placement().offset()
-                    || old_op.placement().clip().is_some()
-                    || new_op.placement().clip().is_some())
+                && (old_placement.offset() != new_placement.offset()
+                    || old_placement.clip().is_some()
+                    || new_placement.clip().is_some())
             {
                 return Ok(None);
             }
@@ -352,26 +363,27 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         }
     }
 
-    fn op_placement_compatible(
+    fn op_placement_compatible_with_placement(
         &self,
         packed: &PackedLeaf<Sampling>,
         op_index: usize,
         old_op: &PrimitiveOp,
         new_op: &PrimitiveOp,
+        new_placement: Placement,
     ) -> Result<PlacementCompatibility, GpuDrawError> {
         for piece in &packed.pieces[op_index] {
             let compatible = match piece.axis_placement {
                 AxisPlacementDependence::None => true,
                 AxisPlacementDependence::RequiresBoxPlacementClip(region) => {
-                    self.placement_clip_shape_within(new_op.placement(), region)?
+                    self.placement_clip_shape_within(new_placement, region)?
                         == PlacementClipShape::BoxOnly
                 }
                 AxisPlacementDependence::BlockedByCurvedPlacementClip(region) => {
-                    self.placement_clip_shape_within(new_op.placement(), region)?
+                    self.placement_clip_shape_within(new_placement, region)?
                         == PlacementClipShape::Curved
                 }
                 AxisPlacementDependence::PromotedPlacementClip(region) => {
-                    self.placement_clip_matches_baked(new_op.placement(), region)?
+                    self.placement_clip_matches_baked(new_placement, region)?
                         == PlacementCompatibility::Compatible
                 }
             };
@@ -385,8 +397,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             let used_mask = packed.pieces[op_index]
                 .iter()
                 .any(|piece| piece.mask.is_some());
-            let clip_allows_mask = self
-                .placement_clip_path_mask_support(new_op.placement(), quad)?
+            let clip_allows_mask = self.placement_clip_path_mask_support(new_placement, quad)?
                 == PathMaskClipSupport::Allowed;
             if (used_mask && !clip_allows_mask)
                 || (!used_mask
@@ -420,15 +431,25 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         block: usize,
     ) -> Result<PackedLeafOps<Sampling>, GpuDrawError> {
         self.range().restart_leaf(block)?;
-        let ops = &plan.ops()[leaf.ops()];
+        let leaf_view = PlanLeafView::of(plan, leaf);
+        let ops = leaf_view.ops();
         let mut pieces = Vec::with_capacity(ops.len());
         let mut op_ends = Vec::with_capacity(ops.len());
-        for op in ops {
-            let (op_pieces, op_end) = self.pack_leaf_op(op)?;
+        let mut path_mask_support = Vec::with_capacity(ops.len());
+        for (op_index, op) in ops.iter().enumerate() {
+            let (op_pieces, op_end) =
+                leaf_view.with_packed_op(op_index, |packed_op| self.pack_leaf_op(packed_op))?;
             pieces.push(op_pieces);
             op_ends.push(op_end);
+            let placement = leaf_view.op_placement(op);
+            path_mask_support.push(self.op_path_mask_support_with_placement(op, placement)?);
         }
-        Ok(PackedLeafOps { pieces, op_ends })
+        Ok(PackedLeafOps {
+            pieces,
+            op_ends,
+            path_mask_support,
+            reused_input_ranges: Vec::new(),
+        })
     }
 }
 

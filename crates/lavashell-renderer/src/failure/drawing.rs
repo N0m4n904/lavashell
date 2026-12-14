@@ -151,9 +151,8 @@ impl DrawFailure {
             DrawError::PixelBufferLength { .. }
             | DrawError::OptionalMaskMismatch { .. }
             | DrawError::TargetExtentMismatch { .. }
-            | DrawError::UnfinishedFrameAfterTheDrawnOne { .. } => {
-                Self::Drawing(DrawingFailure::MismatchedDrawState)
-            }
+            | DrawError::UnfinishedFrameAfterTheDrawnOne { .. }
+            | DrawError::MissingShape => Self::Drawing(DrawingFailure::MismatchedDrawState),
             DrawError::BackendFailed { .. } => Self::Drawing(DrawingFailure::BackendFailed),
         }
     }

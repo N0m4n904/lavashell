@@ -14,7 +14,7 @@ use lavashell_draw::{
 };
 use lavashell_draw_shaders::{BlendRoute, Brushing, Coverage, ShaderFeatures};
 
-pub(super) fn ramp_piece_blend<Sampling>(
+pub(in crate::packing) fn ramp_piece_blend<Sampling>(
     op: &PrimitiveOp,
     mode: BlendMode,
     piece: &OpPiece<Sampling>,
@@ -87,7 +87,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         let PrimitiveShape::RoundedRect(shape_id) = op.shape() else {
             return Ok(None);
         };
-        let shape = self.shape(*shape_id);
+        let shape = self.shape(*shape_id)?;
         let Some(geometry) = AxisRrectGeometry::of(&shape) else {
             return Ok(None);
         };

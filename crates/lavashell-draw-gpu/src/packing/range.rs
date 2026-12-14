@@ -28,6 +28,7 @@ pub(crate) struct RangePack {
     header_records: usize,
     placement_count: usize,
     has_geometry_tables: bool,
+    reused_geometry_record: bool,
 }
 
 impl Default for RangePack {
@@ -48,6 +49,7 @@ impl Default for RangePack {
             header_records: 0,
             placement_count: 0,
             has_geometry_tables: false,
+            reused_geometry_record: false,
         }
     }
 }
@@ -70,6 +72,7 @@ impl RangePack {
         self.header_records = 0;
         self.placement_count = 0;
         self.has_geometry_tables = false;
+        self.reused_geometry_record = false;
     }
 
     pub(super) fn restart_leaf(&mut self, block: usize) -> Result<(), GpuDrawError> {
@@ -93,6 +96,7 @@ impl RangePack {
 
     pub(super) fn cached_clip_lists(&mut self, clip: ClipStack) -> Option<&ClipLists> {
         let index = self.clip_lists_index(clip)?;
+        self.reused_geometry_record = true;
         self.last_clip = Some((clip, index));
         Some(&self.clips[index])
     }
@@ -130,6 +134,14 @@ impl RangePack {
             || self.empty_outlines_at.is_some()
     }
 
+    pub(super) fn geometry_table_entries(&self) -> usize {
+        self.outline_at.len()
+            + self.axis_rrect_at.len()
+            + self.clips_at.len()
+            + self.filtered_clips_at.len()
+            + usize::from(self.empty_outlines_at.is_some())
+    }
+
     pub(super) fn has_shared_geometry_tables(&self) -> bool {
         !self.outline_at.is_empty()
             || !self.clips_at.is_empty()
@@ -141,6 +153,18 @@ impl RangePack {
         self.has_geometry_tables = true;
     }
 
+    pub(super) const fn clear_reused_geometry_record(&mut self) {
+        self.reused_geometry_record = false;
+    }
+
+    pub(super) const fn mark_reused_geometry_record(&mut self) {
+        self.reused_geometry_record = true;
+    }
+
+    pub(super) const fn reused_geometry_record(&self) -> bool {
+        self.reused_geometry_record
+    }
+
     pub(super) fn restore_header(&mut self, placements: &[Placement]) -> Result<(), GpuDrawError> {
         let base = self.words.at();
         for (slot, &placement) in placements.iter().enumerate() {
@@ -148,6 +172,17 @@ impl RangePack {
             self.header.push(placement);
             self.placement_at.extend([(placement, at)]);
         }
+        Ok(())
+    }
+
+    pub(super) fn restore_header_slot(
+        &mut self,
+        slot: usize,
+        placement: Placement,
+    ) -> Result<(), GpuDrawError> {
+        let at = word_index(self.words.at() + slot * words_of::<PlacementRecord>())?;
+        self.header.push(placement);
+        self.placement_at.extend([(placement, at)]);
         Ok(())
     }
 
@@ -164,6 +199,7 @@ impl RangePack {
         self.placement_at.clear();
         self.placement_count = 0;
         self.has_geometry_tables = false;
+        self.reused_geometry_record = false;
         let hasher = *self.placement_at.hasher();
         Self {
             words: std::mem::take(&mut self.words),
@@ -180,6 +216,7 @@ impl RangePack {
             header_records: self.header_records,
             placement_count,
             has_geometry_tables,
+            reused_geometry_record: false,
         }
     }
 
@@ -209,6 +246,7 @@ impl RangePack {
             header_records: self.header_records,
             placement_count: self.placement_count,
             has_geometry_tables: false,
+            reused_geometry_record: false,
         })
     }
 

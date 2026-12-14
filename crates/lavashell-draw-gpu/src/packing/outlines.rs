@@ -195,10 +195,11 @@ pub(super) fn encloses_any(bands: [Option<PixelRect>; 2], rect: PixelRect) -> bo
 
 impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
     pub(super) fn outline(&mut self, id: ShapeId) -> Result<PackedOutline, GpuDrawError> {
-        if let Some(packed) = self.range().outline_at.get(&id) {
-            return Ok(*packed);
+        if let Some(&packed) = self.range_ref().outline_at.get(&id) {
+            self.range().mark_reused_geometry_record();
+            return Ok(packed);
         }
-        let shape = self.shape(id);
+        let shape = self.shape(id)?;
         let outline = ConvexOutline::of(&shape);
         let layout = OutlineLayout::of(&shape, &outline)?;
         let at = self.range().words.push(&layout.header)?;
@@ -226,8 +227,8 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             return Ok(self.outline(*ring)?.at);
         }
         let outlines: Vec<ConvexOutline> = (ids.iter())
-            .map(|id| ConvexOutline::of(&self.shape(*id)))
-            .collect();
+            .map(|id| Ok(ConvexOutline::of(&self.shape(*id)?)))
+            .collect::<Result<_, GpuDrawError>>()?;
         let bounds = (outlines.iter())
             .map(ConvexOutline::bounds)
             .reduce(PixelRect::union)

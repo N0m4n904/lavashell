@@ -21,7 +21,35 @@ use similarity::{
 };
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
-use summary::SummarizedOps;
+pub use summary::LoweredLeafOps;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum CacheRetention {
+    UsedThisFrame,
+    IdleAfterUse,
+    MissedOneFrame,
+}
+
+impl CacheRetention {
+    fn advance_frame(&mut self) -> bool {
+        match *self {
+            Self::UsedThisFrame => {
+                *self = Self::IdleAfterUse;
+                true
+            }
+            Self::IdleAfterUse => {
+                *self = Self::MissedOneFrame;
+                true
+            }
+            Self::MissedOneFrame => false,
+        }
+    }
+}
+
+pub(super) struct CachedEmission {
+    pub(super) lowering: Option<LoweringIdentity>,
+    pub(super) cached_chunk: Option<usize>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 struct LoweredLeafKey {
@@ -34,11 +62,9 @@ struct LoweredLeafKey {
 #[derive(Debug)]
 pub(super) struct CachedLoweredLeaf {
     leaf_id: LeafId,
-    lowering: LoweringIdentity,
-    ops: SummarizedOps,
-    shapes: LocalShapeArena,
+    lowered: LoweredLeafOps,
     culled_count: usize,
-    used: bool,
+    retention: CacheRetention,
 }
 
 #[derive(Debug, Default)]
@@ -67,7 +93,7 @@ impl LeafLoweringCache {
         paths: &mut PathCache,
         plan: &mut ExecutionPlan,
         pass: &OpenPass,
-    ) -> Result<Option<LoweringIdentity>, DrawError> {
+    ) -> Result<CachedEmission, DrawError> {
         let placement = inside.placement();
         let occurrence = self.next_occurrence(leaf.resident_id());
         let exact_key = LoweredLeafKey {
@@ -79,7 +105,7 @@ impl LeafLoweringCache {
         if let Some(cached) = self.entries.get_mut(&exact_key)
             && cached.leaf_id == *leaf.id()
         {
-            cached.used = true;
+            cached.retention = CacheRetention::UsedThisFrame;
             return Ok(emit_lowered_leaf(cached, placement, plan, pass));
         }
         if !inside.transform.is_axis_aligned()
@@ -92,10 +118,10 @@ impl LeafLoweringCache {
                 scale,
                 blend: inside.blend,
             };
-            if let SimilarityReuse::Reused(lowering) =
+            if let SimilarityReuse::Reused(emitted) =
                 self.try_emit_similarity(key, leaf, inside, paths, plan, pass)?
             {
-                return Ok(lowering);
+                return Ok(emitted);
             }
         }
         let cached = self.lower_exact(exact_key, leaf, inside.transform, inside.blend, paths)?;
@@ -117,12 +143,11 @@ impl LeafLoweringCache {
             Entry::Occupied(occupied) => {
                 if occupied.get().leaf_id == *leaf.id() {
                     let entry = occupied.into_mut();
-                    entry.used = true;
+                    entry.retention = CacheRetention::UsedThisFrame;
                     let SimilarityLeafState::Eligible {
                         paths: cached_paths,
                         last_transform,
                         last_ops,
-                        last_lowering,
                     } = &mut entry.state
                     else {
                         return Ok(SimilarityReuse::Fallback);
@@ -133,15 +158,13 @@ impl LeafLoweringCache {
                             return Ok(SimilarityReuse::Fallback);
                         };
                         *last_transform = transform_bits;
-                        *last_ops = SummarizedOps::new(ops);
-                        *last_lowering = LoweringIdentity::new();
+                        *last_ops = LoweredLeafOps::new(ops, LocalShapeArena::default());
                     }
                     return Ok(SimilarityReuse::Reused(emit_ops_with_lowering(
                         EmittedOps {
-                            ops: last_ops,
+                            lowered: last_ops,
                             shape_base: 0,
                             outline_base: 0,
-                            lowering: last_lowering,
                         },
                         placement,
                         plan,
@@ -154,7 +177,7 @@ impl LeafLoweringCache {
                         let entry = occupied.into_mut();
                         entry.leaf_id = leaf.id().clone();
                         entry.state = state;
-                        entry.used = true;
+                        entry.retention = CacheRetention::UsedThisFrame;
                         Ok(reuse)
                     }
                     Err(failure) => {
@@ -168,7 +191,7 @@ impl LeafLoweringCache {
                 let inserted = vacant.insert(CachedSimilarityLeaf {
                     leaf_id: leaf.id().clone(),
                     state,
-                    used: true,
+                    retention: CacheRetention::UsedThisFrame,
                 });
                 Ok(emit_similarity_state(
                     &inserted.state,
@@ -189,22 +212,20 @@ impl LeafLoweringCache {
         paths: &mut PathCache,
     ) -> Result<&CachedLoweredLeaf, DrawError> {
         match self.entries.entry(key) {
-            Entry::Occupied(mut occupied) => {
+            Entry::Occupied(occupied) => {
                 if occupied.get().leaf_id == *leaf.id() {
                     let entry = occupied.into_mut();
-                    entry.used = true;
+                    entry.retention = CacheRetention::UsedThisFrame;
                     return Ok(entry);
                 }
-                let mut ops = occupied.get_mut().ops.take_cleared();
+                let mut ops = Vec::new();
                 match lower_leaf_into(leaf, transform, blend, paths, &mut ops) {
                     Ok((shapes, culled_count)) => {
                         let entry = occupied.into_mut();
                         entry.leaf_id = leaf.id().clone();
-                        entry.lowering = LoweringIdentity::new();
-                        entry.ops = SummarizedOps::new(ops);
-                        entry.shapes = shapes;
+                        entry.lowered = LoweredLeafOps::new(ops, shapes);
                         entry.culled_count = culled_count;
-                        entry.used = true;
+                        entry.retention = CacheRetention::UsedThisFrame;
                         Ok(entry)
                     }
                     Err(failure) => {
@@ -219,11 +240,9 @@ impl LeafLoweringCache {
                     lower_leaf_into(leaf, transform, blend, paths, &mut ops)?;
                 Ok(vacant.insert(CachedLoweredLeaf {
                     leaf_id: leaf.id().clone(),
-                    lowering: LoweringIdentity::new(),
-                    ops: SummarizedOps::new(ops),
-                    shapes,
+                    lowered: LoweredLeafOps::new(ops, shapes),
                     culled_count,
-                    used: true,
+                    retention: CacheRetention::UsedThisFrame,
                 }))
             }
         }
@@ -232,18 +251,17 @@ impl LeafLoweringCache {
     pub(super) fn forget_unused(&mut self) {
         self.occurrences.clear();
         self.entries
-            .retain(|_key, cached| std::mem::take(&mut cached.used));
+            .retain(|_key, cached| cached.retention.advance_frame());
         self.similarity
-            .retain(|_key, cached| std::mem::take(&mut cached.used));
+            .retain(|_key, cached| cached.retention.advance_frame());
     }
 }
 
 #[derive(Clone, Copy)]
 struct EmittedOps<'a> {
-    ops: &'a SummarizedOps,
+    lowered: &'a LoweredLeafOps,
     shape_base: usize,
     outline_base: usize,
-    lowering: &'a LoweringIdentity,
 }
 
 fn emit_ops_with_lowering(
@@ -251,17 +269,20 @@ fn emit_ops_with_lowering(
     placement: Placement,
     plan: &mut ExecutionPlan,
     pass: &OpenPass,
-) -> Option<LoweringIdentity> {
+) -> CachedEmission {
     let EmittedOps {
-        ops: summarized,
+        lowered,
         shape_base,
         outline_base,
-        lowering,
     } = emitted;
-    let ops = summarized.ops();
-    let summary = summarized.summary();
+    let lowering = lowered.lowering();
+    let ops = lowered.ops();
+    let summary = lowered.ops_summary();
     if ops.is_empty() {
-        return Some(lowering.clone());
+        return CachedEmission {
+            lowering: Some(lowering.clone()),
+            cached_chunk: None,
+        };
     }
     let scissor = match placement.clip().and_then(|clip| clip.bounds()) {
         Some(clip) => pass.scissor.intersect(clip),
@@ -269,16 +290,25 @@ fn emit_ops_with_lowering(
     };
     let Some(scissor) = scissor else {
         plan.culled_count += ops.len();
-        return None;
+        return CachedEmission {
+            lowering: None,
+            cached_chunk: None,
+        };
     };
     let Some(local_union) = summary.all_visible_bounds else {
         plan.culled_count += ops.len();
-        return None;
+        return CachedEmission {
+            lowering: None,
+            cached_chunk: None,
+        };
     };
     let placed_union = placement.device_rect(local_union);
     let Some(clipped_union) = placed_union.intersect(scissor) else {
         plan.culled_count += ops.len();
-        return None;
+        return CachedEmission {
+            lowering: None,
+            cached_chunk: None,
+        };
     };
     let max_coord = placed_union
         .min_x()
@@ -291,15 +321,20 @@ fn emit_ops_with_lowering(
         && summary.all_src_over
         && max_coord * f64::EPSILON < summary.min_span
     {
-        plan.extend_src_over_ops(
-            ops.iter()
-                .map(|op| op.rebased(shape_base, outline_base, placement)),
+        let cached_chunk = plan.push_cached_src_over_leaf(
+            lowered.clone(),
+            shape_base,
+            outline_base,
+            placement,
             clipped_union,
             pass,
         );
-        return Some(lowering.clone());
+        return CachedEmission {
+            lowering: Some(lowering.clone()),
+            cached_chunk,
+        };
     }
-    let ops_before = plan.ops.len();
+    let ops_before = plan.op_count;
     for op in ops {
         let bounds = op
             .visible_local_bounds()
@@ -311,7 +346,10 @@ fn emit_ops_with_lowering(
             pass,
         );
     }
-    (plan.ops.len() - ops_before == ops.len()).then(|| lowering.clone())
+    CachedEmission {
+        lowering: (plan.op_count - ops_before == ops.len()).then(|| lowering.clone()),
+        cached_chunk: None,
+    }
 }
 
 fn emit_lowered_leaf(
@@ -319,15 +357,14 @@ fn emit_lowered_leaf(
     placement: Placement,
     plan: &mut ExecutionPlan,
     pass: &OpenPass,
-) -> Option<LoweringIdentity> {
-    let (shape_base, outline_base) = plan.shapes.append(&cached.shapes);
+) -> CachedEmission {
+    let (shape_base, outline_base) = plan.shapes.append(cached.lowered.local_shapes());
     plan.culled_count += cached.culled_count;
     emit_ops_with_lowering(
         EmittedOps {
-            ops: &cached.ops,
+            lowered: &cached.lowered,
             shape_base,
             outline_base,
-            lowering: &cached.lowering,
         },
         placement,
         plan,
@@ -342,21 +379,18 @@ fn emit_similarity_state(
     pass: &OpenPass,
 ) -> SimilarityReuse {
     match state {
-        SimilarityLeafState::Eligible {
-            last_ops,
-            last_lowering,
-            ..
-        } => SimilarityReuse::Reused(emit_ops_with_lowering(
-            EmittedOps {
-                ops: last_ops,
-                shape_base: 0,
-                outline_base: 0,
-                lowering: last_lowering,
-            },
-            placement,
-            plan,
-            pass,
-        )),
+        SimilarityLeafState::Eligible { last_ops, .. } => {
+            SimilarityReuse::Reused(emit_ops_with_lowering(
+                EmittedOps {
+                    lowered: last_ops,
+                    shape_base: 0,
+                    outline_base: 0,
+                },
+                placement,
+                plan,
+                pass,
+            ))
+        }
         SimilarityLeafState::Ineligible => SimilarityReuse::Fallback,
     }
 }

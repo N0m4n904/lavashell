@@ -144,7 +144,6 @@ pub(crate) struct PixelCoverage {
 }
 
 impl PixelCoverage {
-    #[must_use]
     pub(crate) fn new(
         mut regions: Vec<CoverageRegion>,
         field: Option<&FieldShape>,
@@ -152,14 +151,14 @@ impl PixelCoverage {
         clip: Option<ClipStack>,
         placement: Placement,
         shapes: &ShapeArena,
-    ) -> Self {
+    ) -> Result<Self, lavashell_draw::DrawError> {
         let local_from_device = placement.offset().map(|offset| -f64::from(offset));
         let stacks = [(clip, [0.0, 0.0]), (placement.clip(), local_from_device)]
             .into_iter()
             .filter_map(|(stack, local_from_stack)| Some((stack?, local_from_stack)));
         let mut fields: Vec<FieldRegion> = (field.into_iter())
             .map(|field| FieldRegion::new(field, ClipSide::Inside, [0.0, 0.0], shapes))
-            .collect();
+            .collect::<Result<_, _>>()?;
         let mut bounds = Vec::new();
         for (stack, to_local) in stacks {
             bounds.extend(
@@ -167,33 +166,41 @@ impl PixelCoverage {
                     .bounds()
                     .map(|stack_bounds| stack_bounds.translated(to_local)),
             );
-            let convex = (shapes.clip_shapes(stack).iter()).map(|shape| {
-                CoverageRegion::convex(shape, ClipSide::Inside).moved_to_local(to_local)
-            });
+            let convex = (shapes
+                .clip_shapes(stack)
+                .ok_or(lavashell_draw::DrawError::MissingShape)?
+                .iter())
+            .map(|shape| CoverageRegion::convex(shape, ClipSide::Inside).moved_to_local(to_local));
             regions.extend(convex);
             for clip in shapes.outline_clips(stack) {
                 let side = clip.side();
                 match clip.outline() {
                     ClipOutline::RoundedRect(shape) => regions.push(
-                        CoverageRegion::convex(shapes.shape(*shape), side).moved_to_local(to_local),
+                        CoverageRegion::convex(
+                            shapes
+                                .shape(*shape)
+                                .ok_or(lavashell_draw::DrawError::MissingShape)?,
+                            side,
+                        )
+                        .moved_to_local(to_local),
                     ),
                     ClipOutline::Path(path) => {
                         regions.push(CoverageRegion::path(path, side).moved_to_local(to_local));
                     }
                     ClipOutline::Field(field) => {
-                        fields.push(FieldRegion::new(field, side, to_local, shapes));
+                        fields.push(FieldRegion::new(field, side, to_local, shapes)?);
                     }
                 }
             }
         }
         bounds.extend(regions.iter().filter_map(CoverageRegion::inside_bounds));
-        Self {
+        Ok(Self {
             local_from_device,
             bounds,
             regions,
             fields,
             density,
-        }
+        })
     }
 
     #[must_use]

@@ -1,6 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{PrimitiveOp, PrimitiveShape};
+use super::{PrimitiveOp, PrimitivePaint, PrimitiveShape};
+use crate::DrawError;
+use crate::geometry::{PixelExtent, PixelRect};
 use crate::placement::Placement;
+use crate::program::DeviceProgramRead;
 use crate::shape::ShapeArena;
 
 impl PrimitiveShape {
@@ -127,13 +130,50 @@ impl PrimitiveOp {
             && shapes.same_clip(*clip, other_shapes, other.clip)
     }
 
-    #[inline]
-    pub(crate) fn rebased(
+    #[must_use]
+    pub fn visible_bounds(&self) -> Option<PixelRect> {
+        self.visible_bounds_with_placement(self.placement)
+    }
+
+    #[must_use]
+    pub(crate) fn visible_bounds_with_placement(&self, placement: Placement) -> Option<PixelRect> {
+        placement.visible(self.visible_local_bounds()?)
+    }
+
+    pub(crate) fn reads_destination(&self) -> bool {
+        matches!(
+            &self.paint,
+            PrimitivePaint::Program(call)
+                if matches!(call.read(), DeviceProgramRead::Destination { .. })
+        )
+    }
+
+    pub(crate) fn needed_before_with_placement(
         &self,
-        shape_base: usize,
-        outline_base: usize,
         placement: Placement,
-    ) -> Self {
+        needed: PixelRect,
+        scissor: PixelRect,
+        extent: PixelExtent,
+    ) -> Result<PixelRect, DrawError> {
+        let PrimitivePaint::Program(call) = &self.paint else {
+            return Ok(needed);
+        };
+        let Some(reach) = call.read().destination_reach(extent)? else {
+            return Ok(needed);
+        };
+        let written = self
+            .visible_bounds_with_placement(placement)
+            .and_then(|bounds| bounds.intersect(scissor))
+            .and_then(|bounds| bounds.intersect(needed));
+        match written {
+            Some(written) => Ok(needed.union(written.grown_within(reach, extent)?)),
+            None => Ok(needed),
+        }
+    }
+
+    #[inline]
+    #[must_use]
+    pub fn rebased(&self, shape_base: usize, outline_base: usize, placement: Placement) -> Self {
         Self {
             shape: self.shape.shifted(shape_base),
             paint: self.paint.clone(),

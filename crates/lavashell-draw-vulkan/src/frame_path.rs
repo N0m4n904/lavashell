@@ -284,7 +284,7 @@ fn plan_may_read_destination(plan: &ExecutionPlan, dual_source: DualSource) -> b
                 || (dual_source
                     .route(blend, Coverage::PerChannel)
                     .reads_destination()
-                    && (plan.ops_of(batch).iter()).any(op_uses_per_channel_coverage))
+                    && plan.any_batch_op(batch, op_uses_per_channel_coverage))
         }),
         PassKind::BackdropBlur(_) | PassKind::CompositeTarget(_) => false,
     })

@@ -17,12 +17,17 @@ use crate::shape::{ClipStack, RoundedRectShape, ShapeArena, ShapeId};
 use crate::timing::TimingLabel;
 use lavashell_ids::UniqueId;
 use std::ops::Range;
+use std::sync::OnceLock;
 
 mod backdrop_batch;
 mod batches;
 mod damage;
 mod discarded;
 mod leaf_cache;
+mod plan_ops;
+
+pub use leaf_cache::LoweredLeafOps;
+pub use plan_ops::{BatchOpSegment, BatchOpSegments, PlanLeafOps};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct WorkingTargetId(usize);
@@ -45,6 +50,7 @@ pub struct PlannedBatch {
     blend: BlendMode,
     bounds: PixelRect,
     ops: Range<usize>,
+    reads_destination: bool,
 }
 
 impl PlannedBatch {
@@ -154,6 +160,7 @@ pub struct PlannedLeaf {
     id: LeafId,
     resident_id: ResidentLeafId,
     lowering: Option<LoweringIdentity>,
+    cached_chunk: Option<usize>,
     ops: Range<usize>,
     placement: Placement,
     shapes: Range<usize>,
@@ -166,6 +173,7 @@ impl PartialEq for PlannedLeaf {
             id,
             resident_id,
             lowering: _lowering_ignored_for_plan_eq,
+            cached_chunk: _cached_chunk_ignored_for_plan_eq,
             ops,
             placement,
             shapes,
@@ -225,6 +233,7 @@ pub struct GeometryPass {
     start: Option<TargetStart>,
     scissor: PixelRect,
     batches: Range<usize>,
+    reads_destination: bool,
 }
 
 impl GeometryPass {
@@ -399,110 +408,21 @@ pub struct PlannerMetrics {
     pub offscreen_targets: usize,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug)]
 pub struct ExecutionPlan {
     extent: PixelExtent,
     scissor: Option<PixelRect>,
     passes: Vec<PassKind>,
     batches: Vec<PlannedBatch>,
-    ops: Vec<PrimitiveOp>,
+    direct_ops: Vec<PrimitiveOp>,
+    op_chunks: Vec<plan_ops::OpChunk>,
+    op_count: usize,
+    has_cached_chunks: bool,
+    materialized_ops: OnceLock<Vec<PrimitiveOp>>,
     leaves: Vec<PlannedLeaf>,
     shapes: ShapeArena,
     culled_count: usize,
     folded_groups: usize,
-}
-
-impl ExecutionPlan {
-    #[must_use]
-    pub fn empty(extent: PixelExtent) -> Self {
-        Self {
-            extent,
-            scissor: None,
-            passes: Vec::new(),
-            batches: Vec::new(),
-            ops: Vec::new(),
-            leaves: Vec::new(),
-            shapes: ShapeArena::default(),
-            culled_count: 0,
-            folded_groups: 0,
-        }
-    }
-
-    fn clear(&mut self, extent: PixelExtent) {
-        self.extent = extent;
-        self.scissor = None;
-        self.passes.clear();
-        self.batches.clear();
-        self.ops.clear();
-        self.leaves.clear();
-        self.shapes.clear();
-        self.culled_count = 0;
-        self.folded_groups = 0;
-    }
-
-    #[must_use]
-    pub const fn extent(&self) -> PixelExtent {
-        self.extent
-    }
-
-    #[must_use]
-    pub const fn scissor(&self) -> Option<PixelRect> {
-        self.scissor
-    }
-
-    #[must_use]
-    pub fn passes(&self) -> &[PassKind] {
-        &self.passes
-    }
-
-    #[must_use]
-    pub fn batches_of(&self, pass: &GeometryPass) -> &[PlannedBatch] {
-        &self.batches[pass.batches.clone()]
-    }
-
-    #[must_use]
-    pub fn ops_of(&self, batch: &PlannedBatch) -> &[PrimitiveOp] {
-        &self.ops[batch.ops.clone()]
-    }
-
-    #[must_use]
-    pub fn ops(&self) -> &[PrimitiveOp] {
-        &self.ops
-    }
-
-    #[must_use]
-    pub fn leaves(&self) -> &[PlannedLeaf] {
-        &self.leaves
-    }
-
-    #[must_use]
-    pub const fn shapes(&self) -> &ShapeArena {
-        &self.shapes
-    }
-
-    #[must_use]
-    pub fn offscreen_target_count(&self) -> usize {
-        (self.passes.iter())
-            .map(|pass| pass.deepest_target().slot())
-            .max()
-            .unwrap_or(0)
-    }
-
-    pub fn check_target_extent(&self, target: PixelExtent) -> Result<(), DrawError> {
-        self.extent.require_target(target)
-    }
-
-    #[must_use]
-    pub fn metrics(&self) -> PlannerMetrics {
-        PlannerMetrics {
-            pass_count: self.passes.len(),
-            batch_count: self.batches.len(),
-            primitive_count: self.ops.len(),
-            culled_count: self.culled_count,
-            folded_groups: self.folded_groups,
-            offscreen_targets: self.offscreen_target_count(),
-        }
-    }
 }
 
 #[derive(Debug, Default)]
@@ -728,23 +648,27 @@ impl Planning<'_> {
             .visible_within(scope)
             .is_some_and(|visible| area.meets(visible))
         {
-            let first = self.plan.ops.len();
+            let first = self.plan.op_count;
             let first_shape = self.plan.shapes.shape_count();
             let first_outline = self.plan.shapes.outline_clip_count();
             let inside = scope.entering_leaf()?;
-            let lowering = if scope.leaf.is_none() && leaf.is_cacheable() {
+            let emitted = if scope.leaf.is_none() && leaf.is_cacheable() {
                 self.leaves
                     .emit_cached(leaf, inside, self.paths, self.plan, pass)?
             } else {
                 self.emit(leaf.commands(), inside, pass)?;
-                None
+                leaf_cache::CachedEmission {
+                    lowering: None,
+                    cached_chunk: None,
+                }
             };
             if scope.leaf.is_none() {
                 self.plan.leaves.push(PlannedLeaf {
                     id: leaf.id().clone(),
                     resident_id: leaf.resident_id().clone(),
-                    lowering,
-                    ops: first..self.plan.ops.len(),
+                    lowering: emitted.lowering,
+                    cached_chunk: emitted.cached_chunk,
+                    ops: first..self.plan.op_count,
                     placement: inside.placement(),
                     shapes: first_shape..self.plan.shapes.shape_count(),
                     outline_clips: first_outline..self.plan.shapes.outline_clip_count(),
@@ -996,14 +920,13 @@ impl Planning<'_> {
                     needed.union(backdrop.read_area(extent)?)
                 }
                 PassKind::Geometry(geometry)
-                    if geometry.target == pass.target
-                        || reads_through_fades(&geometry.enclosing, pass.target) =>
+                    if geometry.reads_destination
+                        && (geometry.target == pass.target
+                            || reads_through_fades(&geometry.enclosing, pass.target)) =>
                 {
-                    (self.plan.batches[geometry.batches.clone()].iter())
-                        .flat_map(|batch| &self.plan.ops[batch.ops.clone()])
-                        .try_fold(needed, |needed, op| {
-                            op.needed_before(needed, geometry.scissor, extent)
-                        })?
+                    let (batches, scissor) = (geometry.batches.clone(), geometry.scissor);
+                    self.plan
+                        .geometry_needed_before(batches, scissor, needed, extent)?
                 }
                 PassKind::BackdropBlur(_)
                 | PassKind::Geometry(_)
@@ -1025,6 +948,9 @@ impl Planning<'_> {
         if batches.is_empty() && pass.start.is_none() {
             return;
         }
+        let reads_destination = self.plan.batches[batches.clone()]
+            .iter()
+            .any(|batch| batch.reads_destination);
         pass.first_batch = batches.end;
         self.plan.passes.push(PassKind::Geometry(GeometryPass {
             target: pass.target,
@@ -1033,6 +959,7 @@ impl Planning<'_> {
             start: pass.start.take(),
             scissor: pass.scissor,
             batches,
+            reads_destination,
         }));
     }
 }

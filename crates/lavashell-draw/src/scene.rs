@@ -431,7 +431,7 @@ pub struct RetainedLeaf {
     resident_id: ResidentLeafId,
     drawn_area: DrawnArea,
     flags: LeafFlags,
-    entries: Arc<[SceneEntry]>,
+    entries: Arc<Vec<SceneEntry>>,
 }
 
 impl RetainedLeaf {
@@ -455,7 +455,7 @@ impl RetainedLeaf {
             resident_id,
             drawn_area,
             flags,
-            entries: draft.entries.into(),
+            entries: Arc::new(draft.entries),
         })
     }
 

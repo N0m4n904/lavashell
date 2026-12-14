@@ -101,7 +101,7 @@ impl<Sampling: ExternalSamplingKey> LeafPiecesCursor<Sampling> {
     }
 }
 
-fn leaf_clip_interior<Sampling: ExternalSamplingKey>(
+pub(in crate::packing) fn leaf_clip_interior<Sampling: ExternalSamplingKey>(
     packing: &mut Packing<'_, Sampling>,
     packed: &PackedLeaf<Sampling>,
     placement: Placement,

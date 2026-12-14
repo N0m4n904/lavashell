@@ -236,7 +236,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         op: &PrimitiveOp,
         spec: CutShadowSpec<'_>,
     ) -> Result<Vec<OpPiece<Sampling>>, GpuDrawError> {
-        let cutout_shape = self.shape(spec.cutout);
+        let cutout_shape = self.shape(spec.cutout)?;
         let cutout_box = cutout_shape.bounds().covered_pixels().intersect(spec.quad);
         let (outer_quads, rim) = match cutout_box {
             Some(cutout_box) => {
@@ -408,7 +408,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         params: &ShadowParameters,
         caster: ShapeId,
     ) -> Result<u32, GpuDrawError> {
-        let caster = self.shape(caster);
+        let caster = self.shape(caster)?;
         let [m0, m1, m2, m3, m4, m5] = params.local_from_device().matrix();
         let [top_left, top_right, bottom_right, bottom_left] = (caster.radii())
             .clockwise_from_top_left()

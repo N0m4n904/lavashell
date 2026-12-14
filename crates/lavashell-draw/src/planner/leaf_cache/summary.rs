@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::blend::BlendMode;
 use crate::geometry::PixelRect;
+use crate::planner::LoweringIdentity;
 use crate::primitive::PrimitiveOp;
+use crate::shape::{LocalShapeArena, ShapeArena};
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
-pub(super) struct OpsSummary {
-    pub(super) all_visible_bounds: Option<PixelRect>,
-    pub(super) min_span: f64,
-    pub(super) all_ops_non_empty: bool,
-    pub(super) all_src_over: bool,
+pub(crate) struct OpsSummary {
+    pub(crate) all_visible_bounds: Option<PixelRect>,
+    pub(crate) min_span: f64,
+    pub(crate) all_ops_non_empty: bool,
+    pub(crate) all_src_over: bool,
+    pub(crate) reads_destination: bool,
 }
 
 impl OpsSummary {
@@ -17,9 +21,13 @@ impl OpsSummary {
         let mut min_span = f64::INFINITY;
         let mut all_ops_non_empty = true;
         let mut all_src_over = true;
+        let mut reads_destination = false;
         for op in ops {
             if op.blend() != BlendMode::SrcOver {
                 all_src_over = false;
+            }
+            if op.reads_destination() {
+                reads_destination = true;
             }
             match op.visible_local_bounds() {
                 Some(bounds) => {
@@ -37,33 +45,58 @@ impl OpsSummary {
             min_span,
             all_ops_non_empty,
             all_src_over,
+            reads_destination,
         }
     }
 }
 
 #[derive(Debug)]
-pub(super) struct SummarizedOps {
+pub(super) struct SharedLoweredLeaf {
+    lowering: LoweringIdentity,
     pub(super) ops: Vec<PrimitiveOp>,
+    shapes: LocalShapeArena,
     summary: OpsSummary,
 }
 
-impl SummarizedOps {
-    pub(super) fn new(ops: Vec<PrimitiveOp>) -> Self {
+#[derive(Clone, Debug)]
+pub struct LoweredLeafOps(pub(super) Arc<SharedLoweredLeaf>);
+
+impl LoweredLeafOps {
+    pub(crate) fn new(ops: Vec<PrimitiveOp>, shapes: LocalShapeArena) -> Self {
         let summary = OpsSummary::of(&ops);
-        Self { ops, summary }
+        Self(Arc::new(SharedLoweredLeaf {
+            lowering: LoweringIdentity::new(),
+            ops,
+            shapes,
+            summary,
+        }))
     }
 
-    pub(super) fn ops(&self) -> &[PrimitiveOp] {
-        &self.ops
+    #[must_use]
+    pub fn lowering(&self) -> &LoweringIdentity {
+        &self.0.lowering
     }
 
-    pub(super) fn take_cleared(&mut self) -> Vec<PrimitiveOp> {
-        let mut ops = std::mem::take(&mut self.ops);
-        ops.clear();
-        ops
+    #[must_use]
+    pub fn ops(&self) -> &[PrimitiveOp] {
+        &self.0.ops
     }
 
-    pub(super) const fn summary(&self) -> OpsSummary {
-        self.summary
+    #[must_use]
+    pub fn shapes(&self) -> &ShapeArena {
+        self.0.shapes.as_arena()
+    }
+
+    #[must_use]
+    pub fn reads_destination(&self) -> bool {
+        self.0.summary.reads_destination
+    }
+
+    pub(crate) fn ops_summary(&self) -> OpsSummary {
+        self.0.summary
+    }
+
+    pub(crate) fn local_shapes(&self) -> &LocalShapeArena {
+        &self.0.shapes
     }
 }

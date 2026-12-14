@@ -84,7 +84,13 @@ fn cached_leaf_lowering_matches_fresh_planning_across_scroll_and_culling() -> Re
     let mut session = FrameSession::default();
     let mut cached_planner = FramePlanner::default();
 
-    for (include_top, scroll_px) in [(true, 0.0), (true, -17.0), (false, -43.0), (false, -500.0)] {
+    for (include_top, scroll_px) in [
+        (true, 0.0),
+        (true, -17.0),
+        (false, -43.0),
+        (false, -500.0),
+        (false, -500.0),
+    ] {
         let shift = AffineTransform::translation(0.0, scroll_px)?.concat(scale)?;
         let mut draft = session.begin(extent);
         draft.draw(|frame| {
@@ -124,6 +130,7 @@ fn cached_leaf_lowering_matches_fresh_planning_under_enclosing_clip_and_offscree
         (false, -14.0, 2),
         (true, -14.0, 2),
         (true, -20.0, 2),
+        (true, -30.0, 2),
         (true, -30.0, 1),
     ] {
         let shift = AffineTransform::translation(8.0, 8.0 + scroll_y)?;
@@ -293,7 +300,7 @@ fn rotating_path_leaf_matches_direct_lowering_across_nested_transforms_clip_and_
     let mut session = FrameSession::default();
     let mut cached_planner = FramePlanner::default();
 
-    for scale_factor in [0.625, 0.75, 1.0, 3.5] {
+    for (scale_index, scale_factor) in [0.625, 0.75, 1.0, 3.5].into_iter().enumerate() {
         let scale = AffineTransform::scale(scale_factor, scale_factor)?;
         for step in 1..36 {
             let angle = f64::from(step) * (2.0 * PI / 37.0);
@@ -332,7 +339,11 @@ fn rotating_path_leaf_matches_direct_lowering_across_nested_transforms_clip_and_
                     direct_op.placement().offset()
                 );
             }
-            assert_eq!(cached_planner.scratch.leaves.similarity.len(), 1);
+            let expected_similarity = usize::from(scale_index > 0 && step == 1) + 1;
+            assert_eq!(
+                cached_planner.scratch.leaves.similarity.len(),
+                expected_similarity
+            );
             assert_eq!(cached_planner.scratch.leaves.entries.len(), 0);
             if step == 1 {
                 let repeated_plan = cached_planner.plan(scene)?;
@@ -344,6 +355,8 @@ fn rotating_path_leaf_matches_direct_lowering_across_nested_transforms_clip_and_
     }
 
     let empty = session.begin(extent).finish_borrowed();
+    assert_eq!(cached_planner.plan(empty)?.ops(), []);
+    assert_eq!(cached_planner.scratch.leaves.similarity.len(), 1);
     assert_eq!(cached_planner.plan(empty)?.ops(), []);
     assert_eq!(cached_planner.scratch.leaves.similarity.len(), 0);
     assert_eq!(cached_planner.scratch.leaves.entries.len(), 0);

@@ -1,18 +1,18 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::SummarizedOps;
+use super::{CacheRetention, CachedEmission, LoweredLeafOps};
 use crate::DrawError;
 use crate::blend::BlendMode;
 use crate::geometry::AffineTransform;
 use crate::paint::Paint;
 use crate::path::FillRule;
 use crate::placement::Placement;
-use crate::planner::LoweringIdentity;
 use crate::primitive::{
     PathCache, PrimitiveOp, UniformLocalPath, UniformPathStep, normalized_matrix_bits,
 };
 use crate::scene::{
     CommandKind, LeafId, PrimitiveCommand, ResidentLeafId, SceneCommands, SceneItem, SceneScope,
 };
+use crate::shape::LocalShapeArena;
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub(super) struct SimilarityLeafKey {
@@ -32,7 +32,7 @@ pub(super) struct CachedSimilarityPath {
 }
 
 pub(super) enum SimilarityReuse {
-    Reused(Option<LoweringIdentity>),
+    Reused(CachedEmission),
     Fallback,
 }
 
@@ -59,8 +59,7 @@ pub(super) enum SimilarityLeafState {
     Eligible {
         paths: Vec<CachedSimilarityPath>,
         last_transform: [u64; 6],
-        last_ops: SummarizedOps,
-        last_lowering: LoweringIdentity,
+        last_ops: LoweredLeafOps,
     },
     Ineligible,
 }
@@ -69,7 +68,7 @@ pub(super) enum SimilarityLeafState {
 pub(super) struct CachedSimilarityLeaf {
     pub(super) leaf_id: LeafId,
     pub(super) state: SimilarityLeafState,
-    pub(super) used: bool,
+    pub(super) retention: CacheRetention,
 }
 
 pub(super) fn is_similarity_path_leaf(commands: SceneCommands<'_>) -> bool {
@@ -121,8 +120,7 @@ pub(super) fn build_similarity_leaf(
         UniformPathStep::Lowered => Ok(SimilarityLeafState::Eligible {
             paths: collected,
             last_transform: normalized_matrix_bits(leaf_transform),
-            last_ops: SummarizedOps::new(ops),
-            last_lowering: LoweringIdentity::new(),
+            last_ops: LoweredLeafOps::new(ops, LocalShapeArena::default()),
         }),
         UniformPathStep::Incompatible => Ok(SimilarityLeafState::Ineligible),
     }

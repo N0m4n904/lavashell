@@ -61,7 +61,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         let Some(written) = backdrop.written().pixel_range(self.extent) else {
             return Ok(());
         };
-        let axis = AxisRrectGeometry::of(&self.shape(backdrop.region()));
+        let axis = AxisRrectGeometry::of(&self.shape(backdrop.region())?);
         let local = local_edges(&written, backdrop.placement());
         let local_quad = PixelRect::from_edges(local[0], local[1], local[2], local[3])?;
         let local_region = ClipRegion::with_axis_shape(local_quad, axis);

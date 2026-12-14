@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{ExactMemberArea, FieldShape, PathShape, RoundedRectShape};
+mod compare;
+
+use super::{FieldShape, PathShape, RoundedRectShape};
 use crate::DrawError;
 use crate::clip::ClipSide;
 use crate::geometry::PixelRect;
 use std::ops::Range;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShapeId(usize);
@@ -107,10 +110,36 @@ impl ClipStack {
     }
 }
 
+#[derive(Clone, Debug)]
+enum ShapeChunk {
+    Direct {
+        base: usize,
+        range: Range<usize>,
+    },
+    Shared {
+        base: usize,
+        shapes: Arc<[RoundedRectShape]>,
+    },
+}
+
+impl ShapeChunk {
+    const fn base(&self) -> usize {
+        match self {
+            Self::Direct { base, .. } | Self::Shared { base, .. } => *base,
+        }
+    }
+
+    fn len(&self) -> usize {
+        match self {
+            Self::Direct { range, .. } => range.len(),
+            Self::Shared { shapes, .. } => shapes.len(),
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct LocalShapeArena {
-    shapes: Vec<RoundedRectShape>,
-    outline_clips: Vec<OutlineClip>,
+    arena: ShapeArena,
 }
 
 impl LocalShapeArena {
@@ -121,18 +150,23 @@ impl LocalShapeArena {
         let output = build(&mut arena)?;
         Ok((
             Self {
-                shapes: arena.shapes,
-                outline_clips: arena.outline_clips,
+                arena: arena.into_shared(),
             },
             output,
         ))
     }
+
+    pub(crate) const fn as_arena(&self) -> &ShapeArena {
+        &self.arena
+    }
 }
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub struct ShapeArena {
     shape_base: usize,
-    shapes: Vec<RoundedRectShape>,
+    total_shapes: usize,
+    direct_shapes: Vec<RoundedRectShape>,
+    chunks: Vec<ShapeChunk>,
     outline_base: usize,
     outline_clips: Vec<OutlineClip>,
 }
@@ -140,14 +174,72 @@ pub struct ShapeArena {
 impl ShapeArena {
     pub(crate) fn clear(&mut self) {
         self.shape_base = 0;
-        self.shapes.clear();
+        self.total_shapes = 0;
+        self.direct_shapes.clear();
+        self.chunks.clear();
         self.outline_base = 0;
         self.outline_clips.clear();
     }
 
+    fn into_shared(mut self) -> Self {
+        if self.direct_shapes.is_empty() && self.chunks.len() <= 1 {
+            return self;
+        }
+        if self.chunks.len() == 1 && matches!(self.chunks[0], ShapeChunk::Direct { .. }) {
+            let shapes: Arc<[RoundedRectShape]> =
+                Arc::from(std::mem::take(&mut self.direct_shapes));
+            let len = shapes.len();
+            self.chunks.clear();
+            if len > 0 {
+                self.chunks.push(ShapeChunk::Shared {
+                    base: self.shape_base,
+                    shapes,
+                });
+            }
+        }
+        self
+    }
+
+    fn chunk_slice<'a>(&'a self, chunk: &'a ShapeChunk) -> &'a [RoundedRectShape] {
+        match chunk {
+            ShapeChunk::Direct { range, .. } => &self.direct_shapes[range.clone()],
+            ShapeChunk::Shared { shapes, .. } => shapes,
+        }
+    }
+
+    fn chunk_index_for(&self, id: usize) -> Option<usize> {
+        if let [only] = self.chunks.as_slice() {
+            let offset = id.checked_sub(only.base())?;
+            return (offset < only.len()).then_some(0);
+        }
+        let next = self.chunks.partition_point(|chunk| chunk.base() <= id);
+        let index = next.checked_sub(1)?;
+        let chunk = &self.chunks[index];
+        let offset = id.checked_sub(chunk.base())?;
+        (offset < chunk.len()).then_some(index)
+    }
+
+    fn extend_direct_chunk(&mut self, base: usize, start: usize, end: usize) {
+        let added = end - start;
+        if added == 0 {
+            return;
+        }
+        if let Some(ShapeChunk::Direct { range, .. }) = self.chunks.last_mut()
+            && range.end == start
+        {
+            range.end = end;
+        } else {
+            self.chunks.push(ShapeChunk::Direct {
+                base,
+                range: start..end,
+            });
+        }
+        self.total_shapes += added;
+    }
+
     #[must_use]
     pub const fn shape_count(&self) -> usize {
-        self.shape_base + self.shapes.len()
+        self.shape_base + self.total_shapes
     }
 
     #[must_use]
@@ -155,19 +247,37 @@ impl ShapeArena {
         self.outline_base + self.outline_clips.len()
     }
 
+    fn push_direct(&mut self, shape: &RoundedRectShape) {
+        let id = self.shape_count();
+        let start = self.direct_shapes.len();
+        self.direct_shapes.push(*shape);
+        self.extend_direct_chunk(id, start, start + 1);
+    }
+
     pub fn push(&mut self, shape: RoundedRectShape) -> ShapeId {
-        self.shapes.push(shape);
-        ShapeId(self.shape_base + self.shapes.len() - 1)
+        let id = self.shape_count();
+        self.push_direct(&shape);
+        ShapeId(id)
     }
 
     #[must_use]
-    pub fn shape(&self, id: ShapeId) -> &RoundedRectShape {
-        &self.shapes[id.0 - self.shape_base]
+    pub fn shape(&self, id: ShapeId) -> Option<&RoundedRectShape> {
+        let index = self.chunk_index_for(id.0)?;
+        let chunk = self.chunks.get(index)?;
+        let offset = id.0.checked_sub(chunk.base())?;
+        self.chunk_slice(chunk).get(offset)
     }
 
     #[must_use]
-    pub fn clip_shapes(&self, clip: ClipStack) -> &[RoundedRectShape] {
-        &self.shapes[clip.first - self.shape_base..clip.end - self.shape_base]
+    pub fn clip_shapes(&self, clip: ClipStack) -> Option<&[RoundedRectShape]> {
+        if clip.first == clip.end {
+            return Some(&[]);
+        }
+        let index = self.chunk_index_for(clip.first)?;
+        let chunk = self.chunks.get(index)?;
+        let start = clip.first.checked_sub(chunk.base())?;
+        let end = clip.end.checked_sub(chunk.base())?;
+        self.chunk_slice(chunk).get(start..end)
     }
 
     #[must_use]
@@ -176,139 +286,46 @@ impl ShapeArena {
             [clip.first_outline - self.outline_base..clip.end_outline - self.outline_base]
     }
 
-    #[must_use]
-    pub fn snapshot(&self, shapes: Range<usize>, outline_clips: Range<usize>) -> Self {
-        let shape_range = shapes.start - self.shape_base..shapes.end - self.shape_base;
-        let outline_range =
-            outline_clips.start - self.outline_base..outline_clips.end - self.outline_base;
-        Self {
-            shape_base: shapes.start,
-            shapes: self.shapes[shape_range].to_vec(),
-            outline_base: outline_clips.start,
-            outline_clips: self.outline_clips[outline_range].to_vec(),
-        }
-    }
-
     #[inline]
     pub(crate) fn append(&mut self, local: &LocalShapeArena) -> (usize, usize) {
+        let local = &local.arena;
         let shape_base = self.shape_count();
         let outline_base = self.outline_clip_count();
-        self.shapes.extend_from_slice(&local.shapes);
-        self.outline_clips.extend(
-            local
-                .outline_clips
-                .iter()
-                .map(|clip| clip.shifted(shape_base)),
-        );
+        for chunk in &local.chunks {
+            let base = self.shape_count();
+            match chunk {
+                ShapeChunk::Shared { shapes, .. } if !shapes.is_empty() => {
+                    self.total_shapes += shapes.len();
+                    self.chunks.push(ShapeChunk::Shared {
+                        base,
+                        shapes: Arc::clone(shapes),
+                    });
+                }
+                ShapeChunk::Direct { range, .. } if !range.is_empty() => {
+                    let start = self.direct_shapes.len();
+                    self.direct_shapes
+                        .extend_from_slice(&local.direct_shapes[range.clone()]);
+                    let end = self.direct_shapes.len();
+                    self.extend_direct_chunk(base, start, end);
+                }
+                ShapeChunk::Shared { .. } | ShapeChunk::Direct { .. } => {}
+            }
+        }
+        if !local.outline_clips.is_empty() {
+            self.outline_clips.extend(
+                local
+                    .outline_clips
+                    .iter()
+                    .map(|clip| clip.shifted(shape_base)),
+            );
+        }
         (shape_base, outline_base)
-    }
-
-    fn get_shape(&self, id: ShapeId) -> Option<&RoundedRectShape> {
-        self.shapes.get(id.0.checked_sub(self.shape_base)?)
-    }
-
-    fn get_clip_shapes(&self, clip: ClipStack) -> Option<&[RoundedRectShape]> {
-        let start = clip.first.checked_sub(self.shape_base)?;
-        let end = clip.end.checked_sub(self.shape_base)?;
-        self.shapes.get(start..end)
     }
 
     fn get_outline_clips(&self, clip: ClipStack) -> Option<&[OutlineClip]> {
         let start = clip.first_outline.checked_sub(self.outline_base)?;
         let end = clip.end_outline.checked_sub(self.outline_base)?;
         self.outline_clips.get(start..end)
-    }
-
-    #[must_use]
-    pub fn same_shape(&self, id: ShapeId, other_arena: &Self, other: ShapeId) -> bool {
-        matches!(
-            (self.get_shape(id), other_arena.get_shape(other)),
-            (Some(left), Some(right)) if left == right
-        )
-    }
-
-    #[must_use]
-    pub fn same_clip(
-        &self,
-        clip: Option<ClipStack>,
-        other_arena: &Self,
-        other: Option<ClipStack>,
-    ) -> bool {
-        match (clip, other) {
-            (None, None) => true,
-            (Some(left), Some(right)) => {
-                left.bounds.map(PixelRect::edge_bits) == right.bounds.map(PixelRect::edge_bits)
-                    && matches!(
-                        (
-                            self.get_clip_shapes(left),
-                            other_arena.get_clip_shapes(right),
-                            self.get_outline_clips(left),
-                            other_arena.get_outline_clips(right),
-                        ),
-                        (Some(ls), Some(rs), Some(lo), Some(ro))
-                            if ls == rs
-                                && lo.len() == ro.len()
-                                && lo
-                                    .iter()
-                                    .zip(ro)
-                                    .all(|(a, b)| self.same_outline_clip(a, other_arena, b))
-                    )
-            }
-            (Some(_), None) | (None, Some(_)) => false,
-        }
-    }
-
-    #[must_use]
-    pub fn same_field(&self, field: &FieldShape, other_arena: &Self, other: &FieldShape) -> bool {
-        field.field() == other.field()
-            && field.area() == other.area()
-            && field.local_from_device() == other.local_from_device()
-            && field.reached() == other.reached()
-            && field.bounds() == other.bounds()
-            && field.members().len() == other.members().len()
-            && field.members().iter().zip(other.members()).all(|(a, b)| {
-                a.reach() == b.reach()
-                    && match (a.exact(), b.exact()) {
-                        (None, None) => true,
-                        (Some(ExactMemberArea::Rings(la)), Some(ExactMemberArea::Rings(rb))) => {
-                            la.len() == rb.len()
-                                && la.iter().zip(rb).all(|(&id, &other_id)| {
-                                    self.same_shape(id, other_arena, other_id)
-                                })
-                        }
-                        (
-                            Some(ExactMemberArea::Polygon(la)),
-                            Some(ExactMemberArea::Polygon(rb)),
-                        ) => la == rb,
-                        (None, Some(_))
-                        | (Some(_), None)
-                        | (Some(ExactMemberArea::Rings(_)), Some(ExactMemberArea::Polygon(_)))
-                        | (Some(ExactMemberArea::Polygon(_)), Some(ExactMemberArea::Rings(_))) => {
-                            false
-                        }
-                    }
-            })
-    }
-
-    fn same_outline_clip(
-        &self,
-        clip: &OutlineClip,
-        other_arena: &Self,
-        other: &OutlineClip,
-    ) -> bool {
-        if clip.side != other.side {
-            return false;
-        }
-        match (&clip.outline, &other.outline) {
-            (ClipOutline::RoundedRect(a), ClipOutline::RoundedRect(b)) => {
-                self.same_shape(*a, other_arena, *b)
-            }
-            (ClipOutline::Path(a), ClipOutline::Path(b)) => a == b,
-            (ClipOutline::Field(a), ClipOutline::Field(b)) => self.same_field(a, other_arena, b),
-            (ClipOutline::RoundedRect(_), ClipOutline::Path(_) | ClipOutline::Field(_))
-            | (ClipOutline::Path(_), ClipOutline::RoundedRect(_) | ClipOutline::Field(_))
-            | (ClipOutline::Field(_), ClipOutline::RoundedRect(_) | ClipOutline::Path(_)) => false,
-        }
     }
 
     pub fn clip_within(
@@ -377,13 +394,34 @@ impl ShapeArena {
         let first = self.shape_count();
         let first_outline = self.outline_clip_count();
         if let Some(outer) = outer {
-            self.shapes
-                .extend_from_within(outer.first - self.shape_base..outer.end - self.shape_base);
+            if outer.first < outer.end
+                && let Some(index) = self.chunk_index_for(outer.first)
+            {
+                let base_id = self.shape_count();
+                let direct_start = self.direct_shapes.len();
+                match &self.chunks[index] {
+                    ShapeChunk::Direct { base, range } => {
+                        let start = range.start + (outer.first - *base);
+                        let end = range.start + (outer.end - *base);
+                        self.direct_shapes.extend_from_within(start..end);
+                    }
+                    ShapeChunk::Shared { base, shapes } => {
+                        let shared = Arc::clone(shapes);
+                        let start = outer.first - *base;
+                        let end = outer.end - *base;
+                        self.direct_shapes.extend_from_slice(&shared[start..end]);
+                    }
+                }
+                let direct_end = self.direct_shapes.len();
+                self.extend_direct_chunk(base_id, direct_start, direct_end);
+            }
             self.outline_clips.extend_from_within(
                 outer.first_outline - self.outline_base..outer.end_outline - self.outline_base,
             );
         }
-        self.shapes.extend(shape.copied());
+        if let Some(shape) = shape {
+            self.push_direct(shape);
+        }
         self.outline_clips.extend(outline);
         Some(ClipStack {
             bounds,

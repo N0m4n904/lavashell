@@ -24,7 +24,7 @@ mod working_space;
 use crate::error::{CountedValue, GpuDrawError};
 use crate::frame_inputs::{ExternalSamplingKey, ProgramSupport, RootInputs};
 use crate::glyph_pages::{MaskUpload, ShadowMaskRender};
-use crate::instance_space::InstanceSpace;
+use crate::instance_space::{InstanceSpace, LeafHeaderRecords};
 use crate::staged_bytes::{MaskStaging, SpaceWrite, StagedBytes};
 use crate::steps::{PassClear, PassStart, RootStart, Step};
 use crate::uploaded_images::ImageUse;
@@ -69,6 +69,7 @@ pub struct FrameData<Sampling> {
     range: RangePack,
     leaf_range: RangePack,
     leaves: Vec<PlacedLeaf<Sampling>>,
+    leaf_headers_scratch: Vec<LeafHeaderRecords>,
     order: Vec<OrderEntry>,
     filtered_clip_scratch: Vec<u32>,
     pass_pieces: Option<Box<PassPieces<Sampling>>>,
@@ -124,6 +125,7 @@ impl<Sampling: ExternalSamplingKey> FrameData<Sampling> {
             range: RangePack::default(),
             leaf_range: RangePack::default(),
             leaves: Vec::new(),
+            leaf_headers_scratch: Vec::new(),
             order: Vec::new(),
             filtered_clip_scratch: Vec::new(),
             pass_pieces: Some(Box::new(PassPieces::default())),
@@ -398,11 +400,19 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             self.data.time(pass.timing_labels(), steps);
         }
         let mut leaves = std::mem::take(&mut self.data.leaves);
-        let headers = self.leaf_headers(&leaves)?;
-        self.data.resolve_instance_order(&leaves)?;
-        let staged = self.stage_leaves(&mut leaves, headers, space, progress);
+        let mut headers = std::mem::take(&mut self.data.leaf_headers_scratch);
+        let filled = self.fill_leaf_headers(&leaves, &mut headers);
+        let result = match filled {
+            Ok(()) => self
+                .data
+                .resolve_instance_order(&leaves)
+                .and_then(|()| self.stage_leaves(&mut leaves, &mut headers, space, progress)),
+            Err(failure) => Err(failure),
+        };
+        headers.clear();
+        self.data.leaf_headers_scratch = headers;
         self.data.leaves = leaves;
-        staged
+        result
     }
 
     fn range(&mut self) -> &mut RangePack {

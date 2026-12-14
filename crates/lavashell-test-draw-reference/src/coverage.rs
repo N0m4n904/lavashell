@@ -13,15 +13,23 @@ use lavashell_draw::{
     PrimitiveOp, PrimitiveShape, RoundedRectShape, ShadowInterior, ShapeArena,
 };
 
-pub(crate) fn coverage_of_primitive(op: &PrimitiveOp, shapes: &ShapeArena) -> PixelCoverage {
-    let convex = |id, side| CoverageRegion::convex(shapes.shape(id), side);
+pub(crate) fn coverage_of_primitive(
+    op: &PrimitiveOp,
+    shapes: &ShapeArena,
+) -> Result<PixelCoverage, DrawError> {
+    let convex = |id, side| {
+        Ok::<_, DrawError>(CoverageRegion::convex(
+            shapes.shape(id).ok_or(DrawError::MissingShape)?,
+            side,
+        ))
+    };
     let mut field = None;
     let (regions, density) = match op.shape() {
-        PrimitiveShape::RoundedRect(shape) => (vec![convex(*shape, ClipSide::Inside)], None),
+        PrimitiveShape::RoundedRect(shape) => (vec![convex(*shape, ClipSide::Inside)?], None),
         PrimitiveShape::Band { outer, inner } => (
             vec![
-                convex(*outer, ClipSide::Inside),
-                convex(*inner, ClipSide::Outside),
+                convex(*outer, ClipSide::Inside)?,
+                convex(*inner, ClipSide::Outside)?,
             ],
             None,
         ),
@@ -33,7 +41,7 @@ pub(crate) fn coverage_of_primitive(op: &PrimitiveOp, shapes: &ShapeArena) -> Pi
         PrimitiveShape::Shadow { caster, params } => {
             let cut = match params.interior() {
                 ShadowInterior::Drawn => None,
-                ShadowInterior::Cut => Some(convex(*caster, ClipSide::Outside)),
+                ShadowInterior::Cut => Some(convex(*caster, ClipSide::Outside)?),
             };
             (cut.into_iter().collect(), Some(*params))
         }
@@ -47,7 +55,7 @@ pub(crate) fn coverage_of_region(
     clip: Option<ClipStack>,
     placement: Placement,
     shapes: &ShapeArena,
-) -> PixelCoverage {
+) -> Result<PixelCoverage, DrawError> {
     let region = CoverageRegion::convex(shape, ClipSide::Inside);
     PixelCoverage::new(vec![region], None, None, clip, placement, shapes)
 }
@@ -56,7 +64,7 @@ pub(crate) fn coverage_of_clip(
     clip: Option<ClipStack>,
     placement: Placement,
     shapes: &ShapeArena,
-) -> PixelCoverage {
+) -> Result<PixelCoverage, DrawError> {
     PixelCoverage::new(Vec::new(), None, None, clip, placement, shapes)
 }
 
@@ -66,14 +74,12 @@ pub(crate) fn coverage_of_glyph_outline(
     op: &PrimitiveOp,
     shapes: &ShapeArena,
 ) -> Result<Option<(PixelCoverage, PixelRect)>, DrawError> {
-    Ok(
-        PathShape::of_glyph_outline(outline, transform)?.map(|shape| {
-            let region = CoverageRegion::path(&shape, ClipSide::Inside);
-            let coverage =
-                PixelCoverage::new(vec![region], None, None, op.clip(), op.placement(), shapes);
-            (coverage, op.placement().device_rect(shape.bounds()))
-        }),
-    )
+    let Some(shape) = PathShape::of_glyph_outline(outline, transform)? else {
+        return Ok(None);
+    };
+    let region = CoverageRegion::path(&shape, ClipSide::Inside);
+    let coverage = PixelCoverage::new(vec![region], None, None, op.clip(), op.placement(), shapes)?;
+    Ok(Some((coverage, op.placement().device_rect(shape.bounds()))))
 }
 
 #[cfg(test)]

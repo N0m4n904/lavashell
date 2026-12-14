@@ -88,7 +88,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         }
         let neg_offset = placement.offset().map(|coord| -f64::from(coord));
         Some(clip.shape_ids().filter_map(move |id| {
-            let local = AxisRrectGeometry::of(self.shapes.shape(id))?.translated(neg_offset)?;
+            let local = AxisRrectGeometry::of(self.shapes.shape(id)?)?.translated(neg_offset)?;
             Some((id, local))
         }))
     }
@@ -99,8 +99,9 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         record: AxisRrectRecord,
         is_sharp: bool,
     ) -> Result<PackedAxisRrect, GpuDrawError> {
-        if let Some(packed) = self.range_ref().axis_rrect_at.get(&id) {
-            return Ok(*packed);
+        if let Some(&packed) = self.range_ref().axis_rrect_at.get(&id) {
+            self.range().mark_reused_geometry_record();
+            return Ok(packed);
         }
         let at = self.range().words.push(&record)?;
         let packed = PackedAxisRrect { at, is_sharp };
@@ -148,7 +149,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         shape_id: ShapeId,
         domain: AxisPieceDomain<'_>,
     ) -> Result<AxisPackOutcome<Sampling>, GpuDrawError> {
-        let shape = self.shape(shape_id);
+        let shape = self.shape(shape_id)?;
         let Some(geometry) = AxisRrectGeometry::of(&shape) else {
             return Ok(AxisPackOutcome::Ineligible);
         };
@@ -373,8 +374,8 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         inner_id: ShapeId,
         domain: AxisPieceDomain<'_>,
     ) -> Result<AxisPackOutcome<Sampling>, GpuDrawError> {
-        let outer = self.shape(outer_id);
-        let inner = self.shape(inner_id);
+        let outer = self.shape(outer_id)?;
+        let inner = self.shape(inner_id)?;
         let (Some(outer_geometry), Some(inner_geometry)) =
             (AxisRrectGeometry::of(&outer), AxisRrectGeometry::of(&inner))
         else {

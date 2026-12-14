@@ -57,7 +57,7 @@ fn lower_path(
     }
 }
 
-fn reference_coverage(path: &PathShape, offset: [i32; 2]) -> PixelCoverage {
+fn reference_coverage(path: &PathShape, offset: [i32; 2]) -> Result<PixelCoverage, DrawError> {
     PixelCoverage::new(
         vec![CoverageRegion::path(path, ClipSide::Inside).moved_to_local(offset.map(f64::from))],
         None,
@@ -88,7 +88,7 @@ fn assert_path_mask_matches_reference(
             return Err(DrawError::GeometryOverflow);
         };
         let [origin_x, origin_y] = spec.origin();
-        let reference = reference_coverage(&shape, [-origin_x, -origin_y]);
+        let reference = reference_coverage(&shape, [-origin_x, -origin_y])?;
         let width = mask.extent().width();
         let height = mask.extent().height();
         let mut index = 0_usize;
@@ -301,7 +301,7 @@ fn reference_mask_pixels(
         }
         return Ok(GlyphMaskPixels::R8(pixels));
     }
-    let coverage = reference_coverage(&shape, [-offset_x, -top]);
+    let coverage = reference_coverage(&shape, [-offset_x, -top])?;
     match kind {
         GlyphMaskKind::Aliased => Err(DrawError::GeometryOverflow),
         GlyphMaskKind::Grayscale => {

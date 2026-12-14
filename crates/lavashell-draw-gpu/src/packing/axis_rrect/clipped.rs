@@ -133,7 +133,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         clip_stack: Option<ClipStack>,
         domain: AxisPieceDomain<'_>,
     ) -> Result<AxisPackOutcome<Sampling>, GpuDrawError> {
-        let shape = self.shape(shape_id);
+        let shape = self.shape(shape_id)?;
         if !shape.equals_its_bounds() {
             return Ok(AxisPackOutcome::Ineligible);
         }
@@ -145,7 +145,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         };
         if let Some(clip_stack) = clip_stack {
             for clip_id in clip_stack.shape_ids() {
-                let clip_shape = self.shape(clip_id);
+                let clip_shape = self.shape(clip_id)?;
                 let Some(clip_geometry) = AxisRrectGeometry::of(&clip_shape) else {
                     continue;
                 };
@@ -204,15 +204,15 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         clip_stack: ClipStack,
         domain: AxisPieceDomain<'_>,
     ) -> Result<AxisPackOutcome<Sampling>, GpuDrawError> {
-        let outer = self.shape(outer_id);
-        let inner = self.shape(inner_id);
+        let outer = self.shape(outer_id)?;
+        let inner = self.shape(inner_id)?;
         let (Some(outer_geometry), Some(inner_geometry)) =
             (AxisRrectGeometry::of(&outer), AxisRrectGeometry::of(&inner))
         else {
             return Ok(AxisPackOutcome::Ineligible);
         };
         for clip_id in clip_stack.shape_ids() {
-            let clip_shape = self.shape(clip_id);
+            let clip_shape = self.shape(clip_id)?;
             let Some(clip_geometry) = AxisRrectGeometry::of(&clip_shape) else {
                 continue;
             };

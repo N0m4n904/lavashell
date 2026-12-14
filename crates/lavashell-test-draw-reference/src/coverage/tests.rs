@@ -76,7 +76,7 @@ fn coverage_of_command(
     };
     let op = PrimitiveOp::lower(command, scope, &mut shapes, &mut PathCache::default())?;
     let op = op.ok_or(CoverageTestFailure::NothingLowered)?;
-    Ok(coverage_of_primitive(&op, &shapes))
+    Ok(coverage_of_primitive(&op, &shapes)?)
 }
 
 fn flattened(path: &Arc<PathData>) -> Result<PathShape, CoverageTestFailure> {
@@ -98,7 +98,10 @@ fn flattened(path: &Arc<PathData>) -> Result<PathShape, CoverageTestFailure> {
     }
 }
 
-fn coverage_inside(fill: &RoundedRectShape, clips: &[RoundedRectShape]) -> PixelCoverage {
+fn coverage_inside(
+    fill: &RoundedRectShape,
+    clips: &[RoundedRectShape],
+) -> Result<PixelCoverage, DrawError> {
     let mut shapes = ShapeArena::default();
     let clip = clipped_by(&mut shapes, clips);
     coverage_of_region(fill, clip, Placement::ROOT, &shapes)
@@ -285,7 +288,7 @@ fn largest_convex_error(
     columns: Range<u32>,
     rows: Range<u32>,
 ) -> Result<f64, DrawError> {
-    largest_supersampling_error(columns, rows, &coverage_inside(fill, &[*clip]), |y| {
+    largest_supersampling_error(columns, rows, &coverage_inside(fill, &[*clip])?, |y| {
         Ok(sections_of(&[*fill, *clip], y)?.into_iter().collect())
     })
 }
@@ -463,7 +466,10 @@ fn circular_corner_under_scale_matches_elliptical_corner_at_scaled_radii() -> Re
         elliptical([(6.0, 4.5); 4])?,
         AffineTransform::IDENTITY,
     )?;
-    let (scaled, drawn) = (coverage_inside(&scaled, &[]), coverage_inside(&drawn, &[]));
+    let (scaled, drawn) = (
+        coverage_inside(&scaled, &[])?,
+        coverage_inside(&drawn, &[])?,
+    );
     for y in 0..17 {
         let (scaled, drawn) = (scaled.row(y), drawn.row(y));
         for x in 0..26 {
@@ -595,10 +601,10 @@ fn a_shape_placed_in_a_leaf_under_a_clip_covers_what_it_covers_drawn_in_place()
         &mut shapes,
         &mut PathCache::default(),
     )?;
-    let placed = coverage_of_primitive(&op.ok_or(CoverageTestFailure::NothingLowered)?, &shapes);
+    let placed = coverage_of_primitive(&op.ok_or(CoverageTestFailure::NothingLowered)?, &shapes)?;
     let fill = shape(edges, radii, placed_at)?;
-    let in_place = coverage_inside(&fill, &[clip]);
-    let (alone, around) = (coverage_inside(&fill, &[]), coverage_inside(&clip, &[]));
+    let in_place = coverage_inside(&fill, &[clip])?;
+    let (alone, around) = (coverage_inside(&fill, &[])?, coverage_inside(&clip, &[])?);
     let mut both_edges_partial = 0_usize;
     for y in 0..32 {
         for x in 0..32 {
@@ -639,7 +645,7 @@ fn a_shadow_placed_in_a_leaf_covers_what_it_covers_drawn_in_place()
         &mut shapes,
         &mut PathCache::default(),
     )?;
-    let placed = coverage_of_primitive(&op.ok_or(CoverageTestFailure::NothingLowered)?, &shapes);
+    let placed = coverage_of_primitive(&op.ok_or(CoverageTestFailure::NothingLowered)?, &shapes)?;
     let in_place = coverage_of_command(&command, placed_at, &[])?;
     for y in 0..48 {
         for x in 0..48 {

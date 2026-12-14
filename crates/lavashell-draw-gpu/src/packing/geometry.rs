@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+mod batch_emit;
 mod clustered;
 mod fallback;
 mod overwrite;
@@ -20,21 +21,29 @@ use crate::frame_inputs::ExternalSamplingKey;
 use crate::glyph_pages::AtlasPage;
 use crate::steps::{ImageTexture, PassClear, PassStart, Step};
 use crate::word_space::{narrow_to_f32, rect_edges};
+use batch_emit::BatchEmitContext;
 use clustered::{BatchSink, PassPieceCollector};
 use lavashell_draw::{
-    DeviceProgramRead, ExecutionPlan, GeometryPass, PixelRect, PrimitiveOp, PrimitivePaint,
-    PrimitiveShape, ShapeId, TargetStart, TimingLabel,
+    ExecutionPlan, GeometryPass, PixelRect, Placement, PrimitiveOp, PrimitivePaint, PrimitiveShape,
+    ShapeArena, ShapeId, TargetStart, TimingLabel,
 };
 use lavashell_draw_shaders::records::{InstanceRecord, Words};
 use lavashell_draw_shaders::shader_codes::{ShaderCode, ShapeKind};
 use lavashell_draw_shaders::{Coverage, ShaderFeature};
-use overwrite::ramp_piece_blend;
+pub(in crate::packing) use overwrite::ramp_piece_blend;
 pub(super) use paint::{InstanceTemplate, PackedPaint};
 pub(super) use quads::{
     EdgeQuads, INSET_OF_THE_ARC_MIDPOINT_PER_RADIUS, covered_hole, edge_quads, instance_quads,
     quads_bounds, quads_bounds_f32, rect_area,
 };
 use std::ops::Range;
+
+#[derive(Clone, Copy)]
+struct PlacedOp<'op> {
+    op: &'op PrimitiveOp,
+    placement: Placement,
+    shapes: &'op ShapeArena,
+}
 
 #[derive(Clone, Debug)]
 pub(super) struct OpPiece<Sampling> {
@@ -118,61 +127,15 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             let reads =
                 (batch.bounds().intersect(scissor)).and_then(|read| read.pixel_range(self.extent));
             let mut sink = collector.start_batch(batch.blend(), reads);
-            for (index, op) in batch.ops().zip(plan.ops_of(batch)) {
-                let (op_pieces, clip_interior) =
-                    match LeafPiecesCursor::select(&mut current_leaf, self, plan, index)? {
-                        Some(selected) => selected,
-                        None => (
-                            OpPieces::Frame(self.op_pieces(op)?),
-                            LeafClipInterior::PerPiece,
-                        ),
-                    };
-                if let PrimitivePaint::Program(call) = op.paint()
-                    && let DeviceProgramRead::Destination { reach, blur } = call.read()
-                {
-                    let sight = self.sight_run(
-                        op,
-                        call,
-                        reach,
-                        blur,
-                        geometry,
-                        op_pieces.into_owned_pieces(),
-                    )?;
-                    if let Some(sight) = sight {
-                        overwrite_clear = None;
-                        sink.add_closed(self, &written, sight)?;
-                    }
-                    continue;
-                }
-                if op_pieces.is_empty() {
-                    continue;
-                }
-                if let Some(clear_range) = overwrite_clear.take()
-                    && let Some(run) = op_pieces.with_patched_slice(|slice| {
-                        self.try_overwrite_clear_run(
-                            op,
-                            batch.blend(),
-                            &clear_range,
-                            &written,
-                            slice,
-                        )
-                    })?
-                {
-                    if let Some(PassStart::Clear(clear)) = start {
-                        start = Some(PassStart::ClearReplaced(clear));
-                    }
-                    sink.add_closed(self, &written, run)?;
-                    continue;
-                }
-                self.add_op_pieces(
-                    op,
-                    batch.blend(),
-                    &op_pieces,
-                    clip_interior,
-                    &mut sink,
-                    &written,
-                )?;
-            }
+            let mut ctx = BatchEmitContext {
+                geometry,
+                plan,
+                written: &written,
+                start: &mut start,
+                overwrite_clear: &mut overwrite_clear,
+                sink: &mut sink,
+            };
+            self.emit_batch(batch, &mut current_leaf, &mut ctx)?;
         }
         let runs = collector.finish(self, &written)?;
         let runs = if start.is_none() {
@@ -193,29 +156,35 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
 
     fn add_op_pieces(
         &mut self,
-        op: &PrimitiveOp,
+        placed: PlacedOp<'_>,
         blend: lavashell_draw::BlendMode,
         op_pieces: &OpPieces<'_, Sampling>,
         clip_interior: LeafClipInterior,
         sink: &mut BatchSink<'_, Sampling>,
         written: &lavashell_draw::PixelRange,
     ) -> Result<(), GpuDrawError> {
-        let fast_interior = clip_interior.fast_for(op.placement());
-        let local_shape = (fast_interior.is_none() && op.placement().clip().is_some())
-            .then(|| self.op_axis_shape(op))
+        let PlacedOp {
+            op,
+            placement,
+            shapes,
+        } = placed;
+        let fast_interior = clip_interior.fast_for(placement);
+        let local_shape = (fast_interior.is_none() && placement.clip().is_some())
+            .then(|| op_axis_shape_in(op, shapes))
             .flatten();
         for (range, piece) in op_pieces.iter() {
             let (drawn, placement_needs) = match fast_interior {
-                Some((placement, true)) => {
-                    (piece.drawn.translated_by(placement), PieceNeeds::default())
-                }
-                Some((placement, false)) => {
-                    (piece.drawn.placed_by(placement), PieceNeeds::default())
+                Some((fast_placement, true)) => (
+                    piece.drawn.translated_by(fast_placement),
+                    PieceNeeds::default(),
+                ),
+                Some((fast_placement, false)) => {
+                    (piece.drawn.placed_by(fast_placement), PieceNeeds::default())
                 }
                 None => {
-                    let drawn = piece.drawn.placed_by(op.placement());
+                    let drawn = piece.drawn.placed_by(placement);
                     let placement_needs =
-                        self.piece_placement_needs(op, piece, &drawn, local_shape)?;
+                        self.piece_placement_needs_at(placement, piece, &drawn, local_shape)?;
                     (drawn, placement_needs)
                 }
             };
@@ -237,32 +206,25 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
         Ok(())
     }
 
-    fn piece_placement_needs(
+    fn piece_placement_needs_at(
         &mut self,
-        op: &PrimitiveOp,
+        placement: Placement,
         piece: &OpPiece<Sampling>,
         drawn: &DrawnQuads,
         local_shape: Option<AxisRrectGeometry>,
     ) -> Result<PieceNeeds, GpuDrawError> {
-        let (Some(quad), Some(placement_clip)) = (drawn.bounds(), op.placement().clip()) else {
+        let (Some(quad), Some(placement_clip)) = (drawn.bounds(), placement.clip()) else {
             return Ok(PieceNeeds::default());
         };
         let axis_shape = piece
             .axis_shape()
             .or(local_shape)
-            .and_then(|shape| shape.translated(op.placement().offset().map(f64::from)));
+            .and_then(|shape| shape.translated(placement.offset().map(f64::from)));
         self.clip_needs_within_drawn(placement_clip, quad, axis_shape, drawn)
     }
 
-    fn op_axis_shape(&mut self, op: &PrimitiveOp) -> Option<AxisRrectGeometry> {
-        match op.shape() {
-            PrimitiveShape::RoundedRect(id) => AxisRrectGeometry::of(&self.shape(*id)),
-            PrimitiveShape::Band { outer, .. } => AxisRrectGeometry::of(&self.shape(*outer)),
-            PrimitiveShape::Field(..)
-            | PrimitiveShape::Path(..)
-            | PrimitiveShape::Shadow { .. }
-            | PrimitiveShape::Glyphs(..) => None,
-        }
+    fn op_axis_shape(&self, op: &PrimitiveOp) -> Option<AxisRrectGeometry> {
+        op_axis_shape_in(op, self.shapes)
     }
 
     pub(super) fn op_pieces(
@@ -465,7 +427,7 @@ pub(super) fn record_with_clip(record: InstanceRecord, clip: PackedClip) -> Inst
     }
 }
 
-fn piece_source<Sampling>(
+pub(in crate::packing) fn piece_source<Sampling>(
     paint: &PrimitivePaint,
     mask: Option<AtlasPage>,
     image: Option<ImageTexture<Sampling>>,
@@ -475,6 +437,17 @@ fn piece_source<Sampling>(
         PrimitivePaint::Brushed(_) | PrimitivePaint::Image(_) => {
             PieceSource::Brushed { mask, image }
         }
+    }
+}
+
+pub(super) fn op_axis_shape_in(op: &PrimitiveOp, shapes: &ShapeArena) -> Option<AxisRrectGeometry> {
+    match op.shape() {
+        PrimitiveShape::RoundedRect(id) => shapes.shape(*id).and_then(AxisRrectGeometry::of),
+        PrimitiveShape::Band { outer, .. } => shapes.shape(*outer).and_then(AxisRrectGeometry::of),
+        PrimitiveShape::Field(..)
+        | PrimitiveShape::Path(..)
+        | PrimitiveShape::Shadow { .. }
+        | PrimitiveShape::Glyphs(..) => None,
     }
 }
 

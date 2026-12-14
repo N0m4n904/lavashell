@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::leaf_cache::LoweredLeafOps;
 use super::{ExecutionPlan, OpenPass, PlannedBatch};
 use crate::blend::BlendMode;
 use crate::geometry::PixelRect;
+use crate::placement::Placement;
 use crate::primitive::PrimitiveOp;
 use std::ops::Range;
 
@@ -12,19 +14,24 @@ impl ExecutionPlan {
         ops: Range<usize>,
         blend: BlendMode,
         bounds: PixelRect,
+        reads_destination: bool,
     ) {
         let batches_in_pass = self.batches.len() - pass.first_batch;
-        match self.batches.last_mut() {
-            Some(last)
-                if batches_in_pass > 0
-                    && last.blend == blend
-                    && (blend.coverage_folds_into_source()
-                        || !last.bounds.shares_a_pixel_with(bounds)) =>
-            {
-                last.bounds = last.bounds.union(bounds);
-                last.ops.end = ops.end;
-            }
-            _ => self.batches.push(PlannedBatch { blend, bounds, ops }),
+        if let Some(last) = self.batches.last_mut()
+            && batches_in_pass > 0
+            && last.blend == blend
+            && (blend.coverage_folds_into_source() || !last.bounds.shares_a_pixel_with(bounds))
+        {
+            last.bounds = last.bounds.union(bounds);
+            last.ops.end = ops.end;
+            last.reads_destination |= reads_destination;
+        } else {
+            self.batches.push(PlannedBatch {
+                blend,
+                bounds,
+                ops,
+                reads_destination,
+            });
         }
     }
 
@@ -41,9 +48,9 @@ impl ExecutionPlan {
         };
         let op = op();
         let blend = op.blend();
-        let start = self.ops.len();
-        self.ops.push(op);
-        self.append_batch(pass, start..self.ops.len(), blend, bounds);
+        let reads_destination = op.reads_destination();
+        let start = self.push_direct_op(op);
+        self.append_batch(pass, start..start + 1, blend, bounds, reads_destination);
     }
 
     pub(super) fn push_op(&mut self, op: PrimitiveOp, pass: &OpenPass) {
@@ -51,17 +58,22 @@ impl ExecutionPlan {
         self.push_visible_op(bounds, pass.scissor, || op, pass);
     }
 
-    pub(super) fn extend_src_over_ops(
+    pub(super) fn push_cached_src_over_leaf(
         &mut self,
-        ops: impl IntoIterator<Item = PrimitiveOp>,
+        leaf: LoweredLeafOps,
+        shape_base: usize,
+        outline_base: usize,
+        placement: Placement,
         bounds: PixelRect,
         pass: &OpenPass,
-    ) {
-        let start = self.ops.len();
-        self.ops.extend(ops);
-        let end = self.ops.len();
-        if start < end {
-            self.append_batch(pass, start..end, BlendMode::SrcOver, bounds);
+    ) -> Option<usize> {
+        let reads_destination = leaf.reads_destination();
+        let (range, chunk_index) =
+            self.push_cached_chunk(leaf, shape_base, outline_base, placement);
+        if range.is_empty() {
+            return None;
         }
+        self.append_batch(pass, range, BlendMode::SrcOver, bounds, reads_destination);
+        Some(chunk_index)
     }
 }

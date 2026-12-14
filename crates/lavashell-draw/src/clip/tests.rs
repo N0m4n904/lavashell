@@ -76,7 +76,7 @@ fn path_and_outside_clips_stay_on_the_clip_stack_and_only_inside_ones_bound_it()
         clip.bounds(),
         Some(PixelRect::from_edges(4.0, 4.0, 28.0, 20.0)?)
     );
-    assert_eq!(plan.shapes().clip_shapes(clip), []);
+    assert_eq!(plan.shapes().clip_shapes(clip), Some(&[][..]));
     let outlines = plan.shapes().outline_clips(clip);
     assert!(matches!(
         outlines

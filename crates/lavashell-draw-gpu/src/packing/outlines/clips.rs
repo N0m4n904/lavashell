@@ -125,7 +125,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
             });
         }
         for id in clip.shape_ids() {
-            let shape = self.shapes.shape(id);
+            let shape = self.shapes.shape(id).ok_or(DrawError::MissingShape)?;
             let bands = shape.inscribed_bands()?;
             if rounded_encloses(bands, AxisRrectGeometry::of(shape), target)?
                 == Containment::Protruding
@@ -289,6 +289,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
 
     fn empty_outline_clips(&mut self) -> Result<u32, GpuDrawError> {
         if let Some(at) = self.range_ref().empty_outlines_at {
+            self.range().mark_reused_geometry_record();
             return Ok(at);
         }
         let at = self.range().words.push(&[0_u32; 4])?;
@@ -310,6 +311,7 @@ impl<Sampling: ExternalSamplingKey> Packing<'_, Sampling> {
 
     fn filtered_rounded_clips(&mut self, outlines: &[u32]) -> Result<u32, GpuDrawError> {
         if let Some(&at) = self.range_ref().filtered_clips_at.get(outlines) {
+            self.range().mark_reused_geometry_record();
             return Ok(at);
         }
         let at = (self.range().words).extend(outlines.iter().map(|&outline| [outline, 0, 0, 0]))?;

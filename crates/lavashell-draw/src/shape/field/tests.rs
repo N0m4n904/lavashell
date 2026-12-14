@@ -63,9 +63,10 @@ fn ring_shapes(
     shapes: &ShapeArena,
 ) -> Option<Vec<RoundedRectShape>> {
     match shape.members().get(member)?.exact()? {
-        ExactMemberArea::Rings(rings) => {
-            Some(rings.iter().map(|ring| *shapes.shape(*ring)).collect())
-        }
+        ExactMemberArea::Rings(rings) => rings
+            .iter()
+            .map(|ring| shapes.shape(*ring).copied())
+            .collect(),
         ExactMemberArea::Polygon(_) => None,
     }
 }

@@ -54,22 +54,33 @@ pub(crate) struct LeafKey {
     pub(crate) occurrence: usize,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RetentionState {
+    Active,
+    MissedOnce,
+}
+
 pub(crate) struct ResidentLeaf<Sampling> {
     pub(crate) blocks: Range<usize>,
     pub(crate) header: LeafHeaderRecords,
     pub(crate) packed: Arc<PackedLeaf<Sampling>>,
     body_written_in: Option<u64>,
+    retention: RetentionState,
 }
 
 enum LeafUndo<Sampling> {
-    RestoreEntry {
+    Entry {
         key: LeafKey,
         previous: Option<ResidentLeaf<Sampling>>,
     },
-    RestoreHeader {
+    Header {
         key: LeafKey,
         header: LeafHeaderRecords,
         body_written_in: Option<u64>,
+    },
+    Retention {
+        key: LeafKey,
+        retention: RetentionState,
     },
 }
 
@@ -99,6 +110,7 @@ impl<Sampling> ResidentLeaf<Sampling> {
             header,
             packed,
             body_written_in,
+            retention: RetentionState::Active,
         }
     }
 
@@ -158,19 +170,19 @@ impl<Sampling, Buffer: Clone> InstanceSpace<Sampling, Buffer> {
     fn rollback_frame(&mut self) {
         for undo in self.undo_leaves.drain(..).rev() {
             match undo {
-                LeafUndo::RestoreEntry {
+                LeafUndo::Entry {
                     key,
                     previous: Some(leaf),
                 } => {
                     self.leaves.extend([(key, leaf)]);
                 }
-                LeafUndo::RestoreEntry {
+                LeafUndo::Entry {
                     key,
                     previous: None,
                 } => {
                     drop(self.leaves.remove(&key));
                 }
-                LeafUndo::RestoreHeader {
+                LeafUndo::Header {
                     key,
                     header,
                     body_written_in,
@@ -178,6 +190,11 @@ impl<Sampling, Buffer: Clone> InstanceSpace<Sampling, Buffer> {
                     if let Some(leaf) = self.leaves.get_mut(&key) {
                         leaf.header = header;
                         leaf.body_written_in = body_written_in;
+                    }
+                }
+                LeafUndo::Retention { key, retention } => {
+                    if let Some(leaf) = self.leaves.get_mut(&key) {
+                        leaf.retention = retention;
                     }
                 }
             }
@@ -231,14 +248,45 @@ impl<Sampling, Buffer: Clone> InstanceSpace<Sampling, Buffer> {
         self.released_scratch.clear();
         let occurrences = &self.occurrences;
         let in_frame = self.in_frame;
-        for (key, leaf) in self.leaves.extract_if(|key, _| {
-            occurrences
-                .get(&key.resident_id)
-                .is_none_or(|&count| key.occurrence >= count)
-        }) {
+        let undo_leaves = &mut self.undo_leaves;
+        let evicted: Vec<_> = self
+            .leaves
+            .extract_if(|key, leaf| {
+                let present = occurrences
+                    .get(&key.resident_id)
+                    .is_some_and(|&count| key.occurrence < count);
+                if present {
+                    if leaf.retention != RetentionState::Active {
+                        if in_frame {
+                            undo_leaves.push(LeafUndo::Retention {
+                                key: key.clone(),
+                                retention: leaf.retention,
+                            });
+                        }
+                        leaf.retention = RetentionState::Active;
+                    }
+                    false
+                } else {
+                    match leaf.retention {
+                        RetentionState::Active => {
+                            if in_frame {
+                                undo_leaves.push(LeafUndo::Retention {
+                                    key: key.clone(),
+                                    retention: RetentionState::Active,
+                                });
+                            }
+                            leaf.retention = RetentionState::MissedOnce;
+                            false
+                        }
+                        RetentionState::MissedOnce => true,
+                    }
+                }
+            })
+            .collect();
+        for (key, leaf) in evicted {
             self.released_scratch.push(leaf.blocks.clone());
             if in_frame {
-                self.undo_leaves.push(LeafUndo::RestoreEntry {
+                self.undo_leaves.push(LeafUndo::Entry {
                     key,
                     previous: Some(leaf),
                 });
@@ -266,7 +314,7 @@ impl<Sampling, Buffer: Clone> InstanceSpace<Sampling, Buffer> {
             let old_header = std::mem::replace(&mut leaf.header, header);
             let old_written = std::mem::replace(&mut leaf.body_written_in, body_written_in);
             if self.in_frame {
-                self.undo_leaves.push(LeafUndo::RestoreHeader {
+                self.undo_leaves.push(LeafUndo::Header {
                     key,
                     header: old_header,
                     body_written_in: old_written,
@@ -278,8 +326,7 @@ impl<Sampling, Buffer: Clone> InstanceSpace<Sampling, Buffer> {
     pub(crate) fn hold_leaf(&mut self, key: LeafKey, leaf: ResidentLeaf<Sampling>) {
         let previous = self.leaves.insert(key.clone(), leaf);
         if self.in_frame {
-            self.undo_leaves
-                .push(LeafUndo::RestoreEntry { key, previous });
+            self.undo_leaves.push(LeafUndo::Entry { key, previous });
         }
     }
 

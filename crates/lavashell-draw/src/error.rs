@@ -101,6 +101,8 @@ pub enum DrawError {
         "frame {first_unfinished} cannot be unfinished while frame {drawing} is drawn before it"
     )]
     UnfinishedFrameAfterTheDrawnOne { drawing: u64, first_unfinished: u64 },
+    #[error("a planned shape reference is outside the shape arena")]
+    MissingShape,
     #[error("the {backend} backend failed")]
     BackendFailed {
         backend: &'static str,
@@ -132,7 +134,8 @@ impl NamesNextStep for DrawError {
             | Self::UnregisteredProgram { .. }
             | Self::UnboundExternalImage(_)
             | Self::ProgramParameters { .. }
-            | Self::UnfinishedFrameAfterTheDrawnOne { .. } => NextStep::ReportTheFailure,
+            | Self::UnfinishedFrameAfterTheDrawnOne { .. }
+            | Self::MissingShape => NextStep::ReportTheFailure,
             Self::NotNonNegative(_)
             | Self::NotPositive(_)
             | Self::OutsideUnitInterval(_)

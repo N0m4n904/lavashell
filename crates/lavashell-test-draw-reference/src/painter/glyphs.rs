@@ -33,7 +33,7 @@ impl Painter<'_> {
             area,
             shading,
         };
-        let clip = coverage_of_primitive(op, shapes);
+        let clip = coverage_of_primitive(op, shapes)?;
         let masks = glyphs.run().masks();
         for drawing in glyphs.drawings_within(op.placement().local_rect(area)) {
             match drawing? {
