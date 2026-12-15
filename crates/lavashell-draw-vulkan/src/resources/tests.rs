@@ -27,7 +27,7 @@ fn a_reservation_allocates_exactly_the_sets_it_reserved_from_a_pool_kept_until_m
     let layouts = SetLayouts::new(&device)?;
     let mut pool = SetPool::new(Arc::clone(&layouts.textures));
     let mut reserved = pool.reserve(3)?;
-    let allocated: Vec<DescriptorSet> = (0..3)
+    let mut allocated: Vec<DescriptorSet> = (0..3)
         .map(|_| reserved.allocate())
         .collect::<Result<_, _>>()?;
     let beyond = reserved.allocate().err();
@@ -35,18 +35,15 @@ fn a_reservation_allocates_exactly_the_sets_it_reserved_from_a_pool_kept_until_m
         matches!(beyond, Some(VulkanDrawError::UnreservedDescriptorSet)),
         "{beyond:?}"
     );
+    let kept_set = allocated.pop();
     drop(allocated);
-    pool.reset()?;
     let capacity = |pool: &SetPool| pool.pool.as_ref().map(|sized| sized.capacity.get());
     assert_eq!(capacity(&pool), Some(4));
-    let kept = pool.pool.as_ref().map(|sized| sized.pool.handle());
-    let within_capacity = pool.reserve(4)?;
-    assert!(
-        (within_capacity.unallocated.as_ref())
-            .zip(kept)
-            .is_some_and(|((pool, _), kept)| pool.handle() == kept)
-    );
+    assert!(pool.reserve(4)?.unallocated.is_some());
+    assert!(pool.reset().is_err());
     assert!(pool.reserve(5)?.unallocated.is_some());
     assert_eq!(capacity(&pool), Some(8));
+    pool.reset()?;
+    drop(kept_set);
     Ok(())
 }

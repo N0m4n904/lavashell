@@ -356,11 +356,6 @@ impl DescriptorPool {
         }
         .map_err(DescriptorError::ResetPool)
     }
-
-    #[must_use]
-    pub fn handle(&self) -> vk::DescriptorPool {
-        self.handle.raw
-    }
 }
 
 impl DescriptorSet {
