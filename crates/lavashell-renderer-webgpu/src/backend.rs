@@ -88,4 +88,11 @@ impl RendererBackend<WebControl> for WebGpuBackend {
         };
         WebGpuRendererState::new(Arc::clone(&self.device), &self.registered, drawing, setup)
     }
+
+    fn start_error_is_device_lost(&self, error: &StateError) -> bool {
+        matches!(
+            error,
+            StateError::DeviceLost(_) | StateError::DeviceLostWithoutReason
+        )
+    }
 }

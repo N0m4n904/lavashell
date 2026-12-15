@@ -11,8 +11,10 @@ use lavashell_core::scene::tree::SceneSnapshot;
 use lavashell_core::surface::{SurfaceId, SurfaceState};
 use lavashell_draw::PathData;
 use lavashell_error_chain::erased_failure::ErasedCause;
+use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use lavashell_platform_native_window::NativeWindow;
 use lavashell_renderer::RendererFailure;
+use std::fmt;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
 
@@ -52,11 +54,42 @@ where
     }
 }
 
+#[derive(Debug)]
+pub struct RegisteredStartError {
+    failure: RendererFailure,
+    device_lost: bool,
+}
+
+impl RegisteredStartError {
+    #[must_use]
+    pub const fn is_device_lost(&self) -> bool {
+        self.device_lost
+    }
+}
+
+impl fmt::Display for RegisteredStartError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.failure, formatter)
+    }
+}
+
+impl std::error::Error for RegisteredStartError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        std::error::Error::source(&self.failure)
+    }
+}
+
+impl NamesNextStep for RegisteredStartError {
+    fn next_step(&self) -> NextStep {
+        self.failure.next_step()
+    }
+}
+
 type StartRenderer<C, S> = Box<
     dyn Fn(
             &RendererSetup,
             RendererStart,
-        ) -> Result<Box<dyn BoxedSurfaceRenderer<C, S>>, RendererFailure>
+        ) -> Result<Box<dyn BoxedSurfaceRenderer<C, S>>, RegisteredStartError>
         + Send,
 >;
 
@@ -83,7 +116,13 @@ impl<C: SurfaceControl, S: Clone + 'static> RegisteredSurfaceBackend<C, S> {
         Self {
             shows_scene: backend.shows_scene(),
             start: Box::new(move |setup, start| {
-                let renderer = backend.start(setup, start).map_err(RendererFailure::of)?;
+                let renderer = backend.start(setup, start).map_err(|error| {
+                    let device_lost = backend.start_error_is_device_lost(&error);
+                    RegisteredStartError {
+                        failure: RendererFailure::of(error),
+                        device_lost,
+                    }
+                })?;
                 Ok(Box::new(ErasedRenderer::<C, S, B, W>::new(
                     renderer,
                     window.clone(),
@@ -104,16 +143,20 @@ impl<C: SurfaceControl, S: Send + 'static> Backend for RegisteredSurfaceBackend<
 
 impl<C: SurfaceControl, S: Send + 'static> RendererBackend<C> for RegisteredSurfaceBackend<C, S> {
     type Renderer = RegisteredSurfaceRenderer<C, S>;
-    type StartError = RendererFailure;
+    type StartError = RegisteredStartError;
 
     fn start(
         &self,
         setup: &RendererSetup,
         start: RendererStart,
-    ) -> Result<RegisteredSurfaceRenderer<C, S>, RendererFailure> {
+    ) -> Result<RegisteredSurfaceRenderer<C, S>, RegisteredStartError> {
         Ok(RegisteredSurfaceRenderer {
             renderer: (self.start)(setup, start)?,
         })
+    }
+
+    fn start_error_is_device_lost(&self, error: &RegisteredStartError) -> bool {
+        error.is_device_lost()
     }
 }
 
@@ -225,6 +268,10 @@ impl<C: SurfaceControl, S> SurfaceRenderer<C, S, ()> for RegisteredSurfaceRender
 
     fn device_lost(&self) -> bool {
         self.renderer.device_lost()
+    }
+
+    fn has_finished_a_frame(&self) -> bool {
+        self.renderer.has_finished_a_frame()
     }
 }
 

@@ -44,6 +44,10 @@ impl<C: SurfaceControl, Surface: Send + 'static, Streams: 'static> RendererBacke
     fn start(&self, _: &RendererSetup, _: RendererStart) -> Result<Self, Infallible> {
         match self.never {}
     }
+
+    fn start_error_is_device_lost(&self, error: &Infallible) -> bool {
+        match *error {}
+    }
 }
 
 impl<C: SurfaceControl, Surface, Streams> SurfaceRenderer<C, Surface, Streams>
@@ -119,6 +123,10 @@ impl<C: SurfaceControl, Surface, Streams> SurfaceRenderer<C, Surface, Streams>
     }
 
     fn device_lost(&self) -> bool {
+        match self.never {}
+    }
+
+    fn has_finished_a_frame(&self) -> bool {
         match self.never {}
     }
 }

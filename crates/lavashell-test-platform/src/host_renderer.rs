@@ -93,7 +93,14 @@ impl<C: HostFrameControl> RendererBackend<C> for HostBackend {
             damage: setup.damage,
             streams: StreamFrames::default(),
             surfaces: BTreeMap::new(),
+            finished_a_frame: false,
         })
+    }
+
+    fn start_error_is_device_lost(&self, error: &HostStartError) -> bool {
+        match error {
+            HostStartError::Painter(_) | HostStartError::SelectBackend(_) => false,
+        }
     }
 }
 
@@ -141,6 +148,7 @@ pub struct HostRenderer<C> {
     damage: DamageMode,
     streams: StreamFrames,
     surfaces: BTreeMap<SurfaceId, HostSurface<C>>,
+    finished_a_frame: bool,
 }
 
 impl<C: HostFrameControl> HostRenderer<C> {
@@ -292,6 +300,7 @@ impl<C: HostFrameControl> SurfaceRenderer<C, (), ()> for HostRenderer<C> {
             backend,
             streams,
             surfaces,
+            finished_a_frame,
             ..
         } = self;
         let attached =
@@ -299,6 +308,7 @@ impl<C: HostFrameControl> SurfaceRenderer<C, (), ()> for HostRenderer<C> {
         let shown = attached.present(painter, backend.as_mut(), streams, frame, snapshot);
         let draw_failures = painter.take_draw_failures();
         shown?;
+        *finished_a_frame = true;
         attached.drawn = Some(frame.scaled_viewport);
         Ok(Drawn {
             stats: painter.render_stats(),
@@ -332,6 +342,10 @@ impl<C: HostFrameControl> SurfaceRenderer<C, (), ()> for HostRenderer<C> {
 
     fn device_lost(&self) -> bool {
         false
+    }
+
+    fn has_finished_a_frame(&self) -> bool {
+        self.finished_a_frame
     }
 }
 

@@ -337,6 +337,7 @@ impl SurfaceRenderer<WebControl, WebCanvas, ()> for WebGpuRendererState {
         let outcome = outcome?;
         attached.control.after_present(outcome);
         if outcome == FrameOutcome::Shown {
+            device.note_frame_submitted();
             attached.shown_size = Some(physical);
         } else {
             attached.shown_size = None;
@@ -388,6 +389,10 @@ impl SurfaceRenderer<WebControl, WebCanvas, ()> for WebGpuRendererState {
 
     fn device_lost(&self) -> bool {
         self.device.lost().is_some()
+    }
+
+    fn has_finished_a_frame(&self) -> bool {
+        self.device.has_finished_a_frame()
     }
 }
 

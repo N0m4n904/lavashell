@@ -21,6 +21,8 @@ pub trait RendererBackend<C: SurfaceControl>: Backend {
         setup: &RendererSetup,
         start: RendererStart,
     ) -> Result<Self::Renderer, Self::StartError>;
+
+    fn start_error_is_device_lost(&self, error: &Self::StartError) -> bool;
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

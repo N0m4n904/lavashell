@@ -176,4 +176,8 @@ where
     fn device_lost(&self) -> bool {
         self.renderer.device_lost()
     }
+
+    fn has_finished_a_frame(&self) -> bool {
+        self.renderer.has_finished_a_frame()
+    }
 }

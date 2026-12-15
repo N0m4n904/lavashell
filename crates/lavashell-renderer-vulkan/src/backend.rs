@@ -111,6 +111,10 @@ impl<C: SurfaceControl, P: PresentationBackend + Send + 'static, S: RendererStre
             |gpu| (self.streams)(gpu, setup),
         )
     }
+
+    fn start_error_is_device_lost(&self, error: &StartError<S::Error>) -> bool {
+        error.is_device_lost()
+    }
 }
 
 #[cfg(test)]

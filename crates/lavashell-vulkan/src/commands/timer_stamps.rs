@@ -75,7 +75,7 @@ fn read_span_times(
     let reset = (timers.iter())
         .find(|known| Arc::ptr_eq(&known.timer, timer))
         .ok_or(Error::TimerNotReset)?;
-    (0..timer.spans().get())
+    let span_times: Vec<SpanTime> = (0..timer.spans().get())
         .map(|span| {
             if reset.stamped_both(span) {
                 timer.read_stamped(queue, span)
@@ -83,7 +83,16 @@ fn read_span_times(
                 Ok(SpanTime::Unstamped)
             }
         })
-        .collect()
+        .collect::<Result<_, _>>()?;
+    queue.poll_waiter_events();
+    let has_elapsed = span_times
+        .iter()
+        .any(|span| matches!(span, SpanTime::Elapsed(_)));
+    let has_unavailable = span_times.contains(&SpanTime::Unavailable);
+    if !queue.is_lost() && has_elapsed && !has_unavailable {
+        queue.note_verified_frame_completion();
+    }
+    Ok(span_times)
 }
 
 impl Recording {

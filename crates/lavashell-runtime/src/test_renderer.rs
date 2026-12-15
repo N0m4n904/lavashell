@@ -25,6 +25,8 @@ pub(crate) enum DeviceLoss {
     WhileDrawing(u64),
     AfterFinishing(u64),
     PendingWhileLost(u64),
+    WhileReadingContents(u64),
+    WhileAdvancingScene,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -33,6 +35,8 @@ pub(crate) enum TestStartError {
     Painter(#[from] lavashell_renderer::Error),
     #[error("the test backend refused to start device {0}")]
     Refused(usize),
+    #[error("the test backend lost the GPU device while starting device {0}")]
+    DeviceLost(usize),
 }
 
 impl NamesNextStep for TestStartError {
@@ -40,6 +44,7 @@ impl NamesNextStep for TestStartError {
         match self {
             Self::Painter(error) => error.next_step(),
             Self::Refused(_) => NextStep::ReportTheFailure,
+            Self::DeviceLost(_) => NextStep::UpdateGraphicsDriver,
         }
     }
 }
@@ -47,7 +52,9 @@ impl NamesNextStep for TestStartError {
 #[derive(Default)]
 struct RecoveryHooks {
     failing_starts: BTreeSet<usize>,
+    losing_starts: BTreeSet<usize>,
     failing_attaches: BTreeSet<(usize, SurfaceId)>,
+    losing_attaches: BTreeSet<(usize, SurfaceId)>,
     failing_outlines: BTreeSet<(usize, SurfaceId)>,
     failing_scene_draws: BTreeSet<u64>,
     failing_scene_advances: usize,
@@ -57,6 +64,7 @@ struct RecoveryHooks {
     exported_service_notice: Option<mpsc::Sender<usize>>,
     gpu_progress_notice: Option<mpsc::Sender<Outlet<()>>>,
     losing_on_gpu_progress: BTreeSet<usize>,
+    without_completed_gpu_frames: BTreeSet<usize>,
 }
 
 #[derive(Default)]
@@ -110,6 +118,11 @@ impl TestBackend {
         self
     }
 
+    pub(crate) fn losing_starts(mut self, starts: impl IntoIterator<Item = usize>) -> Self {
+        self.recovery_mut().losing_starts = starts.into_iter().collect();
+        self
+    }
+
     fn recovery_mut(&mut self) -> &mut RecoveryHooks {
         self.recovery
             .get_or_insert_with(|| Box::new(RecoveryHooks::default()))
@@ -120,6 +133,14 @@ impl TestBackend {
         attaches: impl IntoIterator<Item = (usize, SurfaceId)>,
     ) -> Self {
         self.recovery_mut().failing_attaches = attaches.into_iter().collect();
+        self
+    }
+
+    pub(crate) fn losing_attaches(
+        mut self,
+        attaches: impl IntoIterator<Item = (usize, SurfaceId)>,
+    ) -> Self {
+        self.recovery_mut().losing_attaches = attaches.into_iter().collect();
         self
     }
 
@@ -165,6 +186,14 @@ impl TestBackend {
         devices: impl IntoIterator<Item = usize>,
     ) -> Self {
         self.recovery_mut().losing_on_gpu_progress = devices.into_iter().collect();
+        self
+    }
+
+    pub(crate) fn without_completed_gpu_frames(
+        mut self,
+        devices: impl IntoIterator<Item = usize>,
+    ) -> Self {
+        self.recovery_mut().without_completed_gpu_frames = devices.into_iter().collect();
         self
     }
 
@@ -223,6 +252,9 @@ impl<C: SurfaceControl> RendererBackend<C> for TestBackend {
         self.started_devices.set(device + 1);
         notify(self.start_notice.as_ref(), start);
         let recovery = self.recovery.as_deref();
+        if recovery.is_some_and(|hooks| hooks.losing_starts.contains(&device)) {
+            return Err(TestStartError::DeviceLost(device));
+        }
         if recovery.is_some_and(|hooks| hooks.failing_starts.contains(&device)) {
             return Err(TestStartError::Refused(device));
         }
@@ -246,6 +278,13 @@ impl<C: SurfaceControl> RendererBackend<C> for TestBackend {
                 .filter_map(|&(target, surface)| (target == device).then_some(surface))
                 .collect()
         });
+        let lose_attach = recovery.map_or_else(BTreeSet::new, |hooks| {
+            hooks
+                .losing_attaches
+                .iter()
+                .filter_map(|&(target, surface)| (target == device).then_some(surface))
+                .collect()
+        });
         let fail_outline = recovery.map_or_else(BTreeSet::new, |hooks| {
             hooks
                 .failing_outlines
@@ -263,12 +302,20 @@ impl<C: SurfaceControl> RendererBackend<C> for TestBackend {
             device_loss: self.device_losses.get(device).copied(),
             lose_on_gpu_progress: recovery
                 .is_some_and(|hooks| hooks.losing_on_gpu_progress.contains(&device)),
-            device_lost: false,
+            gpu_frame_completion: if recovery
+                .is_some_and(|hooks| hooks.without_completed_gpu_frames.contains(&device))
+            {
+                GpuFrameCompletion::Never
+            } else {
+                GpuFrameCompletion::Pending
+            },
+            device_lost: Cell::new(false),
             fail_draw: self.fail_draw,
             fail_scene_draws: recovery
                 .map_or_else(BTreeSet::new, |hooks| hooks.failing_scene_draws.clone()),
             fail_scene_advances: recovery.map_or(0, |hooks| hooks.failing_scene_advances),
             fail_attach,
+            lose_attach,
             fail_outline,
             outlines_notice: recovery.and_then(|hooks| hooks.outlines_notice.clone()),
             stream_token: u64::from(device == 0),
@@ -281,6 +328,10 @@ impl<C: SurfaceControl> RendererBackend<C> for TestBackend {
             finished_frames: 0,
             entries_after_retire: self.entries_after_retire.clone(),
         })
+    }
+
+    fn start_error_is_device_lost(&self, error: &TestStartError) -> bool {
+        matches!(error, TestStartError::DeviceLost(_))
     }
 }
 
@@ -312,6 +363,13 @@ impl<E: NamesNextStep> NamesNextStep for TestRendererError<E> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GpuFrameCompletion {
+    Never,
+    Pending,
+    Completed,
+}
+
 pub(crate) struct TestRenderer<C> {
     device: usize,
     painter: Painter,
@@ -321,11 +379,13 @@ pub(crate) struct TestRenderer<C> {
     drawn: BTreeMap<SurfaceId, ScaledViewport>,
     device_loss: Option<DeviceLoss>,
     lose_on_gpu_progress: bool,
-    device_lost: bool,
+    gpu_frame_completion: GpuFrameCompletion,
+    device_lost: Cell<bool>,
     fail_draw: bool,
     fail_scene_draws: BTreeSet<u64>,
     fail_scene_advances: usize,
     fail_attach: BTreeSet<SurfaceId>,
+    lose_attach: BTreeSet<SurfaceId>,
     fail_outline: BTreeSet<SurfaceId>,
     outlines_notice: Option<mpsc::Sender<(usize, SurfaceId, Option<PathData>)>>,
     stream_token: u64,
@@ -345,7 +405,7 @@ impl<C: SurfaceControl> TestRenderer<C> {
     }
 
     fn require_device(&self) -> Result<(), TestRendererError<C::Error>> {
-        if self.device_lost {
+        if self.device_lost.get() {
             return Err(TestRendererError::DeviceLost);
         }
         Ok(())
@@ -362,6 +422,10 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
         &mut self,
         attach: Attach<C, ()>,
     ) -> Result<(), Box<AttachError<TestRendererError<C::Error>, C, ()>>> {
+        if self.lose_attach.contains(&attach.surface) {
+            self.device_lost.set(true);
+            return Err(AttachError::boxed(TestRendererError::DeviceLost, attach));
+        }
         if self.fail_attach.contains(&attach.surface) {
             return Err(AttachError::boxed(TestRendererError::AttachFailed, attach));
         }
@@ -438,7 +502,7 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
 
     fn retire_completed(&mut self) -> Vec<SurfaceId> {
         if self.lose_on_gpu_progress {
-            self.device_lost = true;
+            self.device_lost.set(true);
         }
         Vec::new()
     }
@@ -492,6 +556,9 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
             self.fail_scene_advances -= 1;
             return Err(TestRendererError::SceneRejected);
         }
+        if self.device_loss == Some(DeviceLoss::WhileAdvancingScene) {
+            self.device_lost.set(true);
+        }
         self.require_device()
     }
 
@@ -511,14 +578,18 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
         }
         let drawing = self.finished_frames + 1;
         if self.device_loss == Some(DeviceLoss::PendingWhileLost(drawing)) {
-            self.device_lost = true;
+            self.device_lost.set(true);
             return Ok(Drawn::unmeasured(FrameOutcome::Pending));
         }
-        self.device_lost |= self.device_loss == Some(DeviceLoss::WhileDrawing(drawing));
+        if self.device_loss == Some(DeviceLoss::WhileDrawing(drawing)) {
+            self.device_lost.set(true);
+        }
         self.require_device()?;
         self.drawn.extend([(surface, frame.scaled_viewport)]);
         self.finished_frames = drawing;
-        self.device_lost = self.device_loss == Some(DeviceLoss::AfterFinishing(drawing));
+        if self.gpu_frame_completion == GpuFrameCompletion::Pending {
+            self.gpu_frame_completion = GpuFrameCompletion::Completed;
+        }
         Ok(Drawn::unmeasured(FrameOutcome::Shown))
     }
 
@@ -527,11 +598,19 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
         surface: SurfaceId,
         viewport: ScaledViewport,
     ) -> Result<SurfaceContents, TestRendererError<C::Error>> {
-        Ok(if self.drawn.get(&surface) == Some(&viewport) {
+        if self.device_loss == Some(DeviceLoss::WhileReadingContents(self.finished_frames)) {
+            self.device_lost.set(true);
+        }
+        self.require_device()?;
+        let contents = if self.drawn.get(&surface) == Some(&viewport) {
             SurfaceContents::Current
         } else {
             SurfaceContents::Outdated
-        })
+        };
+        if self.device_loss == Some(DeviceLoss::AfterFinishing(self.finished_frames)) {
+            self.device_lost.set(true);
+        }
+        Ok(contents)
     }
 
     fn commit_state(
@@ -543,6 +622,10 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
     }
 
     fn device_lost(&self) -> bool {
-        self.device_lost
+        self.device_lost.get()
+    }
+
+    fn has_finished_a_frame(&self) -> bool {
+        self.gpu_frame_completion == GpuFrameCompletion::Completed
     }
 }

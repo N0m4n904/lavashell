@@ -20,6 +20,8 @@ use std::convert::Infallible;
 enum TestError {
     #[error("the renderer failed")]
     Renderer(#[from] RendererFailure),
+    #[error("the registered backend failed to start")]
+    Start(#[from] RegisteredStartError),
     #[error("no more surface ids could be issued")]
     SurfaceIds(#[from] IdsExhausted),
 }
@@ -208,6 +210,10 @@ impl<C: SurfaceControl> SurfaceRenderer<C, Arc<dyn NativeWindow>, ()> for Contro
     fn device_lost(&self) -> bool {
         false
     }
+
+    fn has_finished_a_frame(&self) -> bool {
+        false
+    }
 }
 
 struct ControlsOnlyBackend;
@@ -234,9 +240,13 @@ impl<C: SurfaceControl> RendererBackend<C> for ControlsOnlyBackend {
             attached: BTreeMap::new(),
         })
     }
+
+    fn start_error_is_device_lost(&self, BufferLost: &BufferLost) -> bool {
+        false
+    }
 }
 
-fn started() -> Result<RegisteredRenderer, RendererFailure> {
+fn started() -> Result<RegisteredRenderer, RegisteredStartError> {
     let setup = RendererSetup {
         fonts: create_unregistered_fonts(lavashell_renderer::SystemFonts::default()),
         text: TextConfiguration::QUARTER_PIXEL,

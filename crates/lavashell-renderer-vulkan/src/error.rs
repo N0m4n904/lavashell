@@ -103,6 +103,18 @@ pub enum Error {
     Several(Vec<Error>),
 }
 
+impl Error {
+    #[must_use]
+    pub fn is_device_lost(&self) -> bool {
+        match self {
+            Self::Several(failures) => failures.iter().any(Self::is_device_lost),
+            other => std::error::Error::source(other)
+                .and_then(|source| source.downcast_ref::<lavashell_vulkan::Error>())
+                .is_some_and(lavashell_vulkan::Error::is_device_lost),
+        }
+    }
+}
+
 impl MultipleFailures for Error {
     fn several(failures: Vec<Self>) -> Self {
         Self::Several(failures)

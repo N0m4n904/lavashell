@@ -92,6 +92,8 @@ pub trait SurfaceRenderer<C: SurfaceControl, Surface, Streams> {
     ) -> Result<CommitOutcome, Self::CommitError>;
 
     fn device_lost(&self) -> bool;
+
+    fn has_finished_a_frame(&self) -> bool;
 }
 
 pub struct ShutdownProgress {

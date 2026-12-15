@@ -817,6 +817,13 @@ impl lavashell_platform::RendererBackend<NoControl> for DeferredRetireBackend {
             lost: false,
         })
     }
+
+    fn start_error_is_device_lost(&self, error: &crate::test_renderer::TestStartError) -> bool {
+        <TestBackend as lavashell_platform::RendererBackend<NoControl>>::start_error_is_device_lost(
+            &self.inner,
+            error,
+        )
+    }
 }
 
 impl SurfaceRenderer<NoControl, (), ()> for DeferredRetireRenderer {
@@ -968,6 +975,10 @@ impl SurfaceRenderer<NoControl, (), ()> for DeferredRetireRenderer {
 
     fn device_lost(&self) -> bool {
         self.lost
+    }
+
+    fn has_finished_a_frame(&self) -> bool {
+        self.inner.has_finished_a_frame()
     }
 }
 

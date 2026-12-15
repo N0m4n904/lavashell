@@ -64,6 +64,10 @@ impl RendererBackend<NativeWindow> for DrawingBackend {
             attached: BTreeMap::new(),
         })
     }
+
+    fn start_error_is_device_lost(&self, error: &Infallible) -> bool {
+        match *error {}
+    }
 }
 
 struct AttachedWindow {
@@ -190,6 +194,10 @@ impl SurfaceRenderer<NativeWindow, VulkanWindow, AospStreams> for DrawingRendere
     }
 
     fn device_lost(&self) -> bool {
+        false
+    }
+
+    fn has_finished_a_frame(&self) -> bool {
         false
     }
 }

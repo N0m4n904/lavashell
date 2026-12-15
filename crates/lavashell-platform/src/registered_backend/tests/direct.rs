@@ -94,6 +94,10 @@ impl SurfaceRenderer<DirectControl, BackendSurface, ()> for DirectRenderer {
     fn device_lost(&self) -> bool {
         false
     }
+
+    fn has_finished_a_frame(&self) -> bool {
+        false
+    }
 }
 
 struct DirectBackend;
@@ -115,6 +119,10 @@ impl RendererBackend<DirectControl> for DirectBackend {
         Ok(DirectRenderer {
             attached: BTreeMap::new(),
         })
+    }
+
+    fn start_error_is_device_lost(&self, BufferLost: &BufferLost) -> bool {
+        false
     }
 }
 

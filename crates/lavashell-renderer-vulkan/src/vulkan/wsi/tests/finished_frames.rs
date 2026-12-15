@@ -64,6 +64,7 @@ fn frames_in_flight(target: &SurfaceTarget) -> usize {
 #[test]
 fn drawn_frames_pipeline_without_waiting_on_the_first_frame() -> Result<(), TestError> {
     let mut gpu = drawing_renderer(&HeadlessPresentation::with_surfaces())?;
+    assert!(!gpu.has_finished_a_frame());
     let mut target = gpu.surface_target(Arc::new(HeadlessWindow), SurfaceAlpha::Opaque)?;
     let mut backend = presenting_backend(&gpu)?;
     let first = draw_empty_frame(&mut gpu, &mut target, backend.as_mut())?;
@@ -92,6 +93,20 @@ fn checking_for_a_frame_slot_drains_completed_frames_without_blocking() -> Resul
     }
     assert_eq!(chain.frame_slot(gpu.queue_mut()?)?, FrameSlot::Ready);
     assert!(chain.frames.is_empty());
+    assert!(!gpu.has_finished_a_frame());
+    assert_eq!(
+        draw_empty_frame(&mut gpu, &mut target, backend.as_mut())?,
+        FrameOutcome::Shown
+    );
+    let chain = target
+        .chain
+        .as_mut()
+        .ok_or(TestError::Missing("active swapchain"))?;
+    if let Some(oldest) = chain.frames.front() {
+        gpu.queue_mut()?.wait_for_submission(oldest)?;
+    }
+    assert_eq!(chain.frame_slot(gpu.queue_mut()?)?, FrameSlot::Ready);
+    assert!(gpu.has_finished_a_frame());
     Ok(())
 }
 

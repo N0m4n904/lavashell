@@ -138,6 +138,13 @@ impl VulkanRenderer {
     }
 
     #[must_use]
+    pub fn has_finished_a_frame(&self) -> bool {
+        self.queue
+            .as_ref()
+            .is_some_and(DeviceQueue::has_finished_a_frame)
+    }
+
+    #[must_use]
     pub fn supports_presentation_time(&self) -> bool {
         has_display_timing(&self.device)
     }

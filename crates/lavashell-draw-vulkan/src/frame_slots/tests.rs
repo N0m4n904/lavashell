@@ -14,7 +14,7 @@ use lavashell_test_draw_gpu::steps::{
     backdrop, blended, composite, copy_of, fades, geometry, reading, reading_its_destination,
     sampling, sight,
 };
-use lavashell_vulkan::ExternalSampling;
+use lavashell_vulkan::{Commands, ExternalSampling, SpanEdge};
 use std::sync::Arc;
 
 mod in_flight_frames;
@@ -283,5 +283,69 @@ fn can_accept_frame_propagates_device_loss_from_queue() -> Result<(), DeviceTest
             source,
         }) if source.is_device_lost()
     ));
+    Ok(())
+}
+
+#[test]
+fn reclaiming_a_timed_frame_verifies_frame_completion_only_when_timestamps_measure()
+-> Result<(), DeviceTestFailure> {
+    let (device, mut queue) = open_test_device_and_queue()?;
+    let clock = device.timestamp_clock()?;
+    let sets = SetLayouts::new(&device)?;
+    let mut slots = FrameSlots::default();
+    let label = TimingLabel::numbered(1);
+    let spans = [TimedSpan { label, steps: 0..1 }];
+
+    let SlotAvailability::Ready(commands, mut slot) = slots.take(&device, &sets, 1)? else {
+        return Err(DeviceTestFailure::Missing("available frame slot"));
+    };
+    let timer = slot
+        .time(FrameId::numbered(1), &clock, &spans, true)?
+        .ok_or(DeviceTestFailure::Missing("frame timer"))?;
+    let mut recording = commands.record()?;
+    recording.reset_timer(&timer.timer)?;
+    recording.stamp_timer(&timer.timer, 0, SpanEdge::Start)?;
+    recording.stamp_timer(&timer.timer, 0, SpanEdge::End)?;
+    if let Some(whole) = timer.whole_frame_span {
+        recording.stamp_timer(&timer.timer, whole, SpanEdge::Start)?;
+        recording.stamp_timer(&timer.timer, whole, SpanEdge::End)?;
+    }
+    let submitted = recording.finish()?.submit(&mut queue)?;
+    slots.submitted(submitted, slot);
+    queue.wait_until_idle()?;
+
+    let mut reset_only = Commands::new(&device)?.record()?;
+    reset_only.reset_timer(&timer.timer)?;
+    let reset_submitted = reset_only.finish()?.submit(&mut queue)?;
+    queue.wait_until_idle()?;
+    drop(queue.wait_for(reset_submitted)?);
+
+    slots.reclaim_finished(&mut queue)?;
+    assert_eq!(slots.take_finished_timings(), Vec::new());
+    assert_eq!(slots.take_finished_app_frame_gpu(), Vec::new());
+    assert!(!queue.has_finished_a_frame());
+
+    let SlotAvailability::Ready(commands, mut slot) = slots.take(&device, &sets, 1)? else {
+        return Err(DeviceTestFailure::Missing("available frame slot"));
+    };
+    let timer = slot
+        .time(FrameId::numbered(2), &clock, &spans, true)?
+        .ok_or(DeviceTestFailure::Missing("frame timer"))?;
+    let mut recording = commands.record()?;
+    recording.reset_timer(&timer.timer)?;
+    recording.stamp_timer(&timer.timer, 0, SpanEdge::Start)?;
+    recording.stamp_timer(&timer.timer, 0, SpanEdge::End)?;
+    if let Some(whole) = timer.whole_frame_span {
+        recording.stamp_timer(&timer.timer, whole, SpanEdge::Start)?;
+        recording.stamp_timer(&timer.timer, whole, SpanEdge::End)?;
+    }
+    let submitted = recording.finish()?.submit(&mut queue)?;
+    slots.submitted(submitted, slot);
+    queue.wait_until_idle()?;
+    assert!(!queue.has_finished_a_frame());
+    slots.reclaim_finished(&mut queue)?;
+    assert_eq!(slots.take_finished_timings().len(), 1);
+    assert_eq!(slots.take_finished_app_frame_gpu().len(), 1);
+    assert!(queue.has_finished_a_frame());
     Ok(())
 }

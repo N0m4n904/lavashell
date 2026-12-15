@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::Drawn;
 use crate::Error;
+use ash::vk;
 use lavashell_core::surface::SurfaceId;
 use lavashell_core::units::NumberError;
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
@@ -38,6 +39,40 @@ pub enum StateError {
     PublishScene(#[source] Error),
 }
 
+fn error_chain_is_device_lost(mut current: Option<&(dyn std::error::Error + 'static)>) -> bool {
+    while let Some(error) = current {
+        if let Some(vulkan) = error.downcast_ref::<lavashell_vulkan::Error>()
+            && vulkan.is_device_lost()
+        {
+            return true;
+        }
+        if let Some(renderer) = error.downcast_ref::<Error>()
+            && renderer.is_device_lost()
+        {
+            return true;
+        }
+        if let Some(&result) = error.downcast_ref::<vk::Result>()
+            && result == vk::Result::ERROR_DEVICE_LOST
+        {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
+impl StateError {
+    #[must_use]
+    pub fn is_device_lost(&self) -> bool {
+        match self {
+            Self::SelectDrawBackend(SelectionError::NoneAvailable { failures }) => failures
+                .iter()
+                .any(|failure| error_chain_is_device_lost(Some(&failure.error))),
+            other => error_chain_is_device_lost(Some(other)),
+        }
+    }
+}
+
 impl NamesNextStep for StateError {
     fn next_step(&self) -> NextStep {
         match self {
@@ -64,6 +99,16 @@ pub enum StartError<S> {
     State(#[from] StateError),
     #[error("the streams of the renderer could not start")]
     Streams(#[source] S),
+}
+
+impl<S: std::error::Error + 'static> StartError<S> {
+    #[must_use]
+    pub fn is_device_lost(&self) -> bool {
+        match self {
+            Self::State(error) => error.is_device_lost(),
+            Self::Streams(error) => error_chain_is_device_lost(Some(error)),
+        }
+    }
 }
 
 impl StartError<Infallible> {

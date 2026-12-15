@@ -4,9 +4,13 @@ use super::retirement::{RetirementWork, Retiring};
 use super::{GpuProgress, PendingSemaphore, WatchedStatus};
 use crate::sync::Fence;
 use crate::tests::{TestError, ValidatedDevice, device_with, validated_instance};
-use crate::{Device, DeviceQueue, DeviceRequest, Error, Features, Semaphore};
+use crate::{
+    Commands, Device, DeviceQueue, DeviceRequest, Error, Features, GpuTimer, Semaphore, SpanEdge,
+    SpanTime,
+};
 use ash::vk;
 use lavashell_actor::{Outlet, drain_queue};
+use std::num::NonZeroU32;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
@@ -304,5 +308,177 @@ fn require_live_observes_retirement_device_loss_and_returns_device_lost() -> Res
         Err(error) if matches!(error, Error::DeviceLost) && error.is_device_lost()
     ));
     assert!(validated.queue.is_lost());
+    Ok(())
+}
+
+#[test]
+fn has_finished_a_frame_ignores_completed_event_when_lost_is_in_same_batch() -> Result<(), TestError>
+{
+    let mut validated = open_device()?;
+    let (events_tx, events_rx) = drain_queue();
+    if let Some(previous) = validated.queue.waiter_events.replace(events_rx) {
+        previous.close_and_clear(());
+    }
+    let frame = validated.queue.signal()?;
+    let id = frame.id();
+    assert!(id.is_some());
+    let Some(id) = id else {
+        return Ok(());
+    };
+    validated.queue.track_frame_submission(&frame);
+    assert!(!validated.queue.has_finished_a_frame());
+
+    assert!(
+        events_tx
+            .send(WaiterEvent::Completed {
+                id,
+                signaled_at: Instant::now(),
+            })
+            .is_ok()
+    );
+    assert!(events_tx.send(WaiterEvent::Lost).is_ok());
+    validated.queue.poll_retired();
+    assert!(validated.queue.is_lost());
+    assert!(!validated.queue.has_finished_a_frame());
+    drop(frame);
+    Ok(())
+}
+
+#[test]
+fn has_finished_a_frame_requires_a_second_distinct_frame_completion_and_survives_later_loss()
+-> Result<(), TestError> {
+    let mut validated = open_device()?;
+    assert!(!validated.queue.has_finished_a_frame());
+
+    let non_frame = validated.queue.signal()?;
+    validated.queue.wait_for_submission(&non_frame)?;
+    validated.queue.poll_retired();
+    assert!(!validated.queue.has_finished_a_frame());
+    drop(non_frame);
+
+    let (events_tx, events_rx) = drain_queue();
+    if let Some(previous) = validated.queue.waiter_events.replace(events_rx) {
+        previous.close_and_clear(());
+    }
+    let first_frame = validated.queue.signal()?;
+    let first_id = first_frame.id();
+    assert!(first_id.is_some());
+    let Some(first_id) = first_id else {
+        return Ok(());
+    };
+    validated.queue.track_frame_submission(&first_frame);
+    assert!(!validated.queue.has_finished_a_frame());
+
+    assert!(
+        events_tx
+            .send(WaiterEvent::Completed {
+                id: first_id,
+                signaled_at: Instant::now(),
+            })
+            .is_ok()
+    );
+    validated.queue.poll_retired();
+    assert!(!validated.queue.is_lost());
+    assert!(!validated.queue.has_finished_a_frame());
+
+    let empty_signal = validated.queue.signal()?;
+    validated.queue.wait_for_submission(&empty_signal)?;
+    validated.queue.poll_retired();
+    assert!(!validated.queue.has_finished_a_frame());
+
+    validated.queue.track_frame_submission(&first_frame);
+    assert!(!validated.queue.has_finished_a_frame());
+
+    let second_frame = validated.queue.signal()?;
+    let second_id = second_frame.id();
+    assert!(second_id.is_some());
+    let Some(second_id) = second_id else {
+        return Ok(());
+    };
+    validated.queue.track_frame_submission(&second_frame);
+    assert!(!validated.queue.has_finished_a_frame());
+
+    assert!(
+        events_tx
+            .send(WaiterEvent::Completed {
+                id: second_id,
+                signaled_at: Instant::now(),
+            })
+            .is_ok()
+    );
+    validated.queue.poll_retired();
+    assert!(!validated.queue.is_lost());
+    assert!(validated.queue.has_finished_a_frame());
+
+    assert!(events_tx.send(WaiterEvent::Lost).is_ok());
+    validated.queue.poll_retired();
+    assert!(validated.queue.is_lost());
+    assert!(validated.queue.has_finished_a_frame());
+    drop(second_frame);
+    drop(empty_signal);
+    drop(first_frame);
+    Ok(())
+}
+
+#[test]
+fn measured_gpu_timestamps_verify_frame_completion_on_the_first_frame() -> Result<(), TestError> {
+    let mut validated = open_device()?;
+    let clock = validated.device.timestamp_clock()?;
+    let timer = Arc::new(GpuTimer::new(&clock, NonZeroU32::MIN)?);
+    let mut commands = Commands::new(&validated.device)?;
+
+    let mut recording = commands.record()?;
+    recording.reset_timer(&timer)?;
+    let submitted = recording.finish()?.submit(&mut validated.queue)?;
+    let (reclaimed, spans) = validated.queue.wait_for_timed(submitted, &timer)?;
+    commands = reclaimed;
+    assert_eq!(spans, vec![SpanTime::Unstamped]);
+    assert!(!validated.queue.has_finished_a_frame());
+
+    let mut recording = commands.record()?;
+    recording.reset_timer(&timer)?;
+    recording.stamp_timer(&timer, 0, SpanEdge::Start)?;
+    recording.stamp_timer(&timer, 0, SpanEdge::End)?;
+    let submitted = recording.finish()?.submit(&mut validated.queue)?;
+    let (reclaimed, spans) = validated.queue.wait_for_timed(submitted, &timer)?;
+    assert!(matches!(spans.as_slice(), [SpanTime::Elapsed(_)]));
+    assert!(validated.queue.has_finished_a_frame());
+    drop(reclaimed);
+    Ok(())
+}
+
+#[test]
+fn verified_frame_completion_survives_later_loss_and_is_ignored_once_lost() -> Result<(), TestError>
+{
+    let mut live = open_device()?;
+    live.queue.note_verified_frame_completion();
+    assert!(live.queue.has_finished_a_frame());
+    live.queue.mark_lost();
+    assert!(live.queue.has_finished_a_frame());
+
+    let mut lost = open_device()?;
+    lost.queue.mark_lost();
+    lost.queue.note_verified_frame_completion();
+    assert!(!lost.queue.has_finished_a_frame());
+    Ok(())
+}
+
+#[test]
+fn has_finished_a_frame_stays_false_when_device_is_lost_before_frame_completes()
+-> Result<(), TestError> {
+    let mut validated = open_device()?;
+    let (events_tx, events_rx) = drain_queue();
+    if let Some(previous) = validated.queue.waiter_events.replace(events_rx) {
+        previous.close_and_clear(());
+    }
+    let frame = validated.queue.signal()?;
+    validated.queue.track_frame_submission(&frame);
+    assert!(!validated.queue.has_finished_a_frame());
+
+    assert!(events_tx.send(WaiterEvent::Lost).is_ok());
+    validated.queue.poll_retired();
+    assert!(validated.queue.is_lost());
+    assert!(!validated.queue.has_finished_a_frame());
+    drop(frame);
     Ok(())
 }

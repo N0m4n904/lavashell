@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
+use crate::test_renderer::{TestRendererError, TestStartError};
 use lavashell_draw::{PathCommand, PathContour, PathData};
 use lavashell_platform::{
     ExportedAccess, ExportedFormat, ExportedSurfaceCommand, ExportedSurfaceEvent,
@@ -75,13 +76,16 @@ fn a_renderer_replaces_a_device_lost_while_nothing_drew_before_it_attaches_a_sur
     let (starts, started) = mpsc::channel();
     let backend = TestBackend::losing_devices([DeviceLoss::AfterFinishing(1)], starts);
     let (mut renderer, outputs) = start_on(backend)?;
+    assert_eq!(started.recv()?, RendererStart::Initial);
     renderer.send(attach(1)?)?;
     let shown_before = drawn_outcomes(&renderer, &outputs, [(1, 1)])?;
-    renderer.send(attach(2)?)?;
-    let shown_after = drawn_outcomes(&renderer, &outputs, [(2, 2), (1, 3)])?;
     assert_eq!(shown_before, [Some(FrameOutcome::Shown)]);
+    assert_eq!(started.try_iter().count(), 0);
+    renderer.send(attach(2)?)?;
+    assert_eq!(started.recv()?, RendererStart::ReplacingALostDevice);
+    let shown_after = drawn_outcomes(&renderer, &outputs, [(2, 2), (1, 3)])?;
     assert_eq!(shown_after, [Some(FrameOutcome::Shown); 2]);
-    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
+    assert_eq!(started.try_iter().count(), 0);
     assert!(matches!(
         renderer.stop_and_wait(),
         JoinAttempt::Ended(Ok(()))
@@ -95,13 +99,33 @@ fn a_renderer_replaces_a_device_lost_after_a_finished_frame_when_the_scene_advan
     let (starts, started) = mpsc::channel();
     let backend = TestBackend::losing_devices([DeviceLoss::AfterFinishing(1)], starts);
     let (mut renderer, outputs) = start_on(backend)?;
+    assert_eq!(started.recv()?, RendererStart::Initial);
     renderer.send(attach(1)?)?;
     let shown_before = drawn_outcomes(&renderer, &outputs, [(1, 1)])?;
+    assert_eq!(shown_before, [Some(FrameOutcome::Shown)]);
+    assert_eq!(started.try_iter().count(), 0);
     renderer.send(RendererInput::AdvanceScene(scaled(PixelScale::SQUARE)))?;
+    assert_eq!(started.recv()?, RendererStart::ReplacingALostDevice);
     let shown_after = drawn_outcomes(&renderer, &outputs, [(1, 2)])?;
+    assert_eq!(shown_after, [Some(FrameOutcome::Shown)]);
+    assert_eq!(started.try_iter().count(), 0);
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Ok(()))
+    ));
+    Ok(())
+}
+
+#[test]
+fn an_initial_device_lost_before_completing_a_frame_is_replaced_once() -> TestResult {
+    let (starts, started) = mpsc::channel();
+    let backend = TestBackend::losing_devices([DeviceLoss::WhileDrawing(1)], starts);
+    let (mut renderer, outputs) = start_on(backend)?;
+    renderer.send(attach(1)?)?;
+    let outcomes = drawn_outcomes(&renderer, &outputs, [(1, 1), (1, 2)])?;
     assert_eq!(
-        [shown_before, shown_after],
-        [[Some(FrameOutcome::Shown)]; 2]
+        outcomes,
+        [Some(FrameOutcome::Stale), Some(FrameOutcome::Shown)]
     );
     assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
     assert!(matches!(
@@ -112,14 +136,63 @@ fn a_renderer_replaces_a_device_lost_after_a_finished_frame_when_the_scene_advan
 }
 
 #[test]
-fn a_device_lost_again_right_after_a_replacement_is_replaced_again() -> TestResult {
+fn a_replacement_lost_before_completing_a_gpu_frame_stops_the_renderer() -> TestResult {
     let (starts, started) = mpsc::channel();
     let losses = [DeviceLoss::WhileDrawing(1), DeviceLoss::WhileDrawing(1)];
     let (mut renderer, outputs) = start_on(TestBackend::losing_devices(losses, starts))?;
     renderer.send(attach(1)?)?;
-    let outcomes = drawn_outcomes(&renderer, &outputs, [(1, 1), (1, 2), (1, 3)])?;
+    assert_eq!(
+        drawn_outcomes(&renderer, &outputs, [(1, 1)])?,
+        [Some(FrameOutcome::Stale)]
+    );
+    renderer.send(render(1, 2)?)?;
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Err(JoinError::Failed(
+            RendererError::ReplacementLostBeforeFirstFrame {
+                cause: DeviceLossCause::Draw(TestRendererError::DeviceLost),
+            }
+        )))
+    ));
+    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
+    Ok(())
+}
+
+#[test]
+fn a_replacement_that_showed_a_frame_without_completing_gpu_work_is_not_replaced() -> TestResult {
+    let (starts, started) = mpsc::channel();
+    let losses = [DeviceLoss::WhileDrawing(1), DeviceLoss::WhileDrawing(2)];
+    let backend = TestBackend::losing_devices(losses, starts).without_completed_gpu_frames([1]);
+    let (mut renderer, outputs) = start_on(backend)?;
+    renderer.send(attach(1)?)?;
+    let outcomes = drawn_outcomes(&renderer, &outputs, [(1, 1), (1, 2)])?;
+    assert_eq!(
+        outcomes,
+        [Some(FrameOutcome::Stale), Some(FrameOutcome::Shown)]
+    );
+    renderer.send(render(1, 3)?)?;
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Err(JoinError::Failed(
+            RendererError::ReplacementLostBeforeFirstFrame {
+                cause: DeviceLossCause::Draw(TestRendererError::DeviceLost),
+            }
+        )))
+    ));
+    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
+    Ok(())
+}
+
+#[test]
+fn a_replacement_that_completed_a_gpu_frame_is_replaced_when_lost_again() -> TestResult {
+    let (starts, started) = mpsc::channel();
+    let losses = [DeviceLoss::WhileDrawing(1), DeviceLoss::WhileDrawing(2)];
+    let (mut renderer, outputs) = start_on(TestBackend::losing_devices(losses, starts))?;
+    renderer.send(attach(1)?)?;
+    let outcomes = drawn_outcomes(&renderer, &outputs, [(1, 1), (1, 2), (1, 3), (1, 4)])?;
     let expected = [
         FrameOutcome::Stale,
+        FrameOutcome::Shown,
         FrameOutcome::Stale,
         FrameOutcome::Shown,
     ];
@@ -129,6 +202,67 @@ fn a_device_lost_again_right_after_a_replacement_is_replaced_again() -> TestResu
         renderer.stop_and_wait(),
         JoinAttempt::Ended(Ok(()))
     ));
+    Ok(())
+}
+
+#[test]
+fn a_replacement_after_a_proven_replacement_starts_unproven_and_stops_on_immediate_loss()
+-> TestResult {
+    let (starts, started) = mpsc::channel();
+    let losses = [
+        DeviceLoss::WhileDrawing(1),
+        DeviceLoss::WhileDrawing(2),
+        DeviceLoss::WhileDrawing(1),
+    ];
+    let (mut renderer, outputs) = start_on(TestBackend::losing_devices(losses, starts))?;
+    renderer.send(attach(1)?)?;
+    let outcomes = drawn_outcomes(&renderer, &outputs, [(1, 1), (1, 2), (1, 3)])?;
+    let expected = [
+        FrameOutcome::Stale,
+        FrameOutcome::Shown,
+        FrameOutcome::Stale,
+    ];
+    assert_eq!(outcomes, expected.map(Some));
+    renderer.send(render(1, 4)?)?;
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Err(JoinError::Failed(
+            RendererError::ReplacementLostBeforeFirstFrame {
+                cause: DeviceLossCause::Draw(TestRendererError::DeviceLost),
+            }
+        )))
+    ));
+    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(2));
+    Ok(())
+}
+
+#[test]
+fn a_replacement_lost_through_gpu_progress_before_completing_a_frame_stops_the_renderer()
+-> TestResult {
+    let (starts, started) = mpsc::channel();
+    let (progress_tx, progress_rx) = mpsc::channel();
+    let backend = TestBackend::losing_devices([DeviceLoss::WhileDrawing(1)], starts)
+        .noticing_gpu_progress(progress_tx)
+        .losing_on_gpu_progress([1]);
+    let (mut renderer, outputs) = start_on(backend)?;
+    let initial_progress = progress_rx.recv()?;
+    drop(initial_progress);
+    renderer.send(attach(1)?)?;
+    assert_eq!(
+        drawn_outcomes(&renderer, &outputs, [(1, 1)])?,
+        [Some(FrameOutcome::Stale)]
+    );
+    let replacement_progress = progress_rx.recv()?;
+    replacement_progress.push(())?;
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Err(JoinError::Failed(
+            RendererError::ReplacementLostBeforeFirstFrame {
+                cause: DeviceLossCause::ReportedLost,
+            }
+        )))
+    ));
+    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
     Ok(())
 }
 
@@ -528,5 +662,161 @@ fn a_lost_device_returning_pending_replaces_the_device_instead_of_reporting_pend
         renderer.stop_and_wait(),
         JoinAttempt::Ended(Ok(()))
     ));
+    Ok(())
+}
+
+#[test]
+fn attach_failing_with_device_loss_replaces_the_device_and_retries_into_ready() -> TestResult {
+    let (starts, started) = mpsc::channel();
+    let surface = issued_surface_id(1)?;
+    let backend = TestBackend::losing_devices([], starts).losing_attaches([(0, surface)]);
+    let (mut renderer, outputs) = start_on(backend)?;
+    renderer.send(attach(1)?)?;
+    assert_eq!(
+        drawn_outcomes(&renderer, &outputs, [(1, 1)])?,
+        [Some(FrameOutcome::Shown)]
+    );
+    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Ok(()))
+    ));
+    Ok(())
+}
+
+#[test]
+fn attach_failing_with_device_loss_queues_surface_in_restoring_when_replacement_start_is_refused()
+-> TestResult {
+    let (starts, started) = mpsc::channel();
+    let surface = issued_surface_id(1)?;
+    let backend = TestBackend::losing_devices([], starts)
+        .losing_attaches([(0, surface)])
+        .failing_starts([1]);
+    let (mut renderer, outputs) = start_on(backend)?;
+    renderer.send(attach(1)?)?;
+    assert_eq!(
+        drawn_outcomes(&renderer, &outputs, [(1, 1)])?,
+        [Some(FrameOutcome::Shown)]
+    );
+    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(2));
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Ok(()))
+    ));
+    Ok(())
+}
+
+#[test]
+fn attach_retry_losing_the_replacement_stops_with_replacement_lost_before_first_frame() -> TestResult
+{
+    let (starts, started) = mpsc::channel();
+    let surface = issued_surface_id(1)?;
+    let backend =
+        TestBackend::losing_devices([], starts).losing_attaches([(0, surface), (1, surface)]);
+    let (mut renderer, outputs) = start_on(backend)?;
+    renderer.send(attach(1)?)?;
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Err(JoinError::Failed(
+            RendererError::ReplacementLostBeforeFirstFrame {
+                cause: DeviceLossCause::Attach(TestRendererError::DeviceLost),
+            }
+        )))
+    ));
+    drop(outputs);
+    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
+    Ok(())
+}
+
+#[test]
+fn try_restore_losing_the_replacement_during_reattach_stops_the_renderer() -> TestResult {
+    let (starts, started) = mpsc::channel();
+    let surface = issued_surface_id(1)?;
+    let backend = TestBackend::losing_devices([DeviceLoss::WhileDrawing(1)], starts)
+        .losing_attaches([(1, surface)]);
+    let (mut renderer, outputs) = start_on(backend)?;
+    renderer.send(attach(1)?)?;
+    renderer.send(render(1, 1)?)?;
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Err(JoinError::Failed(
+            RendererError::ReplacementLostBeforeFirstFrame {
+                cause: DeviceLossCause::Attach(TestRendererError::DeviceLost),
+            }
+        )))
+    ));
+    drop(outputs);
+    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
+    Ok(())
+}
+
+#[test]
+fn try_restore_failing_start_with_device_loss_stops_instead_of_looping() -> TestResult {
+    let (starts, started) = mpsc::channel();
+    let backend =
+        TestBackend::losing_devices([DeviceLoss::WhileDrawing(1)], starts).losing_starts([1]);
+    let (mut renderer, outputs) = start_on(backend)?;
+    renderer.send(attach(1)?)?;
+    renderer.send(render(1, 1)?)?;
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Err(JoinError::Failed(RendererError::RestoreDeviceLost(
+            TestStartError::DeviceLost(1)
+        ))))
+    ));
+    drop(outputs);
+    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
+    Ok(())
+}
+
+#[test]
+fn a_replacement_lost_while_reading_contents_before_completing_a_frame_stops_the_renderer()
+-> TestResult {
+    let (starts, started) = mpsc::channel();
+    let losses = [
+        DeviceLoss::WhileDrawing(1),
+        DeviceLoss::WhileReadingContents(1),
+    ];
+    let backend = TestBackend::losing_devices(losses, starts).without_completed_gpu_frames([1]);
+    let (mut renderer, outputs) = start_on(backend)?;
+    renderer.send(attach(1)?)?;
+    assert_eq!(
+        drawn_outcomes(&renderer, &outputs, [(1, 1)])?,
+        [Some(FrameOutcome::Stale)]
+    );
+    renderer.send(render(1, 2)?)?;
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Err(JoinError::Failed(
+            RendererError::ReplacementLostBeforeFirstFrame {
+                cause: DeviceLossCause::ReadContents(TestRendererError::DeviceLost),
+            }
+        )))
+    ));
+    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
+    Ok(())
+}
+
+#[test]
+fn a_replacement_lost_while_advancing_the_scene_before_completing_a_frame_stops_the_renderer()
+-> TestResult {
+    let (starts, started) = mpsc::channel();
+    let losses = [DeviceLoss::WhileDrawing(1), DeviceLoss::WhileAdvancingScene];
+    let (mut renderer, outputs) = start_on(TestBackend::losing_devices(losses, starts))?;
+    renderer.send(attach(1)?)?;
+    assert_eq!(
+        drawn_outcomes(&renderer, &outputs, [(1, 1)])?,
+        [Some(FrameOutcome::Stale)]
+    );
+    renderer.send(RendererInput::AdvanceScene(scaled(PixelScale::SQUARE)))?;
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Err(JoinError::Failed(
+            RendererError::ReplacementLostBeforeFirstFrame {
+                cause: DeviceLossCause::AdvanceScene(TestRendererError::DeviceLost),
+            }
+        )))
+    ));
+    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
     Ok(())
 }

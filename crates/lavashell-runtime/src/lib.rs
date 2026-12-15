@@ -77,7 +77,7 @@ pub use hosted_views::{HostedView, HostedViews, ProcessGuest};
 pub use lavashell_platform::{CacheEntry, CacheStore, Capability, OutputId, WindowPlacement};
 pub use layers::Layer;
 pub use panels::{KeyboardPolicy, PanelOptions};
-pub use renderer_actor::RendererError;
+pub use renderer_actor::{DeviceLossCause, RendererError};
 pub use run::{PreparedRun, RunError, run_on_event_loop};
 #[cfg(unix)]
 pub use run::{run, run_with_backend};

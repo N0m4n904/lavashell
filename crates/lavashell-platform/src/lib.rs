@@ -86,8 +86,8 @@ pub use platform::{
     Connection, HostFacts, Platform, PlatformLinks, RenderedPlatform, Reports, SurfaceAttachment,
 };
 pub use registered_backend::{
-    AnyControl, RegisteredBackend, RegisteredRenderer, RegisteredSurfaceBackend,
-    RegisteredSurfaceRenderer,
+    AnyControl, RegisteredBackend, RegisteredRenderer, RegisteredStartError,
+    RegisteredSurfaceBackend, RegisteredSurfaceRenderer,
 };
 pub use registered_display::{
     RegisteredDisplay, RegisteredDisplayError, RegistrableDisplay, add_display,

@@ -391,6 +391,10 @@ impl<C: HostFrameControl> RendererBackend<C> for VulkanTestBackend {
             shown_a_frame: false,
         })
     }
+
+    fn start_error_is_device_lost(&self, error: &StartError<DmaBufStreamError>) -> bool {
+        error.is_device_lost()
+    }
 }
 
 pub struct VulkanTestRenderer<C: SurfaceControl> {
@@ -573,5 +577,9 @@ impl<C: HostFrameControl> SurfaceRenderer<C, VulkanWindow, DmaBufStreams>
 
     fn device_lost(&self) -> bool {
         self.simulated_loss || self.state.device_lost()
+    }
+
+    fn has_finished_a_frame(&self) -> bool {
+        self.state.has_finished_a_frame()
     }
 }

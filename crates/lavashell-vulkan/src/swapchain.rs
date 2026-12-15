@@ -311,6 +311,7 @@ impl Swapchain {
     ) -> Result<(Presented, Arc<Submission>), Error> {
         match outcome {
             PresentOutcome::Queued(presented) => {
+                queue.track_frame_submission(&completion);
                 image.state = AcquiredState::Presented;
                 let semaphores = image.semaphores.clone();
                 drop(image);

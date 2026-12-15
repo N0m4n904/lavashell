@@ -50,6 +50,13 @@ enum EntryFenceState {
     WaitFailed,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FrameCompletion {
+    None,
+    FirstFrameSignaled(SubmissionId),
+    Verified,
+}
+
 pub struct DeviceQueue {
     device: Arc<Device>,
     raw: vk::Queue,
@@ -61,7 +68,9 @@ pub struct DeviceQueue {
     waiter_events: Option<DrainReceiver<WaiterEvent, ()>>,
     next_submission_id: u64,
     active_watched: HashSet<SubmissionId>,
+    frame_submissions: HashSet<SubmissionId>,
     watched_outcomes: HashMap<SubmissionId, WatchedOutcome>,
+    frame_completion: FrameCompletion,
     pending: VecDeque<Retiring>,
     unsubmitted_semaphores: VecDeque<PendingSemaphore>,
     until_idle: Vec<Box<dyn Any + Send>>,
@@ -92,7 +101,9 @@ impl DeviceQueue {
             waiter_events: Some(waiter_events),
             next_submission_id: 1,
             active_watched: HashSet::new(),
+            frame_submissions: HashSet::new(),
             watched_outcomes: HashMap::new(),
+            frame_completion: FrameCompletion::None,
             pending: VecDeque::new(),
             unsubmitted_semaphores: VecDeque::new(),
             until_idle: Vec::new(),
@@ -114,6 +125,49 @@ impl DeviceQueue {
         self.lost
     }
 
+    #[must_use]
+    pub const fn has_finished_a_frame(&self) -> bool {
+        matches!(self.frame_completion, FrameCompletion::Verified)
+    }
+
+    fn note_frame_submission_completed(&mut self, id: SubmissionId) {
+        if self.lost {
+            return;
+        }
+        match self.frame_completion {
+            FrameCompletion::None => {
+                self.frame_completion = FrameCompletion::FirstFrameSignaled(id);
+            }
+            FrameCompletion::FirstFrameSignaled(first_id) if id != first_id => {
+                self.frame_completion = FrameCompletion::Verified;
+            }
+            FrameCompletion::FirstFrameSignaled(_) | FrameCompletion::Verified => {}
+        }
+    }
+
+    pub(crate) const fn note_verified_frame_completion(&mut self) {
+        if !self.lost {
+            self.frame_completion = FrameCompletion::Verified;
+        }
+    }
+
+    pub(crate) fn track_frame_submission(&mut self, submission: &Submission) {
+        self.poll_waiter_events();
+        if self.lost {
+            return;
+        }
+        if let Some(id) = submission.id() {
+            if matches!(
+                self.watched_outcomes.get(&id),
+                Some(WatchedOutcome::Completed(_))
+            ) {
+                self.note_frame_submission_completed(id);
+            } else {
+                self.frame_submissions.extend([id]);
+            }
+        }
+    }
+
     pub fn require_live(&mut self) -> Result<(), Error> {
         self.poll_retired();
         if self.lost {
@@ -133,9 +187,18 @@ impl DeviceQueue {
         };
         let mut arrived = Vec::new();
         receiver.drain(&mut arrived);
+        if arrived
+            .iter()
+            .any(|event| matches!(event, WaiterEvent::Lost))
+        {
+            self.lost = true;
+        }
         for event in arrived {
             match event {
                 WaiterEvent::Completed { id, signaled_at } => {
+                    if !self.lost && self.frame_submissions.remove(&id) {
+                        self.note_frame_submission_completed(id);
+                    }
                     if self.active_watched.contains(&id) {
                         self.watched_outcomes
                             .extend([(id, WatchedOutcome::Completed(signaled_at))]);
@@ -146,9 +209,7 @@ impl DeviceQueue {
                         self.watched_outcomes.extend([(id, WatchedOutcome::Failed)]);
                     }
                 }
-                WaiterEvent::Lost => {
-                    self.lost = true;
-                }
+                WaiterEvent::Lost => {}
             }
         }
     }
@@ -164,6 +225,7 @@ impl DeviceQueue {
 
     pub(crate) fn forget_submission(&mut self, id: SubmissionId) {
         self.active_watched.retain(|watched| *watched != id);
+        self.frame_submissions.retain(|watched| *watched != id);
         match self.watched_outcomes.remove(&id) {
             Some(WatchedOutcome::Completed(..) | WatchedOutcome::Failed) | None => {}
         }
@@ -234,6 +296,12 @@ impl DeviceQueue {
             return Ok(Status::Complete);
         }
         let status = fence.status_raw();
+        if let Ok(Status::Complete) = status
+            && let Some(id) = fence.submission_id()
+            && self.frame_submissions.remove(&id)
+        {
+            self.note_frame_submission_completed(id);
+        }
         if let Err(error) = &status {
             self.observe_error(error);
         }
@@ -254,6 +322,12 @@ impl DeviceQueue {
             return Ok(());
         }
         let waited = fence.wait_raw();
+        if waited.is_ok()
+            && let Some(id) = fence.submission_id()
+            && self.frame_submissions.remove(&id)
+        {
+            self.note_frame_submission_completed(id);
+        }
         if let Err(error) = &waited {
             self.observe_error(error);
         }
@@ -270,6 +344,7 @@ impl DeviceQueue {
         info: &vk::SubmitInfo<'_>,
         fence: &mut Fence,
     ) -> Result<(), Error> {
+        self.poll_waiter_events();
         // SAFETY: `&mut self` grants exclusive access to `self.raw`, satisfying Vulkan external
         // synchronization on the queue. The caller guarantees the validity and lifetimes of `info`
         // and `fence`. ash 0.38 offers vkQueueSubmit only as an unsafe function.
@@ -622,6 +697,7 @@ impl DeviceQueue {
             events.close_and_clear(());
         }
         self.active_watched.clear();
+        self.frame_submissions.clear();
         self.watched_outcomes.clear();
         waiter.hand_off(self);
     }
@@ -1036,7 +1112,14 @@ impl DeviceQueue {
         self.held_buffers.clear();
         self.until_idle.clear();
         self.active_watched.clear();
+        self.frame_submissions.clear();
         self.watched_outcomes.clear();
+        if matches!(
+            self.frame_completion,
+            FrameCompletion::FirstFrameSignaled(_)
+        ) {
+            self.frame_completion = FrameCompletion::None;
+        }
         for pending in self.unsubmitted_semaphores.drain(..) {
             drop(pending.on_complete);
             drop(pending.payload);
@@ -1196,6 +1279,7 @@ impl DeviceQueue {
             events.close_and_clear(());
         }
         self.active_watched.clear();
+        self.frame_submissions.clear();
         self.watched_outcomes.clear();
     }
 }

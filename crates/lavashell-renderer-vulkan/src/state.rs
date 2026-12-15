@@ -388,6 +388,10 @@ impl<C: SurfaceControl, S: RendererStreams> SurfaceRenderer<C, VulkanWindow, S>
     fn device_lost(&self) -> bool {
         self.gpu.is_lost()
     }
+
+    fn has_finished_a_frame(&self) -> bool {
+        self.gpu.has_finished_a_frame()
+    }
 }
 
 impl<C: SurfaceControl, S> Drop for RendererState<C, S> {
