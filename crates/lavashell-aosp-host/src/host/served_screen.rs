@@ -457,7 +457,8 @@ impl<P: NativeApi> ServedScreen<P> {
         let native = &host_window.native;
         let size = window_size(native)?;
         let control = self.timing.control(native, *surface, &reports.scheduler);
-        let attach = spec.attach(*surface, P::vulkan_window(&native.window), control);
+        let window = P::vulkan_window(&native.window, host_window.swapchain_image_access());
+        let attach = spec.attach(*surface, window, control);
         reports.attach(SurfaceAttachment::Attach(Box::new(attach)));
         let window = display_filling_window(&spec.role);
         let in_window = SurfaceInWindow::show(

@@ -13,6 +13,7 @@ use lavashell_core::platform::ColorScheme;
 use lavashell_core::surface::SurfaceId;
 use lavashell_core::units::Density;
 use lavashell_platform::{PlatformLinks, PlatformRequest, SurfaceRequest};
+use lavashell_renderer_vulkan::SwapchainImageAccess;
 use rustix::time::{ClockId, clock_gettime};
 use std::sync::mpsc;
 use std::time::Duration;
@@ -138,6 +139,33 @@ fn the_display_times_a_surface_again_when_a_display_timed_window_replaces_the_ap
 
 fn read_monotonic_clock() -> Result<Duration, TestError> {
     Ok(Duration::try_from(clock_gettime(ClockId::Monotonic))?)
+}
+
+#[test]
+fn an_app_timed_surface_attaches_write_only_access_and_a_display_surface_uses_sampled_srgb()
+-> Result<(), TestError> {
+    let due_times = encoder_due_times()?;
+    let (host, screen, timeline) = timeline_host(START)?;
+    screen.app_timed_surface_created(window(&DisplaySurface::new(SIDE, SIDE)), due_times, drop);
+    let app_timed_sent = served(host, [PlatformRequest::Surface(create(first_surface()?))])?.sent;
+    drop(timeline);
+    assert!(app_timed_sent.contains(&Sent::Attach(
+        first_surface()?,
+        SwapchainImageAccess::WriteOnly,
+    )));
+
+    let (host, screen) = AospHost::new(
+        display(Density::ONE),
+        configuration(ColorScheme::Light),
+        HOST_ANIMATION_SPEED,
+    );
+    screen.surface_created(window(&DisplaySurface::new(SIDE, SIDE)));
+    let display_sent = served(host, [PlatformRequest::Surface(create(first_surface()?))])?.sent;
+    assert!(display_sent.contains(&Sent::Attach(
+        first_surface()?,
+        SwapchainImageAccess::SampledSrgb,
+    )));
+    Ok(())
 }
 
 #[test]

@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{
-    Acquisition, FinishedDrawing, Fit, FrameInFlight, FrameSemaphores, PresentOutcome, Presented,
-    Swapchain, SwapchainRequest, classify_present,
+    Acquisition, FinishedDrawing, Fit, FrameInFlight, FrameSemaphores, ImageUsageSupport,
+    PresentOutcome, Presented, Swapchain, SwapchainRequest, classify_present,
 };
 use crate::sync::Fence;
 use crate::tests::{
@@ -248,5 +248,44 @@ fn recreating_a_swapchain_marks_the_old_swapchain_retired() -> Result<(), TestEr
     drop(old);
     assert!(!validated.queue.is_swapchain_retired(&old_id));
     drop(replacement);
+    Ok(())
+}
+
+#[test]
+fn image_usage_support_reports_supported_and_unsupported_combinations() -> Result<(), TestError> {
+    let validated = device_with(&[], Features::default())?;
+    let usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST;
+    let supported = Swapchain::image_usage_support(
+        &validated.device,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::Extent2D {
+            width: 1,
+            height: 1,
+        },
+        usage,
+    )?;
+    assert_eq!(supported, ImageUsageSupport::Supported);
+
+    let unsupported_format_usage = Swapchain::image_usage_support(
+        &validated.device,
+        vk::Format::D32_SFLOAT,
+        vk::Extent2D {
+            width: 1,
+            height: 1,
+        },
+        vk::ImageUsageFlags::COLOR_ATTACHMENT,
+    )?;
+    assert_eq!(unsupported_format_usage, ImageUsageSupport::Unsupported);
+
+    let oversized = Swapchain::image_usage_support(
+        &validated.device,
+        vk::Format::R8G8B8A8_UNORM,
+        vk::Extent2D {
+            width: u32::MAX,
+            height: u32::MAX,
+        },
+        usage,
+    )?;
+    assert_eq!(oversized, ImageUsageSupport::Unsupported);
     Ok(())
 }

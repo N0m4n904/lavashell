@@ -26,6 +26,7 @@ use lavashell_core::surface::SurfaceId;
 use lavashell_platform::{
     Capability, PlatformLinks, PlatformRequest, SurfaceEvent, SurfaceRequest, TextInputRequest,
 };
+use lavashell_renderer_vulkan::SwapchainImageAccess;
 use std::ops::Range;
 use std::sync::mpsc;
 use std::{panic, thread};
@@ -361,7 +362,10 @@ fn the_cursor_anchor_is_reported_at_once_and_while_monitored_when_it_moves() -> 
     let mut host = displayed(display(two_pixels_per_dp()?))?;
     host.created(window(&DisplaySurface::new(SIDE, SIDE)))?;
     host.execute(create(first_surface()?))?;
-    assert!(host.sent()?.contains(&Sent::Attach(first_surface()?)));
+    assert!(host.sent()?.contains(&Sent::Attach(
+        first_surface()?,
+        SwapchainImageAccess::SampledSrgb,
+    )));
     let control = RecordedControl::new();
     host.attach(&control)?;
     let at = |x, text: FieldText| TextSession {
@@ -437,7 +441,10 @@ fn a_hidden_surface_finishes_the_composition_and_closes_input_until_shown_again(
     host.execute(SurfaceRequest::DetachWindow(first_surface()?))?;
     host.execute(SurfaceRequest::Release(first_surface()?))?;
     host.created(window(&DisplaySurface::new(SIDE, SIDE)))?;
-    assert!(host.sent()?.contains(&Sent::Attach(first_surface()?)));
+    assert!(host.sent()?.contains(&Sent::Attach(
+        first_surface()?,
+        SwapchainImageAccess::SampledSrgb,
+    )));
     assert_eq!(control.take(), [ControlCall::Restart]);
     let edited = host.edited()?.ok_or(TestError::NoEditedText)?;
     assert_eq!((edited.text(), edited.composing()), ("abc", None));
@@ -466,7 +473,10 @@ fn a_destroyed_surface_closes_input_and_its_successor_starts_a_new_session() -> 
     assert_eq!(control.take(), [ControlCall::Hide, ControlCall::Restart]);
     host.execute(SurfaceRequest::Release(first_surface()?))?;
     host.execute(create(second_surface()?))?;
-    assert!(host.sent()?.contains(&Sent::Attach(second_surface()?)));
+    assert!(host.sent()?.contains(&Sent::Attach(
+        second_surface()?,
+        SwapchainImageAccess::SampledSrgb,
+    )));
     assert_eq!(control.take(), []);
     host.publish(
         second_surface()?,
@@ -552,7 +562,10 @@ fn a_served_host_screen_applies_edits_and_answers_questions_about_the_edited_fie
             };
             host.serve(|link| link.serve(links, None))
         });
-        let mut taken = take_until(&sent, &Sent::Attach(first_surface()?))?;
+        let mut taken = take_until(
+            &sent,
+            &Sent::Attach(first_surface()?, SwapchainImageAccess::SampledSrgb),
+        )?;
         screen.attach_input_method(SentControl(control));
         let before = screen.edited_text();
         let request = TextInputRequest {
@@ -671,7 +684,10 @@ fn a_monitored_cursor_anchor_follows_composing_text_that_leaves_the_caret_in_pla
     let mut host = displayed(display(two_pixels_per_dp()?))?;
     host.created(window(&DisplaySurface::new(SIDE, SIDE)))?;
     host.execute(create(first_surface()?))?;
-    assert!(host.sent()?.contains(&Sent::Attach(first_surface()?)));
+    assert!(host.sent()?.contains(&Sent::Attach(
+        first_surface()?,
+        SwapchainImageAccess::SampledSrgb,
+    )));
     let control = RecordedControl::new();
     host.attach(&control)?;
     let shown = TextSession {

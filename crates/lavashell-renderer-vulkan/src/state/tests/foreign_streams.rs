@@ -8,11 +8,11 @@ use lavashell_core::prelude::{ImageFit, PixelSize, Point, StreamId, StreamImage}
 use lavashell_core::scene::tree::{Change, Content, Node, Packet, SceneNodeId, StreamLeaf};
 use lavashell_draw::{PixelExtent, PixelRange};
 use lavashell_enum_values::enum_with_values;
-use lavashell_renderer::{BoundImport, Sampling};
+use lavashell_renderer::BoundImport;
 use lavashell_test_draw_reference::SampledImage;
 use lavashell_test_fixtures::insert;
 use lavashell_test_vulkan::{ExternalEncoding, ForeignProducer, ProducedForeignMemory};
-use lavashell_vulkan::Image;
+use lavashell_vulkan::{ExternalSampling, ForeignMemory, ForeignSampling, Image, ResidentImage};
 use std::rc::Rc;
 use std::sync::Weak;
 
@@ -111,9 +111,7 @@ fn capturing_stream_state() -> Result<(StreamState, CapturedFrames), TestError> 
 }
 
 const PRODUCED_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
-    vk::ImageUsageFlags::SAMPLED.as_raw()
-        | vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
-        | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
+    vk::ImageUsageFlags::SAMPLED.as_raw() | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
 );
 
 fn filled_import(state: &StreamState, color: [u8; 4]) -> Result<ForeignImport, TestError> {
@@ -125,11 +123,22 @@ fn filled_import(state: &StreamState, color: [u8; 4]) -> Result<ForeignImport, T
     let filled = color.repeat(texels);
     let mut foreign = ForeignProducer::on_device_of(state.gpu.device())?;
     let memory = foreign.produce(ExternalEncoding::Rgba8, extent, PRODUCED_USAGE, &[&filled])?;
-    let importer = &state.streams.importer;
-    match importer.sampling(memory) {
-        Sampling::Sampled(sampled) => Ok(importer.import(&sampled)?),
-        Sampling::Rejected(rejection) => Err(TestError::Rejected(rejection)),
-    }
+    let importable = memory
+        .description()
+        .importable(ForeignSampling::ReportedFormat)
+        .map_err(Error::ImportForeign)?;
+    let resident = ResidentImage::import_foreign(
+        state.gpu.device(),
+        &memory,
+        &importable,
+        PRODUCED_USAGE,
+        vk::ImageLayout::SHADER_READ_ONLY_OPTIMAL,
+    )
+    .map_err(Error::ImportForeign)?;
+    Ok(state
+        .streams
+        .importer
+        .adopt_resident(resident, ExternalSampling::Rgba)?)
 }
 
 fn stream_image(stream: &StreamId, generation: u64) -> StreamImage {

@@ -112,11 +112,11 @@ pub use shader::{
 pub use shader_calibration::{MeasuredShaderCalibration, OfferedShaderCalibration, ShaderProbes};
 pub use signaled_semaphore::SignaledSemaphore;
 pub use submission::{Submission, SyncFdSignal};
-pub use surface::{Presentation, Surface, Window};
+pub use surface::{Presentation, Surface, SwapchainImageAccess, Window};
 pub use swapchain::{
-    AcquiredImage, Acquisition, Chromaticity, FinishedDrawing, Fit, MasteringDisplay,
-    PastPresentationTiming, PresentTiming, Presented, Swapchain, SwapchainProperty,
-    SwapchainRequest,
+    AcquiredImage, Acquisition, Chromaticity, FinishedDrawing, Fit, ImageUsageSupport,
+    MasteringDisplay, PastPresentationTiming, PresentTiming, Presented, Swapchain,
+    SwapchainProperty, SwapchainRequest,
 };
 pub use sync::{Semaphore, Status};
 pub use timer::{GpuTimer, SpanEdge, SpanTime, TimestampClock};

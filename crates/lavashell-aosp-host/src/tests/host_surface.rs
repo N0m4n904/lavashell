@@ -43,6 +43,7 @@ use lavashell_platform::{
     StreamTask, SurfaceAppearance, SurfaceAttachment, SurfaceControl, SurfaceEvent, SurfaceRequest,
     SurfaceSpec, TimingEvent, WatchEvent, WatchRequest, WindowPlacement, WindowRole,
 };
+use lavashell_renderer_vulkan::{SwapchainImageAccess, VulkanWindow};
 use lavashell_test_fixtures::{
     FrameFailure, ReportReading, Reported, input_time_at_millis, issued_surface_id, read_report,
     system_palettes,
@@ -117,7 +118,7 @@ enum Sent {
         flags: PresentationFlags,
     },
     TimedBy(SurfaceId, FrameTimer),
-    Attach(SurfaceId),
+    Attach(SurfaceId, SwapchainImageAccess),
     Presenting(Option<Duration>),
     Detach(SurfaceId),
     Unexpected,
@@ -210,8 +211,10 @@ fn reports_sent_to(sender: &Sender<Sent>, kept: &KeptReports) -> AospReports {
             TimingEvent::Discarded { .. } => Sent::Unexpected,
         }),
         renderer: sender.outlet(
-            |attachment: SurfaceAttachment<NativeWindow, _>| match attachment {
-                SurfaceAttachment::Attach(attach) => Sent::Attach(attach.surface),
+            |attachment: SurfaceAttachment<NativeWindow, VulkanWindow>| match attachment {
+                SurfaceAttachment::Attach(attach) => {
+                    Sent::Attach(attach.surface, attach.window.swapchain_image_access())
+                }
                 SurfaceAttachment::Control { message, .. } => match message {},
                 SurfaceAttachment::Detach(surface) => Sent::Detach(surface),
             },
@@ -572,7 +575,7 @@ fn showing_on(
     layout: impl IntoIterator<Item = Sent>,
 ) -> Vec<Sent> {
     let attached = [
-        Sent::Attach(surface),
+        Sent::Attach(surface, SwapchainImageAccess::SampledSrgb),
         Sent::Surface(surface, SurfaceEvent::DensityChanged(density)),
     ];
     let entered_and_timed = [

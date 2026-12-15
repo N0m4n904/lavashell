@@ -4,11 +4,21 @@ use ash::vk;
 use std::ffi::CStr;
 use std::sync::Arc;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SwapchainImageAccess {
+    SampledSrgb,
+    WriteOnly,
+}
+
 /// # Safety
 /// `create_surface` must return a new surface of `instance` for the native window, which no other code destroys. The
 /// native window must exist as long as this value does.
 pub unsafe trait Window: Send + Sync {
     fn create_surface(&self, instance: &Instance) -> Result<vk::SurfaceKHR, Error>;
+
+    fn swapchain_image_access(&self) -> SwapchainImageAccess {
+        SwapchainImageAccess::SampledSrgb
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -21,7 +31,7 @@ pub struct Surface {
     handle: vk::SurfaceKHR,
     functions: ash::khr::surface::Instance,
     instance: Arc<Instance>,
-    _window: Arc<dyn Window>,
+    window: Arc<dyn Window>,
 }
 
 impl Surface {
@@ -31,8 +41,13 @@ impl Surface {
             handle,
             functions: ash::khr::surface::Instance::new(instance.entry(), instance.ash()),
             instance: instance.clone(),
-            _window: window,
+            window,
         }))
+    }
+
+    #[must_use]
+    pub fn swapchain_image_access(&self) -> SwapchainImageAccess {
+        self.window.swapchain_image_access()
     }
 
     #[must_use]

@@ -16,7 +16,7 @@ pub use debug_messenger::{DebugMessenger, DebugMessengerError};
 pub use dma_buf::{DmaBufGpuWriter, DmaBufWriteError, write_linear_dma_buf};
 pub use external_encoding::ExternalEncoding;
 pub use foreign_producer::{ForeignProducer, ForeignProducerError, ProducerStep};
-pub use headless_window::HeadlessWindow;
+pub use headless_window::{HeadlessWindow, HeadlessWindowWithAccess};
 pub use lavashell_test_ash::{
     RelaxedOpKind, RelaxedPrecisionAudit, RelaxedPrecisionViolation, SizeQuery, SpirvValError,
     UnreadableSpirv, inspect_relaxed_precision, size_queries_in,

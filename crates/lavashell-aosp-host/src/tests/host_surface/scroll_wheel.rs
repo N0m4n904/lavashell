@@ -15,6 +15,7 @@ use lavashell_core::platform::{COLOR_SCHEME, ColorScheme};
 use lavashell_core::prelude::{DpExt, Point};
 use lavashell_core::units::{Finite, NumberError, Positive};
 use lavashell_platform::{DeviceEvent, PlatformLinks, PlatformRequest};
+use lavashell_renderer_vulkan::SwapchainImageAccess;
 use std::{panic, thread};
 
 fn rolled_toward_the_user() -> Result<MotionEvent, NumberError> {
@@ -136,7 +137,10 @@ fn a_served_host_scrolls_by_the_scroll_factors_of_its_start_configuration() -> R
             };
             host.serve(|link| link.serve(links, None))
         });
-        let attached = take_until(&sent, &Sent::Attach(first_surface()?))?;
+        let attached = take_until(
+            &sent,
+            &Sent::Attach(first_surface()?, SwapchainImageAccess::SampledSrgb),
+        )?;
         assert!(!attached.iter().any(is_device), "{attached:?}");
         screen.motion(rolled_toward_the_user()?);
         changing.configuration_changed(configuration(ColorScheme::Light));

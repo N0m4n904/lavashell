@@ -17,6 +17,7 @@ use lavashell_platform::{
     DeviceEvent, InputSerial, KeyAction, KeyboardDevice, OutputEvent, PlatformLinks,
     PlatformRequest, SurfaceEvent, SurfaceRequest,
 };
+use lavashell_renderer_vulkan::SwapchainImageAccess;
 use std::{panic, thread};
 
 const KEYBOARD: KeyboardDevice = KeyboardDevice(MAIN_SCREEN.0);
@@ -382,7 +383,10 @@ fn a_served_host_screen_reports_its_keys_and_removes_its_keyboard_when_dropped()
             };
             host.serve(|link| link.serve(links, None))
         });
-        let mut taken = take_until(&sent, &Sent::Attach(first_surface()?))?;
+        let mut taken = take_until(
+            &sent,
+            &Sent::Attach(first_surface()?, SwapchainImageAccess::SampledSrgb),
+        )?;
         screen.input_focus_changed(true);
         screen.key(key_with(KeyPhase::Pressed, CONTROL));
         drop(screen);

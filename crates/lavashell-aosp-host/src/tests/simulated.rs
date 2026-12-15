@@ -26,7 +26,9 @@ use lavashell_platform::{FrameOutcome, SurfaceContents};
 use lavashell_renderer::{
     BoundImport, CompletionStatus, DamageMode, FrameRequest, Painter, Sampling, SurfacePaint,
 };
-use lavashell_renderer_vulkan::{Error as RendererError, HeadlessPresentation, VulkanWindow};
+use lavashell_renderer_vulkan::{
+    Error as RendererError, HeadlessPresentation, SwapchainImageAccess, VulkanWindow,
+};
 use lavashell_store::Store;
 use lavashell_test_draw_reference::HostTarget;
 use lavashell_vulkan::{Instance, Window};
@@ -153,7 +155,7 @@ impl PartialEq for SimulatedWindow {
     }
 }
 
-struct UnpresentableWindow;
+struct UnpresentableWindow(SwapchainImageAccess);
 
 // SAFETY: The trait is unsafe because a `Surface` destroys the handle that `create_surface` returns. This
 // `create_surface` returns no handle, so no surface can outlive a native window.
@@ -162,6 +164,10 @@ unsafe impl Window for UnpresentableWindow {
         Err(lavashell_vulkan::Error::MissingExtension(
             android_surface::NAME,
         ))
+    }
+
+    fn swapchain_image_access(&self) -> SwapchainImageAccess {
+        self.0
     }
 }
 
@@ -359,7 +365,7 @@ impl NativeApi for Simulated {
         window.lengths()
     }
 
-    fn vulkan_window(_: &SimulatedWindow) -> VulkanWindow {
-        Arc::new(UnpresentableWindow)
+    fn vulkan_window(_window: &SimulatedWindow, access: SwapchainImageAccess) -> VulkanWindow {
+        Arc::new(UnpresentableWindow(access))
     }
 }

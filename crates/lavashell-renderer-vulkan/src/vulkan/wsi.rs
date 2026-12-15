@@ -7,8 +7,8 @@ use lavashell_draw::{DrawError, SurfaceHistory, narrow_f64_to_f32};
 use lavashell_ids::SurfaceKey;
 use lavashell_platform::{FrameOutcome, PresentationFeedback, SurfaceAlpha, SurfaceContents};
 use lavashell_vulkan::{
-    Chromaticity, Device, DeviceQueue, ExtensionSet, MasteringDisplay, Status, Submission,
-    Swapchain, SwapchainRequest, Window,
+    Chromaticity, Device, DeviceQueue, ExtensionSet, ImageUsageSupport, MasteringDisplay, Status,
+    Submission, Swapchain, SwapchainImageAccess, SwapchainRequest, Window,
 };
 use std::collections::VecDeque;
 use std::mem;
@@ -197,16 +197,29 @@ impl SurfaceTarget {
         let formats = (self.surface.formats(&self.device))
             .inspect_err(|error| queue.observe_error(error))
             .map_err(Error::QuerySurfaceFormats)?;
-        let selected = crate::color::select(&formats, backend, self.request, self.alpha)
+        let access = self.surface.swapchain_image_access();
+        let selected = crate::color::select(&formats, backend, self.request, self.alpha, access)
             .ok_or(Error::NoSurfaceFormat)?;
+        let swapchain_extent = extent(&capabilities, size);
         let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST;
-        if self.alpha == SurfaceAlpha::Opaque
+        let sampled_usage = usage | vk::ImageUsageFlags::SAMPLED;
+        if access == SwapchainImageAccess::SampledSrgb
+            && self.alpha == SurfaceAlpha::Opaque
             && crate::color::is_hardware_srgb(selected.format)
             && capabilities
                 .supported_usage_flags
                 .contains(vk::ImageUsageFlags::SAMPLED)
+            && Swapchain::image_usage_support(
+                &self.device,
+                selected.format,
+                swapchain_extent,
+                sampled_usage,
+            )
+            .inspect_err(|error| queue.observe_error(error))
+            .map_err(Error::QuerySwapchainImageSupport)?
+                == ImageUsageSupport::Supported
         {
-            usage |= vk::ImageUsageFlags::SAMPLED;
+            usage = sampled_usage;
         }
         let request = SwapchainRequest {
             min_image_count: image_count(&capabilities),
@@ -214,7 +227,7 @@ impl SurfaceTarget {
                 format: selected.format,
                 color_space: selected.color_space,
             },
-            extent: extent(&capabilities, size),
+            extent: swapchain_extent,
             usage,
             transform: self.transform.unwrap_or(capabilities.current_transform),
             composite_alpha: composite_alpha(&capabilities, self.alpha)

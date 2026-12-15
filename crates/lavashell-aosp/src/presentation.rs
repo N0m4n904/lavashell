@@ -6,7 +6,7 @@ use lavashell_renderer_vulkan::vulkan::FOREIGN_IMPORT_EXTENSIONS;
 use lavashell_renderer_vulkan::{PresentationBackend, VulkanWindow};
 use lavashell_vulkan::{
     DeviceFeatureRequests, ExtensionSet, ForeignMemory, Instance, PhysicalDevice,
-    RequestableFeature, Window,
+    RequestableFeature, SwapchainImageAccess, Window,
 };
 use ndk::native_window::NativeWindow;
 use std::ffi::CStr;
@@ -47,10 +47,16 @@ impl PresentationBackend for AospPresentation {
     }
 }
 
-struct AospWindow(NativeWindow);
+struct AospWindow {
+    window: NativeWindow,
+    access: SwapchainImageAccess,
+}
 
-pub(crate) fn vulkan_window(window: &NativeWindow) -> VulkanWindow {
-    Arc::new(AospWindow(window.clone()))
+pub(crate) fn vulkan_window(window: &NativeWindow, access: SwapchainImageAccess) -> VulkanWindow {
+    Arc::new(AospWindow {
+        window: window.clone(),
+        access,
+    })
 }
 
 // SAFETY: A `Surface` destroys the handle that `create_surface` returns and cannot check it, so the trait is unsafe.
@@ -64,12 +70,17 @@ unsafe impl Window for AospWindow {
     ) -> Result<vk::SurfaceKHR, lavashell_vulkan::Error> {
         instance.require(&[android_surface::NAME])?;
         let functions = android_surface::Instance::new(instance.entry(), instance.ash());
-        let info = vk::AndroidSurfaceCreateInfoKHR::default().window(self.0.ptr().as_ptr().cast());
+        let info =
+            vk::AndroidSurfaceCreateInfoKHR::default().window(self.window.ptr().as_ptr().cast());
         // SAFETY: ash 0.38 has no safe form of the call that creates a surface of a native window, and no maintained
         // crate makes a surface from window handles safely. The instance has the extension enabled, as `require`
         // checked. The handle points to a live ANativeWindow while the window exists. The `Surface` contains an `Arc`
         // of the window, so the window exists as long as the surface.
         unsafe { functions.create_android_surface(&info, None) }
             .map_err(lavashell_vulkan::Error::CreateSurface)
+    }
+
+    fn swapchain_image_access(&self) -> SwapchainImageAccess {
+        self.access
     }
 }

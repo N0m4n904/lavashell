@@ -3,6 +3,7 @@ use crate::vulkan::PresentingBackend;
 use ash::vk;
 use lavashell_core::prelude::*;
 use lavashell_platform::SurfaceAlpha;
+use lavashell_vulkan::SwapchainImageAccess;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Selection {
@@ -69,7 +70,13 @@ pub(crate) fn is_hardware_srgb(format: vk::Format) -> bool {
     )
 }
 
-fn candidates_holding(precision: Precision, alpha: SurfaceAlpha) -> Vec<&'static Candidate> {
+fn candidates_holding(
+    precision: Precision,
+    alpha: SurfaceAlpha,
+    access: SwapchainImageAccess,
+) -> Vec<&'static Candidate> {
+    let allow_hardware_srgb =
+        alpha == SurfaceAlpha::Opaque && access == SwapchainImageAccess::SampledSrgb;
     let sort_key = |candidate: &&Candidate| {
         let srgb = is_hardware_srgb(candidate.format);
         (candidate.precision.significand_bits(), !srgb)
@@ -77,7 +84,7 @@ fn candidates_holding(precision: Precision, alpha: SurfaceAlpha) -> Vec<&'static
     let mut holding: Vec<_> = (CANDIDATES.iter())
         .filter(|candidate| {
             candidate.precision.significand_bits() >= precision.significand_bits()
-                && (alpha == SurfaceAlpha::Opaque || !is_hardware_srgb(candidate.format))
+                && (allow_hardware_srgb || !is_hardware_srgb(candidate.format))
         })
         .collect();
     holding.sort_by_key(sort_key);
@@ -89,6 +96,7 @@ pub(crate) fn select(
     backend: &PresentingBackend,
     request: OutputRequest,
     alpha: SurfaceAlpha,
+    access: SwapchainImageAccess,
 ) -> Option<Selection> {
     let space = color_space(request.profile);
     let offered = |candidate: &&&Candidate| {
@@ -102,7 +110,7 @@ pub(crate) fn select(
                     && offered.color_space == space
             })
     };
-    if let Some(candidate) = candidates_holding(request.precision, alpha)
+    if let Some(candidate) = candidates_holding(request.precision, alpha, access)
         .iter()
         .find(offered)
     {
@@ -120,7 +128,7 @@ pub(crate) fn select(
         });
     }
     if request != OutputRequest::default() {
-        let mut fallback = select(formats, backend, OutputRequest::default(), alpha)?;
+        let mut fallback = select(formats, backend, OutputRequest::default(), alpha, access)?;
         fallback.info.requested = request;
         fallback.info.fallback = true;
         return Some(fallback);
@@ -162,6 +170,7 @@ mod tests {
             &*backend,
             OutputRequest::new(OutputProfile::Hdr10, Precision::Ten),
             SurfaceAlpha::Opaque,
+            SwapchainImageAccess::SampledSrgb,
         )
         .ok_or(Error::NoSurfaceFormat)?;
         assert_eq!(hdr.info.color_bits, 10);
@@ -171,6 +180,7 @@ mod tests {
             &*backend,
             OutputRequest::new(OutputProfile::DisplayP3, Precision::Ten),
             SurfaceAlpha::Opaque,
+            SwapchainImageAccess::SampledSrgb,
         )
         .ok_or(Error::NoSurfaceFormat)?;
         assert!(p3.info.fallback);
@@ -180,7 +190,8 @@ mod tests {
                 &formats[1..],
                 &*backend,
                 OutputRequest::default(),
-                SurfaceAlpha::Opaque
+                SurfaceAlpha::Opaque,
+                SwapchainImageAccess::SampledSrgb,
             )
             .is_none()
         );
@@ -204,6 +215,7 @@ mod tests {
             &*presenting_backend(&drawing_renderer(&HeadlessPresentation::without_surfaces())?)?,
             OutputRequest::new(OutputProfile::Srgb, Precision::Twelve),
             SurfaceAlpha::Opaque,
+            SwapchainImageAccess::SampledSrgb,
         )
         .ok_or(Error::NoSurfaceFormat)?;
         assert_eq!(selected.format, vk::Format::B8G8R8A8_UNORM);
@@ -230,6 +242,7 @@ mod tests {
             &*presenting_backend(&drawing_renderer(&HeadlessPresentation::without_surfaces())?)?,
             OutputRequest::new(OutputProfile::Hdr10, Precision::Eight),
             SurfaceAlpha::Opaque,
+            SwapchainImageAccess::SampledSrgb,
         )
         .ok_or(Error::NoSurfaceFormat)?;
         assert_eq!(selected.format, vk::Format::A2B10G10R10_UNORM_PACK32);
@@ -255,6 +268,7 @@ mod tests {
             &*presenting_backend(&drawing_renderer(&HeadlessPresentation::without_surfaces())?)?,
             OutputRequest::new(OutputProfile::Hdr10, Precision::Eight),
             SurfaceAlpha::Opaque,
+            SwapchainImageAccess::SampledSrgb,
         )
         .ok_or(Error::NoSurfaceFormat)?;
         assert_eq!(selected.color_space, vk::ColorSpaceKHR::SRGB_NONLINEAR);
@@ -280,6 +294,7 @@ mod tests {
             &*backend,
             OutputRequest::default(),
             SurfaceAlpha::Opaque,
+            SwapchainImageAccess::SampledSrgb,
         )
         .ok_or(Error::NoSurfaceFormat)?;
         assert_eq!(bgra_srgb.format, vk::Format::B8G8R8A8_SRGB);
@@ -290,6 +305,7 @@ mod tests {
             &*backend,
             OutputRequest::default(),
             SurfaceAlpha::Opaque,
+            SwapchainImageAccess::SampledSrgb,
         )
         .ok_or(Error::NoSurfaceFormat)?;
         assert_eq!(rgba_srgb.format, vk::Format::R8G8B8A8_SRGB);
@@ -300,6 +316,7 @@ mod tests {
             &*backend,
             OutputRequest::default(),
             SurfaceAlpha::Transparent,
+            SwapchainImageAccess::SampledSrgb,
         )
         .ok_or(Error::NoSurfaceFormat)?;
         assert_eq!(transparent_unorm.format, vk::Format::B8G8R8A8_UNORM);
@@ -310,6 +327,7 @@ mod tests {
             &*backend,
             OutputRequest::default(),
             SurfaceAlpha::Opaque,
+            SwapchainImageAccess::SampledSrgb,
         )
         .ok_or(Error::NoSurfaceFormat)?;
         assert_eq!(unorm_only.format, vk::Format::B8G8R8A8_UNORM);
@@ -321,6 +339,7 @@ mod tests {
                 &*backend,
                 OutputRequest::default(),
                 SurfaceAlpha::Transparent,
+                SwapchainImageAccess::SampledSrgb,
             )
             .is_none()
         );
@@ -340,10 +359,58 @@ mod tests {
             &*backend,
             OutputRequest::new(OutputProfile::DisplayP3, Precision::Eight),
             SurfaceAlpha::Opaque,
+            SwapchainImageAccess::SampledSrgb,
         )
         .ok_or(Error::NoSurfaceFormat)?;
         assert_eq!(p3.format, vk::Format::B8G8R8A8_UNORM);
         assert!(!p3.info.fallback);
+        Ok(())
+    }
+
+    #[test]
+    fn write_only_avoids_hardware_srgb_on_opaque_surfaces_while_sampled_srgb_prefers_it()
+    -> Result<(), TestError> {
+        let gpu = drawing_renderer(&HeadlessPresentation::without_surfaces())?;
+        let backend = presenting_backend(&gpu)?;
+        let formats = [
+            pair(
+                vk::Format::R8G8B8A8_UNORM,
+                vk::ColorSpaceKHR::SRGB_NONLINEAR,
+            ),
+            pair(vk::Format::R8G8B8A8_SRGB, vk::ColorSpaceKHR::SRGB_NONLINEAR),
+            pair(vk::Format::B8G8R8A8_SRGB, vk::ColorSpaceKHR::SRGB_NONLINEAR),
+        ];
+        let sampled_srgb = select(
+            &formats,
+            &*backend,
+            OutputRequest::default(),
+            SurfaceAlpha::Opaque,
+            SwapchainImageAccess::SampledSrgb,
+        )
+        .ok_or(Error::NoSurfaceFormat)?;
+        assert_eq!(sampled_srgb.format, vk::Format::B8G8R8A8_SRGB);
+
+        let write_only = select(
+            &formats,
+            &*backend,
+            OutputRequest::default(),
+            SurfaceAlpha::Opaque,
+            SwapchainImageAccess::WriteOnly,
+        )
+        .ok_or(Error::NoSurfaceFormat)?;
+        assert_eq!(write_only.format, vk::Format::R8G8B8A8_UNORM);
+        assert!(!write_only.info.fallback);
+
+        assert!(
+            select(
+                &formats[1..],
+                &*backend,
+                OutputRequest::default(),
+                SurfaceAlpha::Opaque,
+                SwapchainImageAccess::WriteOnly,
+            )
+            .is_none()
+        );
         Ok(())
     }
 }

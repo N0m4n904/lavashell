@@ -5,10 +5,12 @@ mod handle;
 mod request;
 
 use crate::device_queue::retirement::{QueueUpdate, RetirementWork, Retiring};
+use crate::image_memory::Sharing;
+use crate::image_support::check_support;
 use crate::sync::Fence;
 use crate::{
-    DeviceFeature, DeviceQueue, Error, ExtensionSet, Image, Presentation, Status, Submission,
-    Submitted, Surface,
+    Device, DeviceFeature, DeviceQueue, Error, ExtensionSet, Image, Presentation, Status,
+    Submission, Submitted, Surface,
 };
 pub(crate) use acquired::PRESENTABLE;
 pub use acquired::{AcquiredImage, FinishedDrawing};
@@ -35,6 +37,12 @@ pub struct Swapchain {
     frames: VecDeque<FrameInFlight>,
     unused: Vec<FrameSemaphores>,
     request: SwapchainRequest,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ImageUsageSupport {
+    Supported,
+    Unsupported,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -82,6 +90,21 @@ impl Swapchain {
         ]
     }
 
+    pub fn image_usage_support(
+        device: &Device,
+        format: vk::Format,
+        extent: vk::Extent2D,
+        usage: vk::ImageUsageFlags,
+    ) -> Result<ImageUsageSupport, Error> {
+        match check_support(device, format, extent, usage, Sharing::Private) {
+            Ok(()) => Ok(ImageUsageSupport::Supported),
+            Err(
+                Error::ImageSupport(vk::Result::ERROR_FORMAT_NOT_SUPPORTED) | Error::ImageExtent,
+            ) => Ok(ImageUsageSupport::Unsupported),
+            Err(error) => Err(error),
+        }
+    }
+
     pub fn new(
         queue: &mut DeviceQueue,
         surface: &Arc<Surface>,
@@ -102,6 +125,14 @@ impl Swapchain {
         request
             .check(&capabilities, &formats, &modes)
             .map_err(Error::SwapchainRequest)?;
+        check_support(
+            &device,
+            request.format.format,
+            request.extent,
+            request.usage,
+            Sharing::Private,
+        )
+        .inspect_err(|error| queue.observe_error(error))?;
         if old.is_some_and(|old| {
             !Arc::ptr_eq(&old.owner.surface, surface) || !Arc::ptr_eq(&old.owner.device, &device)
         }) {

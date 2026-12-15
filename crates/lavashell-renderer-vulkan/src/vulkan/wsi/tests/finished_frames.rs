@@ -12,8 +12,8 @@ use lavashell_draw::{
 };
 use lavashell_ids::SurfaceKey;
 use lavashell_platform::{FrameOutcome, SurfaceAlpha};
-use lavashell_test_vulkan::HeadlessWindow;
-use lavashell_vulkan::{DeviceQueue, Fit, Presented, QueuedTarget};
+use lavashell_test_vulkan::{HeadlessWindow, HeadlessWindowWithAccess};
+use lavashell_vulkan::{DeviceQueue, Fit, Presented, QueuedTarget, SwapchainImageAccess};
 use std::sync::Arc;
 
 const SURFACE: PixelSize = PixelSize {
@@ -615,5 +615,68 @@ fn a_lost_device_never_returns_skipped_across_busy_and_skip_paths() -> Result<()
         ));
     }
 
+    Ok(())
+}
+
+#[test]
+fn a_write_only_window_creates_a_non_srgb_swapchain_without_sampled_usage() -> Result<(), TestError>
+{
+    let mut gpu = drawing_renderer(&HeadlessPresentation::with_surfaces())?;
+    let mut backend = presenting_backend(&gpu)?;
+
+    let mut write_only = gpu.surface_target(
+        Arc::new(HeadlessWindowWithAccess(SwapchainImageAccess::WriteOnly)),
+        SurfaceAlpha::Opaque,
+    )?;
+    assert_eq!(
+        draw_empty_frame(&mut gpu, &mut write_only, backend.as_mut())?,
+        FrameOutcome::Shown
+    );
+    let write_only_request = *write_only
+        .chain
+        .as_ref()
+        .ok_or(TestError::Missing("write-only swapchain"))?
+        .swapchain
+        .request();
+    assert!(!crate::color::is_hardware_srgb(
+        write_only_request.format.format
+    ));
+    assert!(
+        !write_only_request
+            .usage
+            .contains(vk::ImageUsageFlags::SAMPLED)
+    );
+
+    let mut sampled_srgb = gpu.surface_target(Arc::new(HeadlessWindow), SurfaceAlpha::Opaque)?;
+    assert_eq!(
+        draw_empty_frame(&mut gpu, &mut sampled_srgb, backend.as_mut())?,
+        FrameOutcome::Shown
+    );
+    let sampled_srgb_request = *sampled_srgb
+        .chain
+        .as_ref()
+        .ok_or(TestError::Missing("sampled sRGB swapchain"))?
+        .swapchain
+        .request();
+    let capabilities = sampled_srgb.surface.capabilities(&sampled_srgb.device)?;
+    let formats = sampled_srgb.surface.formats(&sampled_srgb.device)?;
+    if formats
+        .iter()
+        .any(|offered| crate::color::is_hardware_srgb(offered.format))
+    {
+        assert!(crate::color::is_hardware_srgb(
+            sampled_srgb_request.format.format
+        ));
+        if capabilities
+            .supported_usage_flags
+            .contains(vk::ImageUsageFlags::SAMPLED)
+        {
+            assert!(
+                sampled_srgb_request
+                    .usage
+                    .contains(vk::ImageUsageFlags::SAMPLED)
+            );
+        }
+    }
     Ok(())
 }

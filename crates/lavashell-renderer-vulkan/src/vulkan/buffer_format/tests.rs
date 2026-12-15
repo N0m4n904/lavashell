@@ -29,19 +29,20 @@ fn foreign_format(
 }
 
 fn import(foreign: &ForeignFormat, converts: bool) -> Imported {
-    ImportFormat::of(foreign, converts).map(|format| (format.sampling(), format.usage()))
+    ImportFormat::of(foreign, converts).map(|format| (format.sampling(), ImportFormat::usage()))
 }
 
 #[test]
 fn memory_of_the_rgba_format_imports_without_a_conversion_on_every_device() {
     let rgba = foreign_format(vk::Format::R8G8B8A8_UNORM, 1, SAMPLED);
-    let transfer = vk::ImageUsageFlags::TRANSFER_SRC | vk::ImageUsageFlags::TRANSFER_DST;
     for converts in [true, false] {
         let imported = import(&rgba, converts);
-        let sampled_and_copied = vk::ImageUsageFlags::SAMPLED | transfer;
         assert_eq!(
             imported,
-            Ok((ForeignSampling::ReportedFormat, sampled_and_copied))
+            Ok((
+                ForeignSampling::ReportedFormat,
+                vk::ImageUsageFlags::SAMPLED
+            ))
         );
     }
 }

@@ -3,12 +3,6 @@ use ash::vk;
 use lavashell_renderer::{StreamRejection, UnsampledFormat};
 use lavashell_vulkan::{ExternalSampling, ForeignFormat, ForeignSampling};
 
-pub(crate) const RGBA_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
-    vk::ImageUsageFlags::SAMPLED.as_raw()
-        | vk::ImageUsageFlags::TRANSFER_SRC.as_raw()
-        | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
-);
-
 const CHROMA_SAMPLES: vk::FormatFeatureFlags = vk::FormatFeatureFlags::from_raw(
     vk::FormatFeatureFlags::MIDPOINT_CHROMA_SAMPLES.as_raw()
         | vk::FormatFeatureFlags::COSITED_CHROMA_SAMPLES.as_raw(),
@@ -90,11 +84,8 @@ impl ImportFormat {
         }
     }
 
-    pub fn usage(self) -> vk::ImageUsageFlags {
-        match self {
-            Self::Rgba => RGBA_USAGE,
-            Self::Ycbcr(_) => vk::ImageUsageFlags::SAMPLED,
-        }
+    pub const fn usage() -> vk::ImageUsageFlags {
+        vk::ImageUsageFlags::SAMPLED
     }
 }
 

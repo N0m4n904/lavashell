@@ -193,7 +193,7 @@ impl ForeignImporter {
             &self.device,
             &sampled.memory,
             &sampled.importable,
-            format.usage(),
+            ImportFormat::usage(),
             SAMPLED_LAYOUT,
         )
         .map_err(Error::ImportForeign)?;

@@ -2,6 +2,7 @@
 use crate::native_api::NativeApi;
 use crate::native_window::NativeWindow;
 use lavashell_core::frame::{FrameDemand, FrameDueTimes, FrameTimer};
+use lavashell_renderer_vulkan::SwapchainImageAccess;
 
 pub(crate) struct HostWindow<P: NativeApi> {
     pub(super) native: NativeWindow<P>,
@@ -40,6 +41,14 @@ impl<P: NativeApi> HostWindow<P> {
         (self.app_timing.as_ref()).map_or(FrameTimer::Display, |timing| {
             FrameTimer::App(timing.due_times)
         })
+    }
+
+    pub(super) fn swapchain_image_access(&self) -> SwapchainImageAccess {
+        if self.app_timing.is_some() {
+            SwapchainImageAccess::WriteOnly
+        } else {
+            SwapchainImageAccess::SampledSrgb
+        }
     }
 
     pub(super) fn report_demand(&self, demand: FrameDemand) {

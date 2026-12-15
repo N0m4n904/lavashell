@@ -67,6 +67,8 @@ pub enum Error {
     QuerySurfaceCapabilities(#[source] lavashell_vulkan::Error),
     #[error("cannot list the formats of the Vulkan surface")]
     QuerySurfaceFormats(#[source] lavashell_vulkan::Error),
+    #[error("cannot query swapchain image support")]
+    QuerySwapchainImageSupport(#[source] lavashell_vulkan::Error),
     #[error("the graphics queue cannot present to the surface")]
     SurfacePresentation,
     #[error("cannot find an SDR sRGB format on the surface")]
@@ -154,6 +156,7 @@ impl NamesNextStep for Error {
             | Self::QuerySurfacePresentation(error)
             | Self::QuerySurfaceCapabilities(error)
             | Self::QuerySurfaceFormats(error)
+            | Self::QuerySwapchainImageSupport(error)
             | Self::CreateSwapchain(error)
             | Self::WaitFrame(error)
             | Self::SetHdrMetadata(error)

@@ -11,7 +11,7 @@ use lavashell_draw::{ExternalAlpha, ExternalColor};
 use lavashell_renderer::{CompletionStatus, Sampling};
 use lavashell_renderer_vulkan::{
     Completion, Error as RendererError, ForeignImport, ForeignImporter, SampledMemory,
-    VulkanRenderer, VulkanWindow,
+    SwapchainImageAccess, VulkanRenderer, VulkanWindow,
 };
 use ndk::hardware_buffer::{HardwareBufferRef, HardwareBufferUsage};
 use ndk::hardware_buffer_format::HardwareBufferFormat;
@@ -209,7 +209,7 @@ impl NativeApi for Ndk {
         (window.width(), window.height())
     }
 
-    fn vulkan_window(window: &NativeWindow) -> VulkanWindow {
-        vulkan_window(window)
+    fn vulkan_window(window: &NativeWindow, access: SwapchainImageAccess) -> VulkanWindow {
+        vulkan_window(window, access)
     }
 }

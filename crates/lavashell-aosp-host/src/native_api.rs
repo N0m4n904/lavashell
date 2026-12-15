@@ -3,7 +3,9 @@ use crate::surface_stream::StreamFormat;
 use lavashell_core::prelude::PixelSize;
 use lavashell_draw::{ExternalAlpha, ExternalColor};
 use lavashell_renderer::{CompletionStatus, Sampling};
-use lavashell_renderer_vulkan::{Error as RendererError, PresentationBackend, VulkanWindow};
+use lavashell_renderer_vulkan::{
+    Error as RendererError, PresentationBackend, SwapchainImageAccess, VulkanWindow,
+};
 use std::collections::BTreeSet;
 use std::fmt::Debug;
 use std::os::fd::OwnedFd;
@@ -132,5 +134,5 @@ pub trait NativeApi: ForeignImports {
 
     fn window_lengths(window: &Self::Window) -> (i32, i32);
 
-    fn vulkan_window(window: &Self::Window) -> VulkanWindow;
+    fn vulkan_window(window: &Self::Window, access: SwapchainImageAccess) -> VulkanWindow;
 }
