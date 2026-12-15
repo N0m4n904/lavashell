@@ -54,19 +54,6 @@ pub enum FrameSlotReadiness {
 pub trait CanvasBackend<Target>: Send {
     fn pass_timing(&self) -> Result<(), UntimedPasses>;
 
-    fn frame_slot_readiness(
-        &self,
-        surface: SurfaceKey,
-        depth: usize,
-    ) -> Result<FrameSlotReadiness, DrawError> {
-        drop(surface);
-        Ok(if depth > 0 {
-            FrameSlotReadiness::Ready
-        } else {
-            FrameSlotReadiness::Busy
-        })
-    }
-
     fn execute_plan(
         &mut self,
         target: &mut Target,
@@ -90,10 +77,24 @@ pub enum SurfaceHistory {
     Empty,
 }
 
-pub trait SurfaceBackend<Target, SurfaceFormat>: CanvasBackend<Target> {
+pub trait SurfaceBackend<Target, SurfaceFormat, Queue = ()>: CanvasBackend<Target> {
     fn surface_encoding(&self, format: SurfaceFormat) -> Option<OutputColorSpace>;
 
     fn surface_history(&self, surface: &SurfaceKey) -> SurfaceHistory;
+
+    fn frame_slot_readiness(
+        &self,
+        surface: SurfaceKey,
+        depth: usize,
+        _: &mut Queue,
+    ) -> Result<FrameSlotReadiness, DrawError> {
+        drop(surface);
+        Ok(if depth > 0 {
+            FrameSlotReadiness::Ready
+        } else {
+            FrameSlotReadiness::Busy
+        })
+    }
 }
 
 pub type BackendFactory<Backend> =

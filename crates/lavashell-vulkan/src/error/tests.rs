@@ -25,6 +25,11 @@ fn a_failed_vulkan_call_takes_its_next_step_from_the_result_whatever_the_call() 
 
 #[test]
 fn is_device_lost_matches_only_vulkan_errors_caused_by_device_loss() {
+    assert!(Error::DeviceLost.is_device_lost());
+    assert_eq!(
+        Error::DeviceLost.next_step(),
+        Error::Submit(vk::Result::ERROR_DEVICE_LOST).next_step()
+    );
     assert!(Error::WaitIdle(vk::Result::ERROR_DEVICE_LOST).is_device_lost());
     assert!(Error::WaitFence(vk::Result::ERROR_DEVICE_LOST).is_device_lost());
     assert!(Error::Submit(vk::Result::ERROR_DEVICE_LOST).is_device_lost());

@@ -163,12 +163,21 @@ impl CanvasBackend<QueuedTarget<'_>> for CapturingBackend {
     }
 }
 
-impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR> for CapturingBackend {
+impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR, DeviceQueue> for CapturingBackend {
     fn surface_encoding(&self, format: vk::SurfaceFormatKHR) -> Option<OutputColorSpace> {
         self.presenting.surface_encoding(format)
     }
 
     fn surface_history(&self, surface: &SurfaceKey) -> SurfaceHistory {
         self.presenting.surface_history(surface)
+    }
+
+    fn frame_slot_readiness(
+        &self,
+        surface: SurfaceKey,
+        depth: usize,
+        queue: &mut DeviceQueue,
+    ) -> Result<lavashell_draw::FrameSlotReadiness, CanvasError> {
+        self.presenting.frame_slot_readiness(surface, depth, queue)
     }
 }

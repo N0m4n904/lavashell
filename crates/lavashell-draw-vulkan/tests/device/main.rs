@@ -156,7 +156,8 @@ enum_with_values! {
     const ALL;
 }
 
-type TestBackend = Box<dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR>>;
+type TestBackend =
+    Box<dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR, DeviceQueue>>;
 
 struct TestDevice {
     dual_source: DualSourceBlending,
@@ -292,7 +293,7 @@ impl TestDevice {
         let mut registered = programs::program_registrations();
         lavashell_draw_vulkan::register::register(&mut registered);
         let backend = select_backend::<
-            dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR>,
+            dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR, DeviceQueue>,
         >(&registered, &offered(Arc::clone(&device)))?
         .value;
         let reader = Reader::new(&device)?;
@@ -672,13 +673,13 @@ fn store_selects_vulkan_for_a_render_target_only_when_a_device_is_offered()
         let (device, _queue, _device_messages) =
             open_test_device(Features::new([DeviceFeature::RobustBufferAccess]))?;
         let selected = select_backend::<
-            dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR>,
+            dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR, DeviceQueue>,
         >(&registered(), &offered(device))?;
         assert_eq!(selected.name, BACKEND_NAME, "{:?}", selected.passed_over);
         Ok(())
     })?;
     let without_device = select_backend::<
-        dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR>,
+        dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR, DeviceQueue>,
     >(&registered(), &Store::default());
     assert!(matches!(
         without_device,
@@ -702,7 +703,7 @@ fn store_refuses_vulkan_for_a_render_target_on_a_device_without_robust_buffer_ac
     without_shared_test_device(|| {
         let (device, _queue, _device_messages) = open_test_device(Features::default())?;
         let selected = select_backend::<
-            dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR>,
+            dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR, DeviceQueue>,
         >(&registered(), &offered(device));
         assert!(matches!(
             selected,

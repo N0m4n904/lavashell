@@ -474,3 +474,59 @@ fn a_scene_advance_error_keeps_the_renderer_actor_alive_for_later_frames() -> Te
     ));
     Ok(())
 }
+
+#[test]
+fn a_device_loss_reported_only_through_gpu_progress_replaces_the_device_before_the_next_frame()
+-> TestResult {
+    let (starts, started) = mpsc::channel();
+    let (progress_tx, progress_rx) = mpsc::channel();
+    let backend = TestBackend::losing_devices([], starts)
+        .noticing_gpu_progress(progress_tx)
+        .losing_on_gpu_progress([0]);
+    let (mut renderer, outputs) = start_on(backend)?;
+    let progress = progress_rx.recv()?;
+    let surface = issued_surface_id(1)?;
+    renderer.send(attach(1)?)?;
+    assert_eq!(started.recv()?, RendererStart::Initial);
+
+    progress.push(())?;
+    assert!(matches!(
+        outputs.recv()?,
+        RendererOutput::ContentsLost(lost) if lost == surface
+    ));
+    assert_eq!(started.recv()?, RendererStart::ReplacingALostDevice);
+    assert_eq!(
+        drawn_outcomes(&renderer, &outputs, [(1, 1)])?,
+        [Some(FrameOutcome::Shown)]
+    );
+    assert_eq!(started.try_iter().count(), 0);
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Ok(()))
+    ));
+    Ok(())
+}
+
+#[test]
+fn a_lost_device_returning_pending_replaces_the_device_instead_of_reporting_pending() -> TestResult
+{
+    let (starts, started) = mpsc::channel();
+    let backend = TestBackend::losing_devices([DeviceLoss::PendingWhileLost(1)], starts);
+    let (mut renderer, outputs) = start_on(backend)?;
+    let surface = issued_surface_id(1)?;
+    renderer.send(attach(1)?)?;
+    renderer.send(render(1, 1)?)?;
+    let (outcome, lost) = drawn_with_lost_contents(&outputs)?;
+    assert_eq!(outcome, Some(FrameOutcome::Stale));
+    assert_eq!(lost, vec![surface]);
+    assert_eq!(
+        drawn_outcomes(&renderer, &outputs, [(1, 2)])?,
+        [Some(FrameOutcome::Shown)]
+    );
+    assert_eq!(started.try_iter().collect::<Vec<_>>(), starts_replacing(1));
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Ok(()))
+    ));
+    Ok(())
+}

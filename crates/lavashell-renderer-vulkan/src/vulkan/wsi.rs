@@ -191,9 +191,12 @@ impl SurfaceTarget {
         size: PixelSize,
         old: Option<&Chain>,
     ) -> Result<Chain, Error> {
-        let capabilities =
-            (self.surface.capabilities(&self.device)).map_err(Error::QuerySurfaceCapabilities)?;
-        let formats = (self.surface.formats(&self.device)).map_err(Error::QuerySurfaceFormats)?;
+        let capabilities = (self.surface.capabilities(&self.device))
+            .inspect_err(|error| queue.observe_error(error))
+            .map_err(Error::QuerySurfaceCapabilities)?;
+        let formats = (self.surface.formats(&self.device))
+            .inspect_err(|error| queue.observe_error(error))
+            .map_err(Error::QuerySurfaceFormats)?;
         let selected = crate::color::select(&formats, backend, self.request, self.alpha)
             .ok_or(Error::NoSurfaceFormat)?;
         let mut usage = vk::ImageUsageFlags::COLOR_ATTACHMENT | vk::ImageUsageFlags::TRANSFER_DST;

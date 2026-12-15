@@ -2,18 +2,18 @@
 use crate::Error;
 use crate::test_error::TestError;
 use crate::test_presenting::{drawing_renderer, presenting_backend};
-use crate::vulkan::wsi::{DrawnFrame, FrameSlot, SurfaceTarget};
+use crate::vulkan::wsi::{DrawnFrame, FrameSlot, PresentSchedule, SurfaceTarget};
 use crate::vulkan::{HeadlessPresentation, PresentTarget, PresentingBackend, VulkanRenderer};
 use ash::vk;
 use lavashell_core::prelude::PixelSize;
 use lavashell_draw::{
-    CanvasBackend, CompletedFrame, DrawError, ExecutionPlan, OutputColorSpace, PixelExtent,
-    SurfaceBackend, SurfaceHistory, UntimedPasses,
+    CanvasBackend, CompletedFrame, DrawError, ExecutionPlan, FrameSlotReadiness, OutputColorSpace,
+    PixelExtent, SurfaceBackend, SurfaceHistory, UntimedPasses,
 };
 use lavashell_ids::SurfaceKey;
 use lavashell_platform::{FrameOutcome, SurfaceAlpha};
 use lavashell_test_vulkan::HeadlessWindow;
-use lavashell_vulkan::{Fit, Presented, QueuedTarget};
+use lavashell_vulkan::{DeviceQueue, Fit, Presented, QueuedTarget};
 use std::sync::Arc;
 
 const SURFACE: PixelSize = PixelSize {
@@ -241,7 +241,9 @@ impl CanvasBackend<QueuedTarget<'_>> for UnsupportedSurfaceBackend {
     }
 }
 
-impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR> for UnsupportedSurfaceBackend {
+impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR, DeviceQueue>
+    for UnsupportedSurfaceBackend
+{
     fn surface_encoding(&self, _: vk::SurfaceFormatKHR) -> Option<OutputColorSpace> {
         None
     }
@@ -439,5 +441,164 @@ fn repeated_scene_draw_errors_do_not_leak_acquired_swapchain_images() -> Result<
         FrameOutcome::Shown
     );
     assert!(target.retired.is_none());
+    Ok(())
+}
+
+struct BusyOnLostDeviceBackend(Box<PresentingBackend>);
+
+impl CanvasBackend<QueuedTarget<'_>> for BusyOnLostDeviceBackend {
+    fn pass_timing(&self) -> Result<(), UntimedPasses> {
+        self.0.pass_timing()
+    }
+
+    fn execute_plan(
+        &mut self,
+        target: &mut QueuedTarget<'_>,
+        plan: &ExecutionPlan,
+    ) -> Result<CompletedFrame, DrawError> {
+        self.0.execute_plan(target, plan)
+    }
+
+    fn retire(&mut self, surface: &SurfaceKey) {
+        self.0.retire(surface);
+    }
+}
+
+impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR, DeviceQueue>
+    for BusyOnLostDeviceBackend
+{
+    fn surface_encoding(&self, format: vk::SurfaceFormatKHR) -> Option<OutputColorSpace> {
+        self.0.surface_encoding(format)
+    }
+
+    fn surface_history(&self, surface: &SurfaceKey) -> SurfaceHistory {
+        self.0.surface_history(surface)
+    }
+
+    fn frame_slot_readiness(
+        &self,
+        surface: SurfaceKey,
+        _: usize,
+        queue: &mut DeviceQueue,
+    ) -> Result<FrameSlotReadiness, DrawError> {
+        drop(surface);
+        queue.observe_error(&lavashell_vulkan::Error::DeviceLost);
+        Ok(FrameSlotReadiness::Busy)
+    }
+}
+
+#[test]
+fn draw_in_fails_with_device_lost_instead_of_drawing_once_queue_is_lost() -> Result<(), TestError> {
+    let mut gpu = drawing_renderer(&HeadlessPresentation::with_surfaces())?;
+    let mut target = gpu.surface_target(Arc::new(HeadlessWindow), SurfaceAlpha::Opaque)?;
+    let mut backend = presenting_backend(&gpu)?;
+    assert_eq!(
+        draw_empty_frame(&mut gpu, &mut target, backend.as_mut())?,
+        FrameOutcome::Shown
+    );
+    gpu.queue_mut()?
+        .observe_error(&lavashell_vulkan::Error::DeviceLost);
+    let plan = ExecutionPlan::empty(PixelExtent::new(SURFACE.width, SURFACE.height)?);
+    let result = gpu.draw_in(
+        &mut target,
+        backend.as_mut(),
+        present_target(SURFACE),
+        |backend, target| backend.execute_plan(target, &plan),
+        || {},
+    );
+    assert!(matches!(
+        result,
+        Err(Error::DeviceLost(error)) if error.is_device_lost()
+    ));
+    Ok(())
+}
+
+fn opened_drawn_target()
+-> Result<(VulkanRenderer, SurfaceTarget, Box<PresentingBackend>), TestError> {
+    let mut gpu = drawing_renderer(&HeadlessPresentation::with_surfaces())?;
+    let mut target = gpu.surface_target(Arc::new(HeadlessWindow), SurfaceAlpha::Opaque)?;
+    let mut backend = presenting_backend(&gpu)?;
+    assert_eq!(
+        draw_empty_frame(&mut gpu, &mut target, backend.as_mut())?,
+        FrameOutcome::Shown
+    );
+    Ok((gpu, target, backend))
+}
+
+#[test]
+fn a_lost_device_never_returns_skipped_across_busy_and_skip_paths() -> Result<(), TestError> {
+    let schedule = PresentSchedule {
+        presentation_time: None,
+        tracked_frame: None,
+    };
+
+    {
+        let (mut gpu, mut target, backend) = opened_drawn_target()?;
+        let chain = target
+            .chain
+            .as_mut()
+            .ok_or(TestError::Missing("active swapchain"))?;
+        gpu.queue_mut()?.wait_until_idle()?;
+        assert_eq!(chain.frame_slot(gpu.queue_mut()?)?, FrameSlot::Ready);
+        assert!(chain.frames.is_empty());
+        let mut busy = BusyOnLostDeviceBackend(backend);
+        let result = target.draw(
+            gpu.queue_mut()?,
+            &mut busy,
+            SURFACE,
+            schedule,
+            |_, _| Ok(()),
+            || {},
+        );
+        assert!(matches!(
+            result,
+            Err(Error::DeviceLost(error)) if error.is_device_lost()
+        ));
+    }
+
+    {
+        let (mut gpu, mut target, mut backend) = opened_drawn_target()?;
+        let chain = target
+            .chain
+            .as_mut()
+            .ok_or(TestError::Missing("active swapchain"))?;
+        gpu.queue_mut()?.wait_until_idle()?;
+        assert_eq!(chain.frame_slot(gpu.queue_mut()?)?, FrameSlot::Ready);
+        assert!(chain.frames.is_empty());
+        gpu.queue_mut()?
+            .observe_error(&lavashell_vulkan::Error::DeviceLost);
+        let result = gpu.draw_in(
+            &mut target,
+            backend.as_mut(),
+            present_target(SURFACE),
+            |_, _| Ok(()),
+            || {},
+        );
+        assert!(matches!(
+            result,
+            Err(Error::DeviceLost(error)) if error.is_device_lost()
+        ));
+    }
+
+    {
+        let (mut gpu, mut target, mut backend) = opened_drawn_target()?;
+        let result = gpu.draw_in(
+            &mut target,
+            backend.as_mut(),
+            present_target(SURFACE),
+            |_, queued| {
+                queued
+                    .queue_mut()
+                    .observe_error(&lavashell_vulkan::Error::DeviceLost);
+                Err::<(), DrawError>(DrawError::TargetBusy)
+            },
+            || {},
+        );
+        assert!(matches!(
+            result,
+            Err(Error::DeviceLost(error)) if error.is_device_lost()
+        ));
+    }
+
     Ok(())
 }

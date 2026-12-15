@@ -45,6 +45,8 @@ pub enum Error {
     QueueFamily(u32),
     #[error("cannot create the logical device")]
     CreateDevice(#[source] vk::Result),
+    #[error("the device was lost")]
+    DeviceLost,
     #[error("cannot wait until the device is idle")]
     WaitIdle(#[source] vk::Result),
     #[error("cannot create a fence")]
@@ -226,9 +228,10 @@ pub enum Error {
 impl Error {
     #[must_use]
     pub fn is_device_lost(&self) -> bool {
-        std::error::Error::source(self)
-            .and_then(|source| source.downcast_ref::<vk::Result>())
-            .is_some_and(|&result| result == vk::Result::ERROR_DEVICE_LOST)
+        matches!(self, Self::DeviceLost)
+            || std::error::Error::source(self)
+                .and_then(|source| source.downcast_ref::<vk::Result>())
+                .is_some_and(|&result| result == vk::Result::ERROR_DEVICE_LOST)
     }
 }
 
@@ -287,7 +290,8 @@ impl NamesNextStep for Error {
             Self::Shader(error) => error.next_step(),
             Self::Descriptor(error) => error.next_step(),
             Self::Pipeline(error) => error.next_step(),
-            Self::DeviceName(_)
+            Self::DeviceLost
+            | Self::DeviceName(_)
             | Self::DeviceNameEncoding(_)
             | Self::ApiVersion { .. }
             | Self::MissingExtension(_)

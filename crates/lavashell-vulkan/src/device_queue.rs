@@ -114,6 +114,15 @@ impl DeviceQueue {
         self.lost
     }
 
+    pub fn require_live(&mut self) -> Result<(), Error> {
+        self.poll_retired();
+        if self.lost {
+            Err(Error::DeviceLost)
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) const fn mark_lost(&mut self) {
         self.lost = true;
     }
@@ -205,7 +214,7 @@ impl DeviceQueue {
         result
     }
 
-    pub(crate) fn observe_error(&mut self, error: &Error) {
+    pub fn observe_error(&mut self, error: &Error) {
         if error.is_device_lost() {
             self.lost = true;
         }

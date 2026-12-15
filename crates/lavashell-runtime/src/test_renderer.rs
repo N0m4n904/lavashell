@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 
 use crate::controls_actor::{ControlsError, SurfaceControlTable};
+use lavashell_actor::Outlet;
 use lavashell_core::geometry::ScaledViewport;
 use lavashell_core::scene::tree::SceneSnapshot;
 use lavashell_core::surface::{SurfaceId, SurfaceState};
@@ -23,6 +24,7 @@ use std::time::Duration;
 pub(crate) enum DeviceLoss {
     WhileDrawing(u64),
     AfterFinishing(u64),
+    PendingWhileLost(u64),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -53,6 +55,8 @@ struct RecoveryHooks {
     stream_tokens_notice: Option<mpsc::Sender<(usize, u64)>>,
     exported_services: Vec<ExportedSurfaceService>,
     exported_service_notice: Option<mpsc::Sender<usize>>,
+    gpu_progress_notice: Option<mpsc::Sender<Outlet<()>>>,
+    losing_on_gpu_progress: BTreeSet<usize>,
 }
 
 #[derive(Default)]
@@ -151,6 +155,19 @@ impl TestBackend {
         self
     }
 
+    pub(crate) fn noticing_gpu_progress(mut self, notice: mpsc::Sender<Outlet<()>>) -> Self {
+        self.recovery_mut().gpu_progress_notice = Some(notice);
+        self
+    }
+
+    pub(crate) fn losing_on_gpu_progress(
+        mut self,
+        devices: impl IntoIterator<Item = usize>,
+    ) -> Self {
+        self.recovery_mut().losing_on_gpu_progress = devices.into_iter().collect();
+        self
+    }
+
     pub(crate) fn failing_scene_draws(mut self, sequences: impl IntoIterator<Item = u64>) -> Self {
         self.recovery_mut().failing_scene_draws = sequences.into_iter().collect();
         self
@@ -216,6 +233,12 @@ impl<C: SurfaceControl> RendererBackend<C> for TestBackend {
         }
         let painter = setup.painter(&registered)?;
         notify(self.cache_store_notice.as_ref(), setup.cache_store.clone());
+        if let Some(progress) = setup.gpu_progress.clone() {
+            notify(
+                recovery.and_then(|hooks| hooks.gpu_progress_notice.as_ref()),
+                progress,
+            );
+        }
         let fail_attach = recovery.map_or_else(BTreeSet::new, |hooks| {
             hooks
                 .failing_attaches
@@ -238,6 +261,8 @@ impl<C: SurfaceControl> RendererBackend<C> for TestBackend {
             appearances: BTreeMap::new(),
             drawn: BTreeMap::new(),
             device_loss: self.device_losses.get(device).copied(),
+            lose_on_gpu_progress: recovery
+                .is_some_and(|hooks| hooks.losing_on_gpu_progress.contains(&device)),
             device_lost: false,
             fail_draw: self.fail_draw,
             fail_scene_draws: recovery
@@ -295,6 +320,7 @@ pub(crate) struct TestRenderer<C> {
     appearances: BTreeMap<SurfaceId, Reattach<(), ()>>,
     drawn: BTreeMap<SurfaceId, ScaledViewport>,
     device_loss: Option<DeviceLoss>,
+    lose_on_gpu_progress: bool,
     device_lost: bool,
     fail_draw: bool,
     fail_scene_draws: BTreeSet<u64>,
@@ -410,6 +436,13 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
         control
     }
 
+    fn retire_completed(&mut self) -> Vec<SurfaceId> {
+        if self.lose_on_gpu_progress {
+            self.device_lost = true;
+        }
+        Vec::new()
+    }
+
     fn control_mut(&mut self, surface: SurfaceId) -> Option<&mut C> {
         self.controls.attached_control(surface).ok()
     }
@@ -477,6 +510,10 @@ impl<C: SurfaceControl> SurfaceRenderer<C, (), ()> for TestRenderer<C> {
             return Err(TestRendererError::SceneRejected);
         }
         let drawing = self.finished_frames + 1;
+        if self.device_loss == Some(DeviceLoss::PendingWhileLost(drawing)) {
+            self.device_lost = true;
+            return Ok(Drawn::unmeasured(FrameOutcome::Pending));
+        }
         self.device_lost |= self.device_loss == Some(DeviceLoss::WhileDrawing(drawing));
         self.require_device()?;
         self.drawn.extend([(surface, frame.scaled_viewport)]);

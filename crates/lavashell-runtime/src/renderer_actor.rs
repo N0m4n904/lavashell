@@ -265,6 +265,9 @@ impl<C: SurfaceControl, B: RendererBackend<C>> Actor for RendererActor<C, B> {
             }
             RendererInput::GpuProgress => {
                 outputs.extend(self.gpu.retire_completed());
+                if self.gpu.device_lost() {
+                    outputs.extend(self.gpu.replace_lost(&self.backend, &self.setup));
+                }
             }
             RendererInput::Outline { surface, outline } => {
                 (self.gpu.set_outline(surface, outline)).map_err(RendererError::Outline)?;
@@ -472,6 +475,14 @@ impl<C: SurfaceControl, B: RendererBackend<C>> RendererActor<C, B> {
             Gpu::Restoring(_) | Gpu::Draining(_) => Ok(Drawn::unmeasured(FrameOutcome::Pending)),
         };
         let drawn = match drawn {
+            Ok(drawn) if drawn.outcome == FrameOutcome::Pending && self.gpu.device_lost() => {
+                outputs.extend(self.gpu.replace_lost(&self.backend, &self.setup));
+                let outcome = match self.gpu {
+                    Gpu::Ready(_) => FrameOutcome::Stale,
+                    Gpu::Restoring(_) | Gpu::Draining(_) => FrameOutcome::Pending,
+                };
+                Drawn::unmeasured(outcome)
+            }
             Ok(drawn) => {
                 if drawn.outcome != FrameOutcome::RejectedScene {
                     self.rejected_surfaces

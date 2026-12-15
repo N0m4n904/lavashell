@@ -7,8 +7,8 @@ use lavashell_core::prelude::OutputProfile;
 use lavashell_core::scene::tree::SceneSnapshot;
 use lavashell_core::surface::{SurfaceId, SurfaceState};
 use lavashell_draw::{
-    CanvasBackend, CompletedFrame, DrawError, ExecutionPlan, OutputColorSpace, PathData,
-    PixelExtent, PixelRange, SurfaceBackend, SurfaceHistory, UntimedPasses, WorkingImage,
+    CanvasBackend, CompletedFrame, DrawError, ExecutionPlan, FrameSlotReadiness, OutputColorSpace,
+    PathData, PixelExtent, PixelRange, SurfaceBackend, SurfaceHistory, UntimedPasses, WorkingImage,
     WorkingPixel, register_backend, select_backend,
 };
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
@@ -249,13 +249,22 @@ impl CanvasBackend<QueuedTarget<'_>> for CapturingDrawBackend {
     }
 }
 
-impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR> for CapturingDrawBackend {
+impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR, DeviceQueue> for CapturingDrawBackend {
     fn surface_encoding(&self, format: vk::SurfaceFormatKHR) -> Option<OutputColorSpace> {
         self.presenting.surface_encoding(format)
     }
 
     fn surface_history(&self, surface: &SurfaceKey) -> SurfaceHistory {
         self.presenting.surface_history(surface)
+    }
+
+    fn frame_slot_readiness(
+        &self,
+        surface: SurfaceKey,
+        depth: usize,
+        queue: &mut DeviceQueue,
+    ) -> Result<FrameSlotReadiness, DrawError> {
+        self.presenting.frame_slot_readiness(surface, depth, queue)
     }
 }
 

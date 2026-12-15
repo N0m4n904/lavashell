@@ -49,18 +49,19 @@ impl EmbeddedVulkanRenderer {
         image_count: NonZeroUsize,
         plan: &ExecutionPlan,
     ) -> Result<CompletedFrame, Error> {
-        queue.poll_retired();
+        queue.require_live().map_err(Error::DeviceLost)?;
         let key = self.surface_of(&image);
-        let slot_readiness = match self
-            .backend
-            .frame_slot_readiness(key.clone(), image_count.get())
-        {
-            Ok(readiness) => readiness,
-            Err(error) => {
-                queue.poll_retired();
-                return Err(Error::DrawEmbedded(error));
-            }
-        };
+        let slot_readiness =
+            match self
+                .backend
+                .frame_slot_readiness(key.clone(), image_count.get(), queue)
+            {
+                Ok(readiness) => readiness,
+                Err(error) => {
+                    queue.poll_retired();
+                    return Err(Error::DrawEmbedded(error));
+                }
+            };
         if slot_readiness == FrameSlotReadiness::Busy {
             queue.wait_until_idle().map_err(Error::WaitFrame)?;
         }

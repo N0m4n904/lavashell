@@ -20,7 +20,7 @@ pub(crate) struct RenderSurface {
     output: SurfaceOutput,
 }
 
-impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR> for VulkanDrawBackend {
+impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR, DeviceQueue> for VulkanDrawBackend {
     fn surface_encoding(&self, format: vk::SurfaceFormatKHR) -> Option<OutputColorSpace> {
         surface_encoding(format)
     }
@@ -33,22 +33,23 @@ impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR> for VulkanDrawBacken
             Some(_) | None => SurfaceHistory::Empty,
         }
     }
-}
-
-impl CanvasBackend<QueuedTarget<'_>> for VulkanDrawBackend {
-    fn pass_timing(&self) -> Result<(), UntimedPasses> {
-        self.resources.pass_timing()
-    }
 
     fn frame_slot_readiness(
         &self,
         surface: SurfaceKey,
         depth: usize,
+        queue: &mut DeviceQueue,
     ) -> Result<FrameSlotReadiness, DrawError> {
         match self.renders.get(&surface) {
-            Some(rendered) => Ok(rendered.state.slots.can_accept_frame(depth)?),
+            Some(rendered) => Ok(rendered.state.slots.can_accept_frame(queue, depth)?),
             None => Ok(FrameSlotReadiness::Ready),
         }
+    }
+}
+
+impl CanvasBackend<QueuedTarget<'_>> for VulkanDrawBackend {
+    fn pass_timing(&self) -> Result<(), UntimedPasses> {
+        self.resources.pass_timing()
     }
 
     fn execute_plan(

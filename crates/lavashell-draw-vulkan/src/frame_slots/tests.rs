@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{FrameSlots, SetCounts, SlotAvailability};
-use crate::error::VulkanDrawError;
+use crate::error::{BackendStep, VulkanDrawError};
 use crate::pipelines::SetLayouts;
 use crate::steps::{DrawRun, ImageTexture, Shading};
 use crate::test_device::{DeviceTestFailure, open_test_device_and_queue};
@@ -262,4 +262,26 @@ fn every_run_over_a_layer_reserves_a_set_of_its_own_even_beside_identical_runs()
     let copied_view_below = 1;
     assert_eq!(counts.textures, over_a_layer);
     assert_eq!(counts.single_image, copied_view_below);
+}
+
+#[test]
+fn can_accept_frame_propagates_device_loss_from_queue() -> Result<(), DeviceTestFailure> {
+    const DEPTH: usize = 1;
+    let (device, mut queue) = open_test_device_and_queue()?;
+    let sets = SetLayouts::new(&device)?;
+    let mut slots = FrameSlots::default();
+    let SlotAvailability::Ready(commands, slot) = slots.take(&device, &sets, DEPTH)? else {
+        return Err(DeviceTestFailure::Missing("available frame slot"));
+    };
+    let submitted = commands.record()?.finish()?.submit(&mut queue)?;
+    slots.submitted(submitted, slot);
+    queue.observe_error(&lavashell_vulkan::Error::DeviceLost);
+    assert!(matches!(
+        slots.can_accept_frame(&mut queue, DEPTH),
+        Err(VulkanDrawError::Vulkan {
+            step: BackendStep::WaitForFrame,
+            source,
+        }) if source.is_device_lost()
+    ));
+    Ok(())
 }

@@ -389,13 +389,14 @@ impl FrameSlot {
 impl FrameSlots {
     pub(crate) fn can_accept_frame(
         &self,
+        queue: &mut DeviceQueue,
         depth: usize,
     ) -> Result<FrameSlotReadiness, VulkanDrawError> {
         if self.has_available_slot(depth) {
             return Ok(FrameSlotReadiness::Ready);
         }
         match self.in_flight.front() {
-            Some((oldest, ..)) => match waited(oldest.poll_status())? {
+            Some((oldest, ..)) => match waited(oldest.status(queue))? {
                 Status::Complete => Ok(FrameSlotReadiness::Ready),
                 Status::Pending => Ok(FrameSlotReadiness::Busy),
             },

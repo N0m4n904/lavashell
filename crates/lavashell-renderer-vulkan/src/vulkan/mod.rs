@@ -268,7 +268,7 @@ impl VulkanRenderer {
             tracked_frame: present.tracked_frame,
         };
         let queue = self.queue_mut()?;
-        queue.poll_retired();
+        queue.require_live().map_err(Error::DeviceLost)?;
         target.draw(queue, backend, present.size, schedule, draw, before_present)
     }
 

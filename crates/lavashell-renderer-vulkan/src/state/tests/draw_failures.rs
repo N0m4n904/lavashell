@@ -212,8 +212,12 @@ impl CanvasBackend<lavashell_vulkan::QueuedTarget<'_>> for RejectingFirstDrawBac
     }
 }
 
-impl lavashell_draw::SurfaceBackend<lavashell_vulkan::QueuedTarget<'_>, ash::vk::SurfaceFormatKHR>
-    for RejectingFirstDrawBackend
+impl
+    lavashell_draw::SurfaceBackend<
+        lavashell_vulkan::QueuedTarget<'_>,
+        ash::vk::SurfaceFormatKHR,
+        lavashell_vulkan::DeviceQueue,
+    > for RejectingFirstDrawBackend
 {
     fn surface_encoding(&self, format: ash::vk::SurfaceFormatKHR) -> Option<OutputColorSpace> {
         self.inner.surface_encoding(format)
@@ -224,6 +228,15 @@ impl lavashell_draw::SurfaceBackend<lavashell_vulkan::QueuedTarget<'_>, ash::vk:
         surface: &lavashell_ids::SurfaceKey,
     ) -> lavashell_draw::SurfaceHistory {
         self.inner.surface_history(surface)
+    }
+
+    fn frame_slot_readiness(
+        &self,
+        surface: lavashell_ids::SurfaceKey,
+        depth: usize,
+        queue: &mut lavashell_vulkan::DeviceQueue,
+    ) -> Result<lavashell_draw::FrameSlotReadiness, lavashell_draw::DrawError> {
+        self.inner.frame_slot_readiness(surface, depth, queue)
     }
 }
 

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::fence_waiter::WaiterEvent;
 use super::retirement::{RetirementWork, Retiring};
 use super::{GpuProgress, PendingSemaphore, WatchedStatus};
 use crate::sync::Fence;
 use crate::tests::{TestError, ValidatedDevice, device_with, validated_instance};
-use crate::{Device, DeviceQueue, DeviceRequest, Features, Semaphore};
+use crate::{Device, DeviceQueue, DeviceRequest, Error, Features, Semaphore};
 use ash::vk;
-use lavashell_actor::Outlet;
+use lavashell_actor::{Outlet, drain_queue};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc};
 use std::time::Instant;
@@ -273,5 +274,35 @@ fn watch_unwatched_pending_wakes_progress_on_idle_queue() -> Result<(), TestErro
     drop(device);
     queue.retire_device();
     drop(errors);
+    Ok(())
+}
+
+#[test]
+fn require_live_observes_waiter_device_loss_and_returns_device_lost() -> Result<(), TestError> {
+    let mut validated = open_device()?;
+    assert!(validated.queue.require_live().is_ok());
+    let (events_tx, events_rx) = drain_queue();
+    if let Some(previous) = validated.queue.waiter_events.replace(events_rx) {
+        previous.close_and_clear(());
+    }
+    assert!(events_tx.send(WaiterEvent::Lost).is_ok());
+    assert!(matches!(
+        validated.queue.require_live(),
+        Err(error) if matches!(error, Error::DeviceLost) && error.is_device_lost()
+    ));
+    assert!(validated.queue.is_lost());
+    Ok(())
+}
+
+#[test]
+fn require_live_observes_retirement_device_loss_and_returns_device_lost() -> Result<(), TestError> {
+    let mut validated = open_device()?;
+    assert!(validated.queue.require_live().is_ok());
+    validated.device.retire(RetirementWork::DeviceLost);
+    assert!(matches!(
+        validated.queue.require_live(),
+        Err(error) if matches!(error, Error::DeviceLost) && error.is_device_lost()
+    ));
+    assert!(validated.queue.is_lost());
     Ok(())
 }

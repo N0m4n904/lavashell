@@ -19,6 +19,8 @@ pub enum Error {
     NoDevice,
     #[error("cannot create the Vulkan device")]
     Device(#[source] lavashell_vulkan::Error),
+    #[error("cannot draw a frame")]
+    DeviceLost(#[source] lavashell_vulkan::Error),
     #[error("cannot submit a signal that GPU work has completed")]
     SubmitCompletion(#[source] lavashell_vulkan::Error),
     #[error("cannot read whether GPU work has completed")]
@@ -122,6 +124,7 @@ impl NamesNextStep for Error {
             | Self::PhysicalDevices(error)
             | Self::PhysicalDevice(error)
             | Self::Device(error)
+            | Self::DeviceLost(error)
             | Self::SubmitCompletion(error)
             | Self::CompletionStatus(error)
             | Self::ForeignExtensions(error)

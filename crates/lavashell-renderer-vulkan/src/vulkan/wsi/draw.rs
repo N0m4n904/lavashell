@@ -15,7 +15,7 @@ use std::num::NonZeroU32;
 use std::sync::Arc;
 
 pub type PresentingBackend =
-    dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR>;
+    dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR, DeviceQueue>;
 
 #[derive(Clone, Copy)]
 pub(in crate::vulkan) struct PresentSchedule {
@@ -95,28 +95,26 @@ impl SurfaceTarget {
             presentation_time,
             tracked_frame,
         } = schedule;
-        let slot_readiness = match backend.frame_slot_readiness(chain.key.clone(), chain.depth) {
-            Ok(readiness) => readiness,
-            Err(error) => {
-                queue.poll_retired();
-                return Err(Error::DrawFrame(error));
-            }
-        };
+        let slot_readiness =
+            match backend.frame_slot_readiness(chain.key.clone(), chain.depth, queue) {
+                Ok(readiness) => readiness,
+                Err(error) => {
+                    queue.poll_retired();
+                    return Err(Error::DrawFrame(error));
+                }
+            };
         if chain.frame_slot(queue)? == FrameSlot::Busy || slot_readiness == FrameSlotReadiness::Busy
         {
-            self.collect_feedback(chain, queue);
-            return Ok(DrawnFrame::Skipped(SkippedFrame::ImageNotReady));
+            return self.skip_frame(chain, queue, SkippedFrame::ImageNotReady);
         }
         let acquired = match chain.swapchain.acquire(queue).map_err(Error::Acquire)? {
             Acquisition::Image(acquired) => acquired,
             Acquisition::NotReady => {
-                self.collect_feedback(chain, queue);
-                return Ok(DrawnFrame::Skipped(SkippedFrame::ImageNotReady));
+                return self.skip_frame(chain, queue, SkippedFrame::ImageNotReady);
             }
             Acquisition::OutOfDate => {
-                self.collect_feedback(chain, queue);
                 self.stale = true;
-                return Ok(DrawnFrame::Skipped(SkippedFrame::ChainOutOfDate));
+                return self.skip_frame(chain, queue, SkippedFrame::ChainOutOfDate);
             }
         };
         let acquired_fit = acquired.fit();
@@ -127,8 +125,7 @@ impl SurfaceTarget {
             Ok(painted) => painted,
             Err(DrawError::TargetBusy) => {
                 drop(target);
-                self.collect_feedback(chain, queue);
-                return Ok(DrawnFrame::Skipped(SkippedFrame::ImageNotReady));
+                return self.skip_frame(chain, queue, SkippedFrame::ImageNotReady);
             }
             Err(error) => return Err(Error::DrawFrame(error)),
         };
@@ -167,7 +164,9 @@ impl SurfaceTarget {
         acquired_fit: Fit,
         tracked: Option<(NonZeroU32, FrameTime)>,
     ) -> Result<FrameOutcome, Error> {
-        let (presented, completion) = presented.map_err(Error::Present)?;
+        let (presented, completion) = presented
+            .inspect_err(|error| queue.observe_error(error))
+            .map_err(Error::Present)?;
         chain.frames.push_back(completion);
         let outcome = match presented {
             Presented::Shown(fit) => {
@@ -189,6 +188,18 @@ impl SurfaceTarget {
         };
         self.collect_feedback(chain, queue);
         Ok(outcome)
+    }
+
+    fn skip_frame<T>(
+        &mut self,
+        chain: &mut Chain,
+        queue: &mut DeviceQueue,
+        skipped: SkippedFrame,
+    ) -> Result<DrawnFrame<T>, Error> {
+        queue.require_live().map_err(Error::DeviceLost)?;
+        self.collect_feedback(chain, queue);
+        queue.require_live().map_err(Error::DeviceLost)?;
+        Ok(DrawnFrame::Skipped(skipped))
     }
 
     fn collect_feedback(&mut self, chain: &mut Chain, queue: &mut DeviceQueue) {

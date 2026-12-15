@@ -9,9 +9,9 @@ use lavashell_draw::{DrawError, ProgramLayer, SurfaceBackend, register_backend};
 use lavashell_enum_values::FlagSet;
 use lavashell_store::{ContenderRank, ProbeOutcome, Store};
 use lavashell_vulkan::{
-    Device, DeviceFeature, DeviceFeatureRequests, OfferedDevice, OfferedDrawnPipelines,
-    OfferedPipelineCache, OfferedShaderCalibration, PipelineCache, QueuedTarget,
-    RequestableFeature,
+    Device, DeviceFeature, DeviceFeatureRequests, DeviceQueue, OfferedDevice,
+    OfferedDrawnPipelines, OfferedPipelineCache, OfferedShaderCalibration, PipelineCache,
+    QueuedTarget, RequestableFeature,
 };
 use std::sync::Arc;
 
@@ -32,7 +32,8 @@ pub fn register(store: &mut Store) {
     );
 }
 
-type PresentingBackend = dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR>;
+type PresentingBackend =
+    dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR, DeviceQueue>;
 
 fn backend_for(
     registered: &Store,
