@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::input::{pointer_enters, primary_button};
+use super::intake::{LoopViews, changing_view, hold_scene_intake};
 use super::*;
 use crate::frame_report::FrameReport;
 use crate::renderer_actor::{Rendered, RendererInput};
-use crate::scheduler::{FrameKind, ViewState};
+use crate::scheduler::{FrameKind, FrameSequence, ViewState};
 use crate::test_error::negative_cpu_time;
 use crate::test_host::attachment;
 use lavashell_actor::SteppedClock;
@@ -838,5 +839,175 @@ fn a_scrolling_action_triggers_an_immediate_reframe() -> TestResult {
     assert_eq!(scroll.offset(), 400.dp());
     assert_eq!(window_view(&views)?.stats().paints, paints_before + 2);
     assert_eq!(wanted_view_state(&views)?, ViewState::Unchanged);
+    Ok(())
+}
+
+fn start_built_window(number: &State<u32>) -> Result<(LoopViews, SurfaceId), TestError> {
+    let mut views = LoopViews::start(runtime_setup(vec![window_showing(number)]))?;
+    let surface = window_surface()?;
+    let created = views.requests.take_arrived()?;
+    assert!(created.iter().any(|request| matches!(
+        request,
+        PlatformRequest::Surface(SurfaceRequest::Create {
+            surface: created_surface,
+            ..
+        }) if *created_surface == surface
+    )));
+    let renderer = views
+        .actor
+        .actors
+        .renderer()
+        .ok_or(TestError::Missing("the test renderer"))?;
+    renderer.send(RendererInput::Surface(attachment(surface, NoControl)))?;
+    views
+        .actor
+        .handle(ViewInput::Platform(configured(Size::new(
+            100.dp(),
+            100.dp(),
+        ))?))?;
+    views.actor.turn()?;
+    views.event_loop.run_until_idle();
+    let initial = views.inputs.take_arrived()?;
+    views.actor.handle_batch(initial)?;
+
+    views.frame(surface, FrameKind::Compose, 1)?;
+    views.event_loop.run_until_idle();
+    let built = views.inputs.take_arrived()?;
+    views.actor.handle_batch(built)?;
+    views.event_loop.run_until_idle();
+    let settled = views.inputs.take_arrived()?;
+    views.actor.handle_batch(settled)?;
+    Ok((views, surface))
+}
+
+fn has_rendered(arrived: &[ViewInput], surface: SurfaceId, sequence: u64) -> bool {
+    arrived.iter().any(|input| {
+        matches!(
+            input,
+            ViewInput::Renderer(RendererOutput::Rendered(done))
+                if done.surface == surface && done.time.sequence == sequence
+        )
+    })
+}
+
+fn has_built(arrived: &[ViewInput], surface: SurfaceId, sequence: u64) -> bool {
+    arrived.iter().any(|input| {
+        matches!(
+            input,
+            ViewInput::Builder(BuilderReport::Built {
+                surface: built_surface,
+                sequence: Some(built_sequence),
+                ..
+            }) if *built_surface == surface && *built_sequence == FrameSequence(sequence)
+        )
+    })
+}
+
+#[test]
+fn a_render_and_pipelined_compose_in_the_same_batch_both_run() -> TestResult {
+    let number = State::new(0_u32);
+    let (mut views, surface) = start_built_window(&number)?;
+    let compositions_before = views.root_compositions(surface)?;
+
+    number.set(1);
+    views.actor.handle_batch(vec![
+        ViewInput::Scheduler(SchedulerOutput::Frame {
+            surface,
+            kind: FrameKind::Render,
+            time: frame_at(1, 0),
+        }),
+        ViewInput::Scheduler(SchedulerOutput::Frame {
+            surface,
+            kind: FrameKind::Compose,
+            time: frame_at(2, 16),
+        }),
+    ])?;
+    views.actor.turn()?;
+    views.event_loop.run_until_idle();
+    let arrived = views.inputs.take_arrived()?;
+
+    assert!(has_rendered(&arrived, surface, 1));
+    assert!(has_built(&arrived, surface, 2));
+    assert_eq!(views.root_compositions(surface)?, compositions_before + 1);
+    Ok(())
+}
+
+#[test]
+fn a_later_compose_in_the_same_batch_supersedes_an_earlier_compose_without_dropping_render()
+-> TestResult {
+    let number = State::new(0_u32);
+    let (mut views, surface) = start_built_window(&number)?;
+    let compositions_before = views.root_compositions(surface)?;
+
+    number.set(1);
+    views.actor.handle_batch(vec![
+        ViewInput::Scheduler(SchedulerOutput::Frame {
+            surface,
+            kind: FrameKind::Compose,
+            time: frame_at(2, 16),
+        }),
+        ViewInput::Scheduler(SchedulerOutput::Frame {
+            surface,
+            kind: FrameKind::Render,
+            time: frame_at(1, 0),
+        }),
+        ViewInput::Scheduler(SchedulerOutput::Frame {
+            surface,
+            kind: FrameKind::Compose,
+            time: frame_at(3, 32),
+        }),
+    ])?;
+    views.actor.turn()?;
+    views.event_loop.run_until_idle();
+    let arrived = views.inputs.take_arrived()?;
+
+    assert!(has_rendered(&arrived, surface, 1));
+    assert!(!has_built(&arrived, surface, 2));
+    assert!(has_built(&arrived, surface, 3));
+    assert_eq!(views.root_compositions(surface)?, compositions_before + 1);
+    Ok(())
+}
+
+#[test]
+fn a_render_while_scene_intake_is_held_runs_without_clobbering_a_deferred_compose() -> TestResult {
+    let counter = State::new(0);
+    let setup = runtime_setup(vec![SurfaceSetup::Window(
+        Window::new("window", "test.app"),
+        Box::new(changing_view(&counter)),
+    )]);
+    let mut views = LoopViews::start(setup)?;
+    let surface = window_surface()?;
+    let renderer = views
+        .actor
+        .actors
+        .renderer()
+        .ok_or(TestError::Missing("the test renderer"))?;
+    renderer.send(RendererInput::Surface(attachment(surface, NoControl)))?;
+    hold_scene_intake(&mut views, surface, &counter)?;
+    let before = views.root_compositions(surface)?;
+
+    counter.update(|value| *value += 1);
+    views.frame(surface, FrameKind::Compose, 100)?;
+    assert_eq!(views.root_compositions(surface)?, before);
+
+    views.frame(surface, FrameKind::Render, 1)?;
+    assert_eq!(views.root_compositions(surface)?, before);
+
+    views.event_loop.run_until_idle();
+    let arrived = views.inputs.take_arrived()?;
+    assert!(has_rendered(&arrived, surface, 1));
+    assert!(
+        arrived
+            .iter()
+            .any(|input| matches!(input, ViewInput::SceneIntakeOpened))
+    );
+    views.actor.handle_batch(arrived)?;
+    assert!(!views.actor.actors.scene.intake_held());
+    views.actor.turn()?;
+    assert_eq!(views.root_compositions(surface)?, before + 1);
+
+    views.event_loop.run_until_idle();
+    let resumed = views.inputs.take_arrived()?;
+    assert!(has_built(&resumed, surface, 100));
     Ok(())
 }

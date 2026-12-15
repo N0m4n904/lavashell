@@ -8,9 +8,30 @@ use std::mem;
 use std::sync::Arc;
 use std::time::Duration;
 
+#[derive(Clone, Copy)]
+pub(super) enum PrepareKind {
+    Compose,
+    Slots,
+}
+
+impl PrepareKind {
+    pub(super) const fn frame_kind(self) -> FrameKind {
+        match self {
+            Self::Compose => FrameKind::Compose,
+            Self::Slots => FrameKind::Slots,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct StartedSurfaceFrames {
+    pub(super) render: Option<FrameTime>,
+    pub(super) prepare: Option<(PrepareKind, FrameTime)>,
+}
+
 #[derive(Default)]
 pub(super) struct FramePacing {
-    started_frames: BTreeMap<SurfaceId, (FrameKind, FrameTime)>,
+    started_frames: BTreeMap<SurfaceId, StartedSurfaceFrames>,
     state_commits: BTreeMap<SurfaceId, Arc<BuiltSurface>>,
     scene_deadline: Option<Duration>,
     scheduler_wake: Option<Duration>,
@@ -19,7 +40,12 @@ pub(super) struct FramePacing {
 
 impl FramePacing {
     pub(super) fn start_frame(&mut self, surface: SurfaceId, kind: FrameKind, time: FrameTime) {
-        let _older_frame_is_superseded = self.started_frames.insert(surface, (kind, time));
+        let entry = self.started_frames.entry(surface).or_default();
+        match kind {
+            FrameKind::Render => entry.render = Some(time),
+            FrameKind::Compose => entry.prepare = Some((PrepareKind::Compose, time)),
+            FrameKind::Slots => entry.prepare = Some((PrepareKind::Slots, time)),
+        }
     }
 
     pub(super) fn commit_state(&mut self, surface: SurfaceId, built: Arc<BuiltSurface>) {
@@ -34,7 +60,7 @@ impl FramePacing {
         self.scheduler_wake = wake;
     }
 
-    pub(super) fn take_started_frames(&mut self) -> BTreeMap<SurfaceId, (FrameKind, FrameTime)> {
+    pub(super) fn take_started_frames(&mut self) -> BTreeMap<SurfaceId, StartedSurfaceFrames> {
         mem::take(&mut self.started_frames)
     }
 

@@ -3,11 +3,12 @@ mod compose;
 mod surface;
 
 use super::ViewActor;
+use super::pacing::{PrepareKind, StartedSurfaceFrames};
 use crate::frame_report::{FrameReport, Submission};
 use crate::panels::PanelFrames;
 use crate::renderer_actor::{Rendered, RendererInput};
 use crate::scene_pipeline::FrameStatus;
-use crate::scheduler::{FrameKind, FrameSequence, SchedulerInput};
+use crate::scheduler::{FrameSequence, SchedulerInput};
 use crate::view_actions::ActionBatch;
 use crate::view_actor::{Stopped, ViewError};
 use compose::warn_whole_scene_next;
@@ -35,27 +36,32 @@ impl<P: RenderedPlatform> ViewActor<P> {
         let mut started = self.pacing.take_started_frames();
         let mut composed = false;
         for &id in &order {
-            let Some((kind, timing)) = started.remove(&id) else {
+            let Some(StartedSurfaceFrames { render, prepare }) = started.remove(&id) else {
                 continue;
             };
             if !self.surfaces.records().is_configured(id) {
                 continue;
             }
-            match kind {
-                FrameKind::Compose | FrameKind::Slots if self.actors.scene.intake_held() => {
-                    self.pacing.start_frame(id, kind, timing);
-                }
-                FrameKind::Compose => {
-                    if !composed {
-                        self.notify_frame(timing);
-                        composed = true;
+            if let Some(timing) = render {
+                self.render_surface(id, timing)?;
+            }
+            if let Some((kind, timing)) = prepare {
+                if self.actors.scene.intake_held() {
+                    self.pacing.start_frame(id, kind.frame_kind(), timing);
+                } else {
+                    match kind {
+                        PrepareKind::Compose => {
+                            if !composed {
+                                self.notify_frame(timing);
+                                composed = true;
+                            }
+                            self.compose_surface(id, timing, &mut actions)?;
+                        }
+                        PrepareKind::Slots => {
+                            self.update_surface_slots(id, timing, &mut actions, &mut composed)?;
+                        }
                     }
-                    self.compose_surface(id, timing, &mut actions)?;
                 }
-                FrameKind::Slots => {
-                    self.update_surface_slots(id, timing, &mut actions, &mut composed)?;
-                }
-                FrameKind::Render => self.render_surface(id, timing)?,
             }
         }
         self.action_queue.requeue(actions);

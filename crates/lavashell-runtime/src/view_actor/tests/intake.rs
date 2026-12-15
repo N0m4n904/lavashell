@@ -11,15 +11,15 @@ use lavashell_core::reactive::State;
 use lavashell_core::view::Transition;
 use lavashell_platform::SurfaceEvent;
 
-struct LoopViews {
-    event_loop: Rc<SteppedEventLoop>,
-    actor: ViewActor<StandIn>,
-    inputs: Receiver<ViewInput>,
-    requests: Receiver<PlatformRequest>,
+pub(super) struct LoopViews {
+    pub(super) event_loop: Rc<SteppedEventLoop>,
+    pub(super) actor: ViewActor<StandIn>,
+    pub(super) inputs: Receiver<ViewInput>,
+    pub(super) requests: Receiver<PlatformRequest>,
 }
 
 impl LoopViews {
-    fn start(setup: RuntimeSetup) -> Result<Self, TestError> {
+    pub(super) fn start(setup: RuntimeSetup) -> Result<Self, TestError> {
         let clock = SteppedClock::starting_at(Duration::ZERO);
         let event_loop = Rc::new(SteppedEventLoop::new(
             clock.clone(),
@@ -34,7 +34,9 @@ impl LoopViews {
             clock: Arc::new(clock),
             frame_work_hints: None,
         };
-        let home = ActorHome::EventLoop(Rc::clone(&event_loop) as Rc<dyn EventLoop>);
+        let loop_clone = Rc::clone(&event_loop);
+        let loop_handle: Rc<dyn EventLoop> = loop_clone;
+        let home = ActorHome::EventLoop(loop_handle);
         let actor = ViewActor::<StandIn>::start(
             setup,
             SystemFonts::default(),
@@ -56,7 +58,7 @@ impl LoopViews {
         })
     }
 
-    fn root_compositions(&self, surface: SurfaceId) -> Result<u64, TestError> {
+    pub(super) fn root_compositions(&self, surface: SurfaceId) -> Result<u64, TestError> {
         Ok(self
             .actor
             .surfaces
@@ -67,7 +69,7 @@ impl LoopViews {
             .root_compositions)
     }
 
-    fn frame(
+    pub(super) fn frame(
         &mut self,
         surface: SurfaceId,
         kind: FrameKind,
@@ -99,7 +101,7 @@ fn configured_window(surface: SurfaceId) -> PlatformEvent {
     )
 }
 
-fn changing_view(counter: &State<u32>) -> View {
+pub(super) fn changing_view(counter: &State<u32>) -> View {
     let counter = counter.clone();
     View::new(lavashell_test_fixtures::facts(), move |ui| {
         let count = counter.get();
@@ -114,7 +116,7 @@ fn changing_view(counter: &State<u32>) -> View {
     })
 }
 
-fn hold_scene_intake(
+pub(super) fn hold_scene_intake(
     views: &mut LoopViews,
     surface: SurfaceId,
     counter: &State<u32>,
