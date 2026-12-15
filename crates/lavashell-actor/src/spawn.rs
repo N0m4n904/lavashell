@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::thread_loop::ThreadLoop;
-use crate::{Actor, JoinError, Merge, Receiver, SpawnError, spawn_on};
+use crate::{Actor, JoinError, Merge, Receiver, SpawnError, Spawned, spawn_on};
 use std::cell::Cell;
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
@@ -45,44 +45,33 @@ where
     <A::Input as Merge>::Key: Send,
     F: FnOnce() -> Result<A, A::Error> + Send + 'static,
 {
-    spawn_with_priority(name, inbox, ThreadPriority::Inherited, start)
-}
-
-pub fn spawn_background<A, F>(
-    name: &str,
-    inbox: Receiver<A::Input>,
-    start: F,
-) -> Result<Handle<A>, SpawnError<A::Error>>
-where
-    A: Actor + 'static,
-    <A::Input as Merge>::Key: Send,
-    F: FnOnce() -> Result<A, A::Error> + Send + 'static,
-{
-    spawn_with_priority(name, inbox, ThreadPriority::Background, start)
-}
-
-fn spawn_with_priority<A, F>(
-    name: &str,
-    inbox: Receiver<A::Input>,
-    priority: ThreadPriority,
-    start: F,
-) -> Result<Handle<A>, SpawnError<A::Error>>
-where
-    A: Actor + 'static,
-    <A::Input as Merge>::Key: Send,
-    F: FnOnce() -> Result<A, A::Error> + Send + 'static,
-{
     let (reported, end) = mpsc::sync_channel(1);
     let (thread, ()) = spawn_reporting(
         name,
         inbox,
-        priority,
+        ThreadPriority::Inherited,
         move || start().map(|actor| (actor, ())),
         move |ended| {
             send_unless_abandoned(&reported, ended);
         },
     )?;
     Ok(Handle { thread, end })
+}
+
+pub fn spawn_background<A, F>(
+    name: &'static str,
+    inbox: Receiver<A::Input>,
+    start: F,
+) -> Result<Spawned<A>, SpawnError<A::Error>>
+where
+    A: Actor + 'static,
+    <A::Input as Merge>::Key: Send,
+    F: FnOnce() -> Result<A, A::Error> + Send + 'static,
+{
+    Spawned::spawn_with_priority(name, inbox, ThreadPriority::Background, move || {
+        start().map(|actor| (actor, ()))
+    })
+    .map(|(spawned, ())| spawned)
 }
 
 pub(crate) fn spawn_reporting<A, T, F>(

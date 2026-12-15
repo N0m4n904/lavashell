@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::pipelines::{PipelineKey, Pipelines};
 use lavashell_actor::{
-    Actor, Closed, Flow, Handle, Merge, MergeEffect, Receiver, Sender, mailbox, spawn_background,
+    Actor, Closed, Flow, JoinAttempt, Merge, MergeEffect, Receiver, Sender, Spawned, mailbox,
+    spawn_background,
 };
 use lavashell_draw::DrawError;
 use lavashell_error_chain::message_chain;
@@ -56,6 +57,13 @@ struct PipelineCompiler {
     already_built: HashSet<PipelineKey>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CompilerRun {
+    Active,
+    Draining,
+    Stopped,
+}
+
 pub(crate) struct AsyncCompiler {
     worker: Option<CompilerLink>,
     in_flight: HashMap<PipelineKey, CompilePriority>,
@@ -66,11 +74,8 @@ struct CompilerLink {
     replies: Receiver<CompileReply>,
     commands: Option<Sender<CompileCommand>>,
     wakes: Option<Sender<CompileWake>>,
-    thread: CompilerThread,
-}
-
-struct CompilerThread {
-    handle: Option<Handle<PipelineCompiler>>,
+    thread: Option<Spawned<PipelineCompiler>>,
+    run: CompilerRun,
 }
 
 impl Merge for CompileWake {
@@ -250,13 +255,47 @@ impl AsyncCompiler {
         self.in_flight.contains_key(&key)
     }
 
+    pub(crate) fn request_stop(&mut self) {
+        self.in_flight.clear();
+        if let Some(link) = &mut self.worker {
+            link.request_stop();
+        }
+    }
+
+    pub(crate) fn begin_shutdown(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.request_stop();
+        if let Some(link) = &mut self.worker {
+            link.wake_on_progress(wake);
+        }
+    }
+
+    pub(crate) fn poll_shutdown(self, pipelines: &mut Pipelines) -> Option<Self> {
+        match &self.worker {
+            None => None,
+            Some(_) => self.adopt_replies(pipelines),
+        }
+    }
+
     pub(crate) fn adopt_replies(mut self, pipelines: &mut Pipelines) -> Option<Self> {
         let Some(link) = &mut self.worker else {
             return Some(self);
         };
+        if link.run == CompilerRun::Stopped {
+            link.try_reap();
+            if link.is_reaped() {
+                self.worker = None;
+                return None;
+            }
+            return Some(self);
+        }
         let Ok(arrived) = link.replies.take_arrived() else {
-            self.stop_and_merge(pipelines);
-            return None;
+            link.finish_stopped();
+            self.in_flight.clear();
+            if link.is_reaped() {
+                self.worker = None;
+                return None;
+            }
+            return Some(self);
         };
         if arrived.is_empty() {
             return Some(self);
@@ -292,55 +331,19 @@ impl AsyncCompiler {
             pipelines.adopt(adopted);
         }
         if stopped_cache.is_some() {
-            self.stop_and_merge(pipelines);
-            return None;
+            link.finish_stopped();
+            self.in_flight.clear();
+            if link.is_reaped() {
+                self.worker = None;
+                return None;
+            }
         }
         Some(self)
     }
 
-    pub(crate) fn stop_and_merge(mut self, pipelines: &mut Pipelines) {
-        self.in_flight.clear();
-        let Some(link) = self.worker.take() else {
-            return;
-        };
-        let CompilerLink {
-            worker_cache,
-            replies,
-            commands,
-            wakes,
-            thread,
-        } = link;
-        drop(commands);
-        drop(wakes);
-        drop(thread);
-        if let Ok(arrived) = replies.take_arrived() {
-            let mut adopted = Vec::new();
-            let mut built_count = 0_u64;
-            let mut stopped_cache = None;
-            for reply in arrived {
-                match reply {
-                    CompileReply::Built(key, pipeline) => {
-                        adopted.push((key, pipeline));
-                        built_count = built_count.saturating_add(1);
-                    }
-                    CompileReply::Failed(_) => {}
-                    CompileReply::Stopped(cache) => {
-                        stopped_cache = Some(cache);
-                    }
-                }
-            }
-            if built_count > 0 {
-                let source = stopped_cache.as_deref().unwrap_or(&worker_cache);
-                merge_worker_cache(pipelines, source, built_count);
-            } else if let Some(cache) = stopped_cache.as_deref() {
-                merge_worker_cache(pipelines, cache, 0);
-            }
-            if !adopted.is_empty() {
-                pipelines.adopt(adopted);
-            }
-        }
-        drop(replies);
-        drop(worker_cache);
+    pub(crate) fn stop_and_merge(mut self, pipelines: &mut Pipelines) -> Option<Self> {
+        self.request_stop();
+        self.adopt_replies(pipelines)
     }
 
     pub(crate) fn request(self, pipelines: &mut Pipelines, keys: Vec<PipelineKey>) -> Option<Self> {
@@ -370,9 +373,12 @@ impl AsyncCompiler {
         }
         self.in_flight
             .retain(|pending, _| !cancelled.contains(pending));
-        let Some(link) = &self.worker else {
+        let Some(link) = &mut self.worker else {
             return Some(self);
         };
+        if link.run != CompilerRun::Active {
+            return Some(self);
+        }
         let delivered = link.commands.as_ref().is_some_and(|commands| {
             cancelled
                 .into_iter()
@@ -381,8 +387,7 @@ impl AsyncCompiler {
         if delivered {
             Some(self)
         } else {
-            self.stop_and_merge(pipelines);
-            None
+            self.stop_and_merge(pipelines)
         }
     }
 
@@ -392,6 +397,13 @@ impl AsyncCompiler {
         keys: Vec<PipelineKey>,
         priority: CompilePriority,
     ) -> Option<Self> {
+        if self
+            .worker
+            .as_ref()
+            .is_some_and(|link| link.run != CompilerRun::Active)
+        {
+            return Some(self);
+        }
         let mut queued = Vec::new();
         for key in keys {
             if pipelines.is_built(key) {
@@ -429,8 +441,7 @@ impl AsyncCompiler {
         if delivered {
             Some(self)
         } else {
-            self.stop_and_merge(pipelines);
-            None
+            self.stop_and_merge(pipelines)
         }
     }
 }
@@ -463,14 +474,13 @@ impl CompilerLink {
             ))
         });
         match started {
-            Ok(handle) => Some(Self {
+            Ok(thread) => Some(Self {
                 worker_cache,
                 replies,
                 commands: Some(commands),
                 wakes: Some(wakes),
-                thread: CompilerThread {
-                    handle: Some(handle),
-                },
+                thread: Some(thread),
+                run: CompilerRun::Active,
             }),
             Err(failure) => {
                 log::warn!(
@@ -480,6 +490,64 @@ impl CompilerLink {
                 );
                 None
             }
+        }
+    }
+
+    fn request_stop(&mut self) {
+        if self.run != CompilerRun::Active {
+            return;
+        }
+        if let Some(commands) = self.commands.take() {
+            drop(commands);
+            if let Some(wakes) = self.wakes.take() {
+                match wakes.deliver(CompileWake) {
+                    Ok(()) | Err(Closed) => {}
+                }
+            }
+        } else {
+            drop(self.wakes.take());
+        }
+        self.run = CompilerRun::Draining;
+    }
+
+    fn wake_on_progress(&self, wake: Arc<dyn Fn() + Send + Sync>) {
+        let on_reply = Arc::clone(&wake);
+        self.replies.on_arrival(move || on_reply());
+        if let Some(thread) = &self.thread {
+            thread.wake_when_joinable(move || wake());
+        } else {
+            wake();
+        }
+    }
+
+    const fn is_reaped(&self) -> bool {
+        matches!(self.run, CompilerRun::Stopped) && self.thread.is_none()
+    }
+
+    fn finish_stopped(&mut self) {
+        drop(self.commands.take());
+        drop(self.wakes.take());
+        self.run = CompilerRun::Stopped;
+        self.try_reap();
+    }
+
+    fn try_reap(&mut self) {
+        let Some(thread) = &mut self.thread else {
+            return;
+        };
+        match thread.try_join() {
+            JoinAttempt::Ended(Ok(())) | JoinAttempt::AlreadyJoined => {
+                drop(self.thread.take());
+            }
+            JoinAttempt::Ended(Err(failure)) => {
+                drop(self.thread.take());
+                log::warn!(
+                    "the draw backend builds specialized pipelines on its render thread, since \
+                     background pipeline compilation failed; the cause: {}",
+                    message_chain(&failure)
+                );
+            }
+            JoinAttempt::Running => {}
         }
     }
 }
@@ -493,20 +561,6 @@ fn merge_worker_cache(pipelines: &mut Pipelines, source: &WorkerPipelineCache, b
              cache; the cause: {}",
             message_chain(&failure)
         );
-    }
-}
-
-impl Drop for CompilerThread {
-    fn drop(&mut self) {
-        if let Some(handle) = self.handle.take()
-            && let Err(failure) = handle.join()
-        {
-            log::warn!(
-                "the draw backend builds specialized pipelines on its render thread, since \
-                 background pipeline compilation failed; the cause: {}",
-                message_chain(&failure)
-            );
-        }
     }
 }
 

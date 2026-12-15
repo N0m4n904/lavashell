@@ -13,7 +13,7 @@ use lavashell_vulkan::{
 use std::collections::VecDeque;
 use std::mem;
 use std::num::NonZeroUsize;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 mod draw;
@@ -115,6 +115,10 @@ impl SurfaceTarget {
 
     pub(super) fn belongs_to(&self, device: &Arc<Device>) -> bool {
         Arc::ptr_eq(&self.device, device)
+    }
+
+    pub(super) fn downgrade_surface(&self) -> Weak<lavashell_vulkan::Surface> {
+        Arc::downgrade(&self.surface)
     }
 
     #[must_use]
@@ -251,17 +255,13 @@ impl SurfaceTarget {
 }
 
 impl Chain {
-    fn frame_slot(
-        &mut self,
-        queue: &mut DeviceQueue,
-        backend_limit: Option<usize>,
-    ) -> Result<FrameSlot, Error> {
+    fn frame_slot(&mut self, queue: &mut DeviceQueue) -> Result<FrameSlot, Error> {
         while let Some(oldest) = self.frames.front()
             && oldest.status(queue).map_err(Error::WaitFrame)? == Status::Complete
         {
             drop(self.frames.pop_front());
         }
-        let limit = frame_slot_limit(self.depth, backend_limit);
+        let limit = self.depth.max(1);
         if self.frames.len() < limit {
             Ok(FrameSlot::Ready)
         } else {
@@ -305,10 +305,6 @@ impl Chain {
             .presentations
             .match_timings(&timings, self.refresh_cycle))
     }
-}
-
-fn frame_slot_limit(depth: usize, backend_limit: Option<usize>) -> usize {
-    backend_limit.map_or(depth, |max| depth.min(max)).max(1)
 }
 
 fn image_count(capabilities: &vk::SurfaceCapabilitiesKHR) -> u32 {
@@ -399,16 +395,6 @@ mod tests {
     #[test]
     fn a_swapchain_keeps_to_the_maximum_of_the_surface() {
         assert_eq!(image_count(&capabilities(3, 3)), 3);
-    }
-
-    #[test]
-    fn the_in_flight_limit_is_bounded_by_both_swapchain_depth_and_backend_slots() {
-        assert_eq!(frame_slot_limit(1, Some(2)), 1);
-        assert_eq!(frame_slot_limit(2, Some(2)), 2);
-        assert_eq!(frame_slot_limit(3, Some(2)), 2);
-        assert_eq!(frame_slot_limit(4, Some(2)), 2);
-        assert_eq!(frame_slot_limit(3, None), 3);
-        assert_eq!(frame_slot_limit(0, Some(2)), 1);
     }
 
     #[test]

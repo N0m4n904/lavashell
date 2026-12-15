@@ -80,6 +80,10 @@ pub(crate) enum TestError {
     Rejected(lavashell_renderer::StreamRejection),
     #[error("the test process has a logger that is not the recorder of the test")]
     Logger(#[source] &'static log::SetLoggerError),
+    #[error("the test cache writer could not start")]
+    SpawnCacheWriter(#[from] lavashell_actor::SpawnError<Infallible>),
+    #[error("the shutdown wake channel closed before shutdown finished")]
+    WakeClosed(#[from] std::sync::mpsc::RecvError),
 }
 
 impl<C, S> From<Box<AttachError<StateError, C, S>>> for TestError {

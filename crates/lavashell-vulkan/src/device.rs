@@ -4,11 +4,11 @@ use crate::device_queue::retirement::{
 };
 use crate::ownership::{KeepAlive, Ownership};
 use crate::{
-    BufferOffsetAlignment, DeviceFeature, DeviceQueue, Error, ExtensionSet, Features, HostInstance,
-    Instance, PhysicalDevice,
+    BufferOffsetAlignment, DeviceFeature, DeviceQueue, Error, ExtensionSet, Features, GpuProgress,
+    HostInstance, Instance, PhysicalDevice,
 };
 use ash::vk;
-use lavashell_actor::ConsistentCell;
+use lavashell_actor::{ConsistentCell, Outlet};
 use lavashell_enum_values::FlagSet;
 use std::any::Any;
 use std::ffi::CStr;
@@ -55,29 +55,42 @@ impl Device {
         physical: PhysicalDevice<'_>,
         request: &DeviceRequest,
     ) -> Result<(Arc<Self>, DeviceQueue), Error> {
-        Self::open(physical, request)
+        Self::open(physical, request, None)
     }
 
-    pub fn create_sibling(&self) -> Result<(Arc<Self>, DeviceQueue), Error> {
+    pub fn create_with_progress(
+        physical: PhysicalDevice<'_>,
+        request: &DeviceRequest,
+        progress: Option<Outlet<GpuProgress>>,
+    ) -> Result<(Arc<Self>, DeviceQueue), Error> {
+        Self::open(physical, request, progress)
+    }
+
+    pub fn create_sibling(
+        &self,
+        progress: Option<Outlet<GpuProgress>>,
+    ) -> Result<(Arc<Self>, DeviceQueue), Error> {
         let features = Features::new(self.features.iter().filter(|feature| match feature {
             DeviceFeature::SamplerYcbcrConversion
             | DeviceFeature::DualSourceBlending
             | DeviceFeature::RobustBufferAccess => true,
             DeviceFeature::SwapchainMaintenance => false,
         }));
-        Self::create(
+        Self::create_with_progress(
             self.physical_device(),
             &DeviceRequest {
                 queue_family: self.queue_family,
                 extensions: &[],
                 features,
             },
+            progress,
         )
     }
 
     fn open(
         physical: PhysicalDevice<'_>,
         request: &DeviceRequest,
+        progress: Option<Outlet<GpuProgress>>,
     ) -> Result<(Arc<Self>, DeviceQueue), Error> {
         let families = physical.queue_families().len();
         let family = usize::try_from(request.queue_family).ok();
@@ -143,7 +156,13 @@ impl Device {
             retirements,
             updates,
         });
-        let queue = DeviceQueue::new(Arc::clone(&device), raw_queue, retirements_rx, updates_rx);
+        let queue = DeviceQueue::new(
+            Arc::clone(&device),
+            raw_queue,
+            retirements_rx,
+            updates_rx,
+            progress,
+        );
         Ok((device, queue))
     }
 
@@ -177,7 +196,13 @@ impl Device {
             retirements,
             updates,
         });
-        let queue = DeviceQueue::new(Arc::clone(&device), host.queue, retirements_rx, updates_rx);
+        let queue = DeviceQueue::new(
+            Arc::clone(&device),
+            host.queue,
+            retirements_rx,
+            updates_rx,
+            None,
+        );
         (device, queue)
     }
 

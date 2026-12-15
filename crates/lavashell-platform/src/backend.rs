@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::{CacheStorage, ExportedSurfaceQueue, SurfaceControl, SurfaceRenderer};
+use crate::{CacheOutlets, CacheStorage, ExportedSurfaceQueue, SurfaceControl, SurfaceRenderer};
+use lavashell_actor::Outlet;
 use lavashell_renderer::text::TextConfiguration;
 use lavashell_renderer::{DamageMode, Fonts, FrameTiming, PacketCaching, Painter};
 use lavashell_store::Store;
@@ -41,7 +42,9 @@ pub struct RendererSetup {
     pub damage: DamageMode,
     pub packet_caching: PacketCaching,
     pub cache_store: Option<CacheStorage>,
+    pub cache_writers: CacheOutlets,
     pub exported_surfaces: Option<ExportedSurfaceQueue>,
+    pub gpu_progress: Option<Outlet<()>>,
 }
 
 impl RendererSetup {

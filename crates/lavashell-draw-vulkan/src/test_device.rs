@@ -49,6 +49,10 @@ pub(crate) enum DeviceTestFailure {
     ImageIdsUsedUp,
     #[error("the test finds no {0}")]
     Missing(&'static str),
+    #[error("the shutdown wake channel closed before shutdown finished")]
+    WakeClosed(#[from] std::sync::mpsc::RecvError),
+    #[error("the probe test channel closed unexpectedly")]
+    ChannelClosed(#[from] lavashell_actor::Closed),
 }
 
 pub(crate) fn open_test_device() -> Result<Arc<Device>, DeviceTestFailure> {

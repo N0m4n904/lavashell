@@ -3,8 +3,6 @@ use crate::actor_end::{ActorEnd, JoinAttempt};
 #[cfg(unix)]
 use crate::spawn::{ThreadPriority, spawn_reporting};
 use crate::{Actor, EventLoop, JoinError, Merge, Receiver, SpawnError, spawn_on};
-#[cfg(unix)]
-use std::panic;
 use std::rc::Rc;
 use std::sync::Arc;
 #[cfg(unix)]
@@ -52,30 +50,14 @@ impl ActorHome {
         <A::Input as Merge>::Key: Send,
         F: FnOnce() -> Result<(A, T), A::Error> + Send + 'static,
     {
-        let end = Arc::new(ActorEnd::new());
-        let reported = Arc::clone(&end);
         match self {
             #[cfg(unix)]
             Self::Threads => {
-                let (thread, output) = spawn_reporting(
-                    name,
-                    inbox,
-                    ThreadPriority::Inherited,
-                    start,
-                    move |ended| {
-                        reported.record(ended);
-                    },
-                )?;
-                Ok((
-                    Spawned {
-                        name,
-                        end,
-                        thread: Some(thread),
-                    },
-                    output,
-                ))
+                Spawned::spawn_with_priority(name, inbox, ThreadPriority::Inherited, start)
             }
             Self::EventLoop(event_loop) => {
+                let end = Arc::new(ActorEnd::new());
+                let reported = Arc::clone(&end);
                 let (actor, output) = start().map_err(SpawnError::Start)?;
                 spawn_on(event_loop.as_ref(), inbox, actor, move |ended| {
                     reported.record(ended.map_err(JoinError::Failed));
@@ -95,6 +77,34 @@ impl ActorHome {
 }
 
 impl<A: Actor> Spawned<A> {
+    #[cfg(unix)]
+    pub(crate) fn spawn_with_priority<T, F>(
+        name: &'static str,
+        inbox: Receiver<A::Input>,
+        priority: ThreadPriority,
+        start: F,
+    ) -> Result<(Self, T), SpawnError<A::Error>>
+    where
+        A: 'static,
+        T: Send + 'static,
+        <A::Input as Merge>::Key: Send,
+        F: FnOnce() -> Result<(A, T), A::Error> + Send + 'static,
+    {
+        let end = Arc::new(ActorEnd::new());
+        let reported = Arc::clone(&end);
+        let (thread, output) = spawn_reporting(name, inbox, priority, start, move |ended| {
+            reported.record(ended);
+        })?;
+        Ok((
+            Self {
+                name,
+                end,
+                thread: Some(thread),
+            },
+            output,
+        ))
+    }
+
     #[must_use]
     pub fn name(&self) -> &'static str {
         self.name
@@ -110,24 +120,20 @@ impl<A: Actor> Spawned<A> {
     }
 
     pub fn try_join(&mut self) -> JoinAttempt<Result<(), JoinError<A::Error>>> {
-        self.end.take()
+        let attempt = self.end.take();
+        #[cfg(unix)]
+        if !matches!(attempt, JoinAttempt::Running)
+            && let Some(thread) = self.thread.take()
+            && thread.join().is_err()
+        {
+            return JoinAttempt::Ended(Err(JoinError::Panicked));
+        }
+        attempt
     }
 
     #[cfg(unix)]
     pub fn wait_until_joinable(&self) {
         self.end.wait_until_ended();
-    }
-}
-
-#[cfg(unix)]
-impl<A: Actor> Drop for Spawned<A> {
-    fn drop(&mut self) {
-        if !self.end.has_ended() {
-            return;
-        }
-        if let Some(Err(panicked)) = self.thread.take().map(JoinHandle::join) {
-            panic::resume_unwind(panicked);
-        }
     }
 }
 

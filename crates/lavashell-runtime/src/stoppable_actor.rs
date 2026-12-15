@@ -1,8 +1,33 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::failures::log_failure_to_stop;
-use lavashell_actor::JoinAttempt;
+use lavashell_actor::{JoinAttempt, JoinError};
+use lavashell_platform::CacheWriter;
+use std::convert::Infallible;
 use std::error::Error;
 use std::sync::Arc;
+
+pub(crate) struct StartedCacheWriter(pub(crate) CacheWriter);
+
+impl StoppableActor for StartedCacheWriter {
+    type Error = JoinError<Infallible>;
+
+    fn request_stop(&mut self) {
+        self.0.request_stop();
+    }
+
+    fn try_join(&mut self) -> JoinAttempt<Result<(), Self::Error>> {
+        self.0.try_join()
+    }
+
+    fn wake_when_joinable(&self, wake: impl Fn() + Clone + Send + 'static) {
+        self.0.wake_when_joinable(wake);
+    }
+
+    #[cfg(unix)]
+    fn wait_until_joinable(&self) {
+        self.0.wait_until_joinable();
+    }
+}
 
 pub(crate) trait StoppableActor {
     type Error: Error;

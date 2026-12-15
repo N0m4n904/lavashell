@@ -2,17 +2,23 @@
 use super::CalibrationState;
 use crate::pipelines::Pipelines;
 use crate::shader_calibration::{ProbeReply, ProbeRequest, ProbeWorker};
-use lavashell_actor::{Handle, Receiver, Sender, mailbox, spawn_background};
+use lavashell_actor::{Closed, JoinAttempt, Receiver, Sender, Spawned, mailbox, spawn_background};
 use lavashell_error_chain::message_chain;
 use lavashell_vulkan::PipelineCacheMerge;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum ProbeRun {
+    Active,
+    Draining,
+    Stopped,
+}
 
 pub(super) struct ProbeLink {
-    pub(super) cancelled: Arc<AtomicBool>,
     pub(super) requests: Option<Sender<ProbeRequest>>,
     pub(super) replies: Receiver<ProbeReply>,
-    pub(super) handle: Option<Handle<ProbeWorker>>,
+    pub(super) handle: Option<Spawned<ProbeWorker>>,
+    pub(super) run: ProbeRun,
 }
 
 impl ProbeLink {
@@ -33,22 +39,21 @@ impl ProbeLink {
             }
         };
         let device = Arc::clone(pipelines.device());
-        let cancelled = Arc::new(AtomicBool::new(false));
-        let worker_cancelled = Arc::clone(&cancelled);
+        let progress = requests.outlet(ProbeRequest::GpuProgress);
         let started = spawn_background("lavashell-shader-probes", inbox, move || {
             Ok(ProbeWorker::start(
                 device,
                 cache_bytes,
                 replies_to,
-                worker_cancelled,
+                Some(progress),
             ))
         });
         match started {
             Ok(handle) => Some(Self {
-                cancelled,
                 requests: Some(requests),
                 replies,
                 handle: Some(handle),
+                run: ProbeRun::Active,
             }),
             Err(failure) => {
                 log::warn!(
@@ -61,36 +66,81 @@ impl ProbeLink {
         }
     }
 
+    pub(super) const fn is_active(&self) -> bool {
+        matches!(self.run, ProbeRun::Active)
+    }
+
     pub(super) fn send(
-        self,
+        mut self,
         request: ProbeRequest,
         sent: impl FnOnce(Self) -> CalibrationState,
-    ) -> Option<CalibrationState> {
+    ) -> CalibrationState {
+        if self.run != ProbeRun::Active {
+            return sent(self);
+        }
         let delivered =
             (self.requests.as_ref()).is_some_and(|requests| requests.deliver(request).is_ok());
-        if delivered {
-            Some(sent(self))
+        if !delivered {
+            drop(self.requests.take());
+            self.run = ProbeRun::Draining;
+        }
+        sent(self)
+    }
+
+    pub(super) fn request_stop(&mut self) {
+        if self.run != ProbeRun::Active {
+            return;
+        }
+        if let Some(requests) = self.requests.take() {
+            match requests.deliver(ProbeRequest::Stop) {
+                Ok(()) | Err(Closed) => {}
+            }
+        }
+        self.run = ProbeRun::Draining;
+    }
+
+    pub(super) fn begin_shutdown(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.request_stop();
+        let on_reply = Arc::clone(&wake);
+        self.replies.on_arrival(move || on_reply());
+        if let Some(handle) = &self.handle {
+            handle.wake_when_joinable(move || wake());
         } else {
-            self.stop();
-            None
+            wake();
         }
     }
 
-    pub(super) fn stop(mut self) {
-        self.join();
+    pub(super) const fn is_stopped(&self) -> bool {
+        matches!(self.run, ProbeRun::Stopped)
     }
 
-    pub(super) fn join(&mut self) {
+    pub(super) const fn is_reaped(&self) -> bool {
+        matches!(self.run, ProbeRun::Stopped) && self.handle.is_none()
+    }
+
+    pub(super) fn finish_stopped(&mut self) {
         drop(self.requests.take());
-        let Some(handle) = self.handle.take() else {
+        self.run = ProbeRun::Stopped;
+        self.try_reap();
+    }
+
+    pub(super) fn try_reap(&mut self) {
+        let Some(handle) = &mut self.handle else {
             return;
         };
-        if let Err(failure) = handle.join() {
-            log::warn!(
-                "the draw backend keeps its current shader groups, since calibrating them \
-                 failed; the cause: {}",
-                message_chain(&failure)
-            );
+        match handle.try_join() {
+            JoinAttempt::Ended(Ok(())) | JoinAttempt::AlreadyJoined => {
+                drop(self.handle.take());
+            }
+            JoinAttempt::Ended(Err(failure)) => {
+                drop(self.handle.take());
+                log::warn!(
+                    "the draw backend keeps its current shader groups, since calibrating them \
+                     failed; the cause: {}",
+                    message_chain(&failure)
+                );
+            }
+            JoinAttempt::Running => {}
         }
     }
 }
@@ -114,13 +164,7 @@ pub(super) fn merge_probe_cache(
                 message_chain(&failure)
             );
         }
-        Ok(PipelineCacheMerge::Merged | PipelineCacheMerge::NothingBuilt) | Err(_) => {}
-    }
-}
-
-impl Drop for ProbeLink {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-        self.join();
+        Ok(PipelineCacheMerge::Merged | PipelineCacheMerge::NothingBuilt) => {}
+        Err(failure) => drop(failure),
     }
 }

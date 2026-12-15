@@ -123,7 +123,7 @@ fn spawn_background_runs_an_actor_to_completion_at_lowest_normal_priority() -> T
     let (seen, values) = mpsc::channel();
     #[cfg(any(target_os = "linux", target_os = "android"))]
     let (observed_tx, observed_rx) = mpsc::sync_channel(1);
-    let actor = spawn_background("background-echo", inbox, move || {
+    let mut actor = spawn_background("background-echo", inbox, move || {
         #[cfg(any(target_os = "linux", target_os = "android"))]
         {
             let priority = rustix::process::getpriority_process(Some(rustix::thread::gettid()));
@@ -134,7 +134,11 @@ fn spawn_background_runs_an_actor_to_completion_at_lowest_normal_priority() -> T
     for input in [Input::Value(7), Input::Stop] {
         sender.deliver(input)?;
     }
-    actor.join()?;
+    actor.wait_until_joinable();
+    assert!(matches!(
+        actor.try_join(),
+        crate::JoinAttempt::Ended(Ok(()))
+    ));
     assert_eq!(values.iter().collect::<Vec<_>>(), [7]);
     #[cfg(any(target_os = "linux", target_os = "android"))]
     assert_eq!(observed_rx.recv(), Ok(Ok(19)));

@@ -72,6 +72,11 @@ impl AcquiredImage {
     }
 
     #[must_use]
+    pub fn swapchain_image_count(&self) -> usize {
+        self.owner.image_count
+    }
+
+    #[must_use]
     pub fn ready_semaphore(&self) -> vk::Semaphore {
         self.semaphores.ready.handle()
     }

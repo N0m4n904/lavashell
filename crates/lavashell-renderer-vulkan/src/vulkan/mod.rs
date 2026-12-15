@@ -27,17 +27,19 @@ mod tests;
 
 use crate::Error;
 use ash::vk;
+use lavashell_actor::Outlet;
 use lavashell_core::frame::FrameTime;
 use lavashell_core::prelude::PixelSize;
+use lavashell_core::surface::SurfaceId;
 use lavashell_draw::DrawError;
 use lavashell_enum_values::FlagSet;
 use lavashell_platform::SurfaceAlpha;
 use lavashell_store::Store;
 use lavashell_vulkan::{
     DMA_BUF_EXTENSIONS, Device, DeviceFeature, DeviceFeatureRequests, DeviceQueue, DeviceRequest,
-    ExtensionSet, Features, Instance, InstanceRequest, QueuedTarget, Window,
+    ExtensionSet, Features, GpuProgress, Instance, InstanceRequest, QueuedTarget, Surface, Window,
 };
-use std::sync::{Arc, Once};
+use std::sync::{Arc, Once, Weak};
 use std::time::Duration;
 
 #[derive(Clone, Copy)]
@@ -47,13 +49,21 @@ pub(crate) struct PresentTarget {
     pub(crate) tracked_frame: Option<FrameTime>,
 }
 
+struct RetiringSurface {
+    id: SurfaceId,
+    surface: Weak<Surface>,
+}
+
 pub struct VulkanRenderer {
     imported: external::Imports,
-    queue: DeviceQueue,
+    retiring_surfaces: Vec<RetiringSurface>,
+    queue: Option<DeviceQueue>,
     device: Arc<Device>,
     pub device_name: String,
     transform: Option<vk::SurfaceTransformFlagsKHR>,
     presentation_time_dropped: Once,
+    clean_shutdown: bool,
+    waiter_stopping: bool,
 }
 
 impl VulkanRenderer {
@@ -62,6 +72,14 @@ impl VulkanRenderer {
     }
 
     pub fn new(backend: &impl PresentationBackend, registered: &Store) -> Result<Self, Error> {
+        Self::new_with_progress(backend, registered, None)
+    }
+
+    pub fn new_with_progress(
+        backend: &impl PresentationBackend,
+        registered: &Store,
+        gpu_progress: Option<Outlet<()>>,
+    ) -> Result<Self, Error> {
         let available = Instance::available_extensions().map_err(Error::InstanceExtensions)?;
         let extended = available.contains(ash::ext::swapchain_colorspace::NAME);
         let extensions = presentation::instance_extensions(backend.surface_extension(), extended);
@@ -70,16 +88,24 @@ impl VulkanRenderer {
             extensions: &extensions,
         };
         let instance = Instance::create(&request).map_err(Error::Instance)?;
-        let (device, queue) = create_device(&instance, backend, registered)?;
+        let progress = gpu_progress.map(|wake| {
+            Outlet::new(move |update: GpuProgress| match update {
+                GpuProgress::Advanced | GpuProgress::Lost => wake.push(()),
+            })
+        });
+        let (device, queue) = create_device(&instance, backend, registered, progress)?;
         let physical = device.physical_device();
         let device_name = physical.name().map_err(Error::PhysicalDevice)?;
         Ok(Self {
             imported: external::Imports::default(),
-            queue,
+            retiring_surfaces: Vec::new(),
+            queue: Some(queue),
             device,
             device_name,
             transform: backend.transform(),
             presentation_time_dropped: Once::new(),
+            clean_shutdown: false,
+            waiter_stopping: false,
         })
     }
 
@@ -96,14 +122,19 @@ impl VulkanRenderer {
         &self.device
     }
 
-    #[must_use]
-    pub const fn queue_mut(&mut self) -> &mut DeviceQueue {
-        &mut self.queue
+    pub fn queue_mut(&mut self) -> Result<&mut DeviceQueue, Error> {
+        self.queue.as_mut().ok_or(Error::QueueRetired)
+    }
+
+    pub fn poll_retired(&mut self) {
+        if let Some(queue) = &mut self.queue {
+            queue.poll_retired();
+        }
     }
 
     #[must_use]
-    pub const fn is_lost(&self) -> bool {
-        self.queue.is_lost()
+    pub fn is_lost(&self) -> bool {
+        self.queue.as_ref().is_none_or(DeviceQueue::is_lost)
     }
 
     #[must_use]
@@ -111,13 +142,114 @@ impl VulkanRenderer {
         has_display_timing(&self.device)
     }
 
-    pub(crate) fn retire_target(&mut self, target: SurfaceTarget) {
+    pub(crate) fn retire_target(&mut self, surface: SurfaceId, target: SurfaceTarget) {
+        let weak = target.downgrade_surface();
         drop(target);
-        if let Err(error) = self.queue.drain_retired()
-            && !error.is_device_lost()
-        {
-            log::error!("the renderer could not finish retiring a surface: {error}");
+        self.poll_retired();
+        if !self.is_lost() && weak.upgrade().is_some() {
+            if let Some(queue) = &mut self.queue
+                && !queue.watch_unwatched_pending()
+            {
+                log::error!(
+                    "cannot watch retiring fences for a detached surface; waiting for later polls"
+                );
+            }
+            self.retiring_surfaces.push(RetiringSurface {
+                id: surface,
+                surface: weak,
+            });
         }
+    }
+
+    pub(crate) fn retire_completed(&mut self) -> Vec<SurfaceId> {
+        self.poll_retired();
+        let mut retired = Vec::new();
+        if self.is_lost() {
+            for entry in self.retiring_surfaces.drain(..) {
+                if entry.surface.upgrade().is_none() {
+                    retired.push(entry.id);
+                } else {
+                    log::error!(
+                        "surface {:?} remained referenced after device loss; not reporting it as retired",
+                        entry.id
+                    );
+                }
+            }
+            return retired;
+        }
+        self.retiring_surfaces.retain(|entry| {
+            if entry.surface.upgrade().is_none() {
+                retired.push(entry.id);
+                false
+            } else {
+                true
+            }
+        });
+        retired
+    }
+
+    pub(crate) fn retiring_surfaces(&self) -> Vec<SurfaceId> {
+        self.retiring_surfaces
+            .iter()
+            .map(|entry| entry.id)
+            .collect()
+    }
+
+    pub(crate) fn begin_shutdown(&mut self) {
+        if let Err(error) = self.poll_scene_imports()
+            && !self.is_lost()
+        {
+            log::error!(
+                "the renderer began shutting down with scene imports it cannot release: {error}"
+            );
+        }
+        self.imported.clear();
+        self.poll_retired();
+    }
+
+    pub(crate) fn poll_shutdown(
+        &mut self,
+        backend_done: bool,
+        wake: &Arc<dyn Fn() + Send + Sync>,
+    ) -> (Vec<SurfaceId>, bool) {
+        let mut retired = self.retire_completed();
+        if !backend_done {
+            return (retired, false);
+        }
+        if let Some(queue) = &mut self.queue
+            && !queue.is_lost()
+            && !queue.poll_shutdown_drain()
+        {
+            retired.extend(self.retire_completed());
+            return (retired, false);
+        }
+        retired.extend(self.retire_completed());
+        if let Some(queue) = &mut self.queue {
+            if !self.waiter_stopping {
+                self.waiter_stopping = true;
+                if queue.is_lost() {
+                    queue.begin_waiter_stop_lost(Arc::clone(wake));
+                } else {
+                    queue.begin_waiter_stop(Arc::clone(wake));
+                }
+            }
+            if !queue.poll_waiter_reaped() {
+                return (retired, false);
+            }
+        }
+        self.clean_shutdown = true;
+        retired.extend(self.retire_completed());
+        for entry in self.retiring_surfaces.drain(..) {
+            if entry.surface.upgrade().is_none() {
+                retired.push(entry.id);
+            } else {
+                log::error!(
+                    "surface {:?} remained referenced at shutdown; not reporting it as retired",
+                    entry.id
+                );
+            }
+        }
+        (retired, true)
     }
 
     pub(crate) fn draw_in<T>(
@@ -131,19 +263,13 @@ impl VulkanRenderer {
         if !target.belongs_to(&self.device) {
             return Err(Error::ForeignTarget);
         }
-        self.queue.poll_retired();
         let schedule = wsi::PresentSchedule {
             presentation_time: self.presentation_time(present.time)?,
             tracked_frame: present.tracked_frame,
         };
-        target.draw(
-            &mut self.queue,
-            backend,
-            present.size,
-            schedule,
-            draw,
-            before_present,
-        )
+        let queue = self.queue_mut()?;
+        queue.poll_retired();
+        target.draw(queue, backend, present.size, schedule, draw, before_present)
     }
 
     fn presentation_time(
@@ -171,15 +297,20 @@ impl VulkanRenderer {
 impl Drop for VulkanRenderer {
     fn drop(&mut self) {
         if let Err(error) = self.poll_scene_imports()
-            && !self.queue.is_lost()
+            && !self.is_lost()
         {
             log::error!("the renderer is dropped with scene imports it cannot release: {error}");
         }
         self.imported.clear();
-        if let Err(error) = self.queue.wait_until_idle()
-            && !error.is_device_lost()
-        {
-            log::error!("the renderer is dropped without finishing its GPU work: {error}");
+        self.retiring_surfaces.clear();
+        if let Some(queue) = self.queue.take() {
+            if queue.is_lost() {
+                queue.retire_lost();
+            } else if self.clean_shutdown {
+                drop(queue);
+            } else {
+                queue.hand_to_waiter();
+            }
         }
     }
 }
@@ -192,6 +323,7 @@ fn create_device(
     instance: &Arc<Instance>,
     backend: &impl PresentationBackend,
     registered: &Store,
+    progress: Option<Outlet<GpuProgress>>,
 ) -> Result<(Arc<Device>, DeviceQueue), Error> {
     let picked = driver::pick_device(instance, backend)?;
     let mut extensions = Vec::new();
@@ -222,5 +354,5 @@ fn create_device(
             .supported_by(offered)
             .union(presented),
     };
-    Device::create(picked.physical, &request).map_err(Error::Device)
+    Device::create_with_progress(picked.physical, &request, progress).map_err(Error::Device)
 }

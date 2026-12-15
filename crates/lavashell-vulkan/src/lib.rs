@@ -66,7 +66,7 @@ pub use descriptor::{
 };
 pub use device::{Device, DeviceRequest, HostDevice, MemoryInUse};
 pub use device_identity::DeviceIdentity;
-pub use device_queue::DeviceQueue;
+pub use device_queue::{DeviceQueue, GpuProgress, SubmissionId, WatchedStatus};
 pub use discardable_image::DiscardableImage;
 pub use dma_buf::{
     DMA_BUF_EXTENSIONS, DRM_FORMAT_MOD_LINEAR, DmaBufAccess, DmaBufBuffer, DmaBufError,

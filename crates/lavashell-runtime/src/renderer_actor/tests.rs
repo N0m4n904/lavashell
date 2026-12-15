@@ -160,6 +160,7 @@ enum Taken {
     Attach,
     Streams,
     ServiceExportedSurfaces,
+    GpuProgress,
     Stop,
 }
 
@@ -182,6 +183,7 @@ impl Taken {
             RendererInput::Surface(SurfaceAttachment::Attach(_)) => Self::Attach,
             RendererInput::Streams(_) => Self::Streams,
             RendererInput::ServiceExportedSurfaces => Self::ServiceExportedSurfaces,
+            RendererInput::GpuProgress => Self::GpuProgress,
             RendererInput::Stop => Self::Stop,
         }
     }
@@ -723,5 +725,491 @@ fn a_renderer_without_exported_surface_support_closes_the_queue_for_current_and_
         JoinAttempt::Ended(Ok(()))
     ));
     drop(received);
+    Ok(())
+}
+
+#[derive(Debug, thiserror::Error)]
+enum DeferredRetireError {
+    #[error("deferred retirement test device lost")]
+    DeviceLost,
+    #[error(transparent)]
+    Inner(#[from] crate::test_renderer::TestRendererError<std::convert::Infallible>),
+}
+
+impl lavashell_error_chain::next_step::NamesNextStep for DeferredRetireError {
+    fn next_step(&self) -> lavashell_error_chain::next_step::NextStep {
+        lavashell_error_chain::next_step::NextStep::ReportTheFailure
+    }
+}
+
+enum DeferredEvent {
+    Release(SurfaceId),
+    LoseNextDraw,
+}
+
+struct DeferredRetireBackend {
+    receivers:
+        lavashell_actor::DrainReceiver<lavashell_actor::DrainReceiver<DeferredEvent, ()>, ()>,
+    progress_tx: mpsc::Sender<Outlet<()>>,
+    shutdown_tx: Option<mpsc::Sender<()>>,
+    inner: TestBackend,
+}
+
+struct DeferredRetireRenderer {
+    inner: <TestBackend as RendererBackend<NoControl>>::Renderer,
+    events: Option<lavashell_actor::DrainReceiver<DeferredEvent, ()>>,
+    shutdown_tx: Option<mpsc::Sender<()>>,
+    attached: Vec<SurfaceId>,
+    retiring: Vec<SurfaceId>,
+    lose_on_draw: bool,
+    lost: bool,
+}
+
+impl DeferredRetireRenderer {
+    fn drain_events(&mut self) -> Vec<SurfaceId> {
+        let Some(events) = &self.events else {
+            return Vec::new();
+        };
+        let mut arrived = Vec::new();
+        events.drain(&mut arrived);
+        let mut released = Vec::new();
+        for event in arrived {
+            match event {
+                DeferredEvent::Release(surface) => released.push(surface),
+                DeferredEvent::LoseNextDraw => self.lose_on_draw = true,
+            }
+        }
+        released
+    }
+}
+
+impl lavashell_platform::Backend for DeferredRetireBackend {
+    type Surface = ();
+    type Streams = ();
+
+    fn shows_scene(&self) -> bool {
+        false
+    }
+}
+
+impl lavashell_platform::RendererBackend<NoControl> for DeferredRetireBackend {
+    type Renderer = DeferredRetireRenderer;
+    type StartError = crate::test_renderer::TestStartError;
+
+    fn start(
+        &self,
+        setup: &RendererSetup,
+        start: RendererStart,
+    ) -> Result<DeferredRetireRenderer, crate::test_renderer::TestStartError> {
+        if let Some(outlet) = setup.gpu_progress.clone() {
+            assert!(self.progress_tx.send(outlet).is_ok());
+        }
+        let mut arrived = Vec::new();
+        self.receivers.drain(&mut arrived);
+        let inner = self.inner.start(setup, start)?;
+        Ok(DeferredRetireRenderer {
+            inner,
+            events: arrived.into_iter().next(),
+            shutdown_tx: self.shutdown_tx.clone(),
+            attached: Vec::new(),
+            retiring: Vec::new(),
+            lose_on_draw: false,
+            lost: false,
+        })
+    }
+}
+
+impl SurfaceRenderer<NoControl, (), ()> for DeferredRetireRenderer {
+    type Error = DeferredRetireError;
+    type DrawError = DeferredRetireError;
+    type CommitError = ControlsError<std::convert::Infallible>;
+    type CarriedStreams = u64;
+
+    fn attach(
+        &mut self,
+        attach: lavashell_platform::Attach<NoControl, ()>,
+    ) -> Result<(), Box<lavashell_platform::AttachError<Self::Error, NoControl, ()>>> {
+        let surface = attach.surface;
+        self.attached.push(surface);
+        self.inner.attach(attach).map_err(|failed| {
+            lavashell_platform::AttachError::boxed(
+                DeferredRetireError::Inner(failed.error),
+                failed.attach,
+            )
+        })
+    }
+
+    fn into_reattachments(self) -> Vec<lavashell_platform::Reattach<NoControl, ()>> {
+        self.inner.into_reattachments()
+    }
+
+    fn take_streams(&mut self) -> u64 {
+        self.inner.take_streams()
+    }
+
+    fn adopt_streams(&mut self, streams: u64) {
+        self.inner.adopt_streams(streams);
+    }
+
+    fn retire(&mut self, surface: SurfaceId) -> Option<NoControl> {
+        self.attached.retain(|attached| *attached != surface);
+        if !self.lost {
+            self.retiring.push(surface);
+        }
+        self.inner.retire(surface).or(Some(NoControl))
+    }
+
+    fn retire_completed(&mut self) -> Vec<SurfaceId> {
+        if self.lost {
+            return std::mem::take(&mut self.retiring);
+        }
+        let released = self.drain_events();
+        let mut completed = Vec::new();
+        self.retiring.retain(|surface| {
+            if released.contains(surface) {
+                completed.push(*surface);
+                false
+            } else {
+                true
+            }
+        });
+        completed
+    }
+
+    fn retiring_surfaces(&self) -> Vec<SurfaceId> {
+        self.retiring.clone()
+    }
+
+    fn begin_shutdown(&mut self) -> lavashell_platform::ShutdownProgress {
+        let mut retired = Vec::new();
+        for surface in std::mem::take(&mut self.attached) {
+            if !self.lost && self.events.is_some() {
+                self.retiring.push(surface);
+            } else {
+                retired.push(surface);
+            }
+            assert!(self.inner.retire(surface).is_some());
+        }
+        let mut progress = self.poll_shutdown();
+        retired.extend(progress.retired);
+        progress.retired = retired;
+        if let Some(shutdown_tx) = self.shutdown_tx.take() {
+            assert!(shutdown_tx.send(()).is_ok());
+        }
+        progress
+    }
+
+    fn poll_shutdown(&mut self) -> lavashell_platform::ShutdownProgress {
+        let retired = self.retire_completed();
+        lavashell_platform::ShutdownProgress {
+            retired,
+            finished: self.retiring.is_empty(),
+        }
+    }
+
+    fn control_mut(&mut self, surface: SurfaceId) -> Option<&mut NoControl> {
+        self.inner.control_mut(surface)
+    }
+
+    fn set_outline(
+        &mut self,
+        surface: SurfaceId,
+        outline: Option<PathData>,
+    ) -> Result<(), Self::Error> {
+        Ok(self.inner.set_outline(surface, outline)?)
+    }
+
+    fn run_on_streams(&mut self, task: lavashell_platform::StreamTask<()>) {
+        self.inner.run_on_streams(task);
+    }
+
+    fn scene_deadline(&self) -> Option<Duration> {
+        self.inner.scene_deadline()
+    }
+
+    fn advance_scene(
+        &mut self,
+        scaled_viewport: ScaledViewport,
+        now: Duration,
+    ) -> Result<(), Self::Error> {
+        Ok(self.inner.advance_scene(scaled_viewport, now)?)
+    }
+
+    fn draw(
+        &mut self,
+        surface: SurfaceId,
+        frame: lavashell_platform::PresentFrame<'_>,
+        snapshot: &lavashell_core::scene::tree::SceneSnapshot,
+    ) -> Result<lavashell_platform::Drawn, Self::DrawError> {
+        drop(self.drain_events());
+        if self.lose_on_draw {
+            self.lose_on_draw = false;
+            self.lost = true;
+            return Err(DeferredRetireError::DeviceLost);
+        }
+        Ok(self.inner.draw(surface, frame, snapshot)?)
+    }
+
+    fn contents(
+        &self,
+        surface: SurfaceId,
+        scaled_viewport: ScaledViewport,
+    ) -> Result<SurfaceContents, Self::Error> {
+        Ok(self.inner.contents(surface, scaled_viewport)?)
+    }
+
+    fn commit_state(
+        &mut self,
+        surface: SurfaceId,
+        state: &lavashell_core::surface::SurfaceState,
+    ) -> Result<CommitOutcome, Self::CommitError> {
+        self.inner.commit_state(surface, state)
+    }
+
+    fn device_lost(&self) -> bool {
+        self.lost
+    }
+}
+
+#[test]
+fn deferred_surface_retirement_emits_retired_only_after_gpu_progress_and_immediately_on_device_loss()
+-> TestResult {
+    let (events_tx, events_rx) = lavashell_actor::drain_queue();
+    let (receivers_tx, receivers_rx) = lavashell_actor::drain_queue();
+    assert!(receivers_tx.send(events_rx).is_ok());
+    drop(receivers_tx);
+    let (progress_tx, progress_rx) = mpsc::channel();
+    let backend = DeferredRetireBackend {
+        receivers: receivers_rx,
+        progress_tx,
+        shutdown_tx: None,
+        inner: TestBackend::default(),
+    };
+    let (outputs_tx, outputs_rx) = mpsc::channel();
+    let started: Result<Renderer<NoControl, DeferredRetireBackend>, _> = Renderer::start(
+        &ActorHome::Threads,
+        backend,
+        renderer_setup(),
+        Arc::new(SystemClock::start()),
+        None,
+        Box::new(move |output| match outputs_tx.send(output) {
+            Ok(()) => Ok(()),
+            Err(mpsc::SendError(unsent)) => {
+                drop(unsent);
+                Err(Closed)
+            }
+        }),
+    );
+    let Ok(mut renderer) = started else {
+        return Err(TestError::from(Closed));
+    };
+    let progress = progress_rx.recv()?;
+
+    let first = issued_surface_id(1)?;
+    let second = issued_surface_id(2)?;
+    let third = issued_surface_id(3)?;
+    renderer.send(RendererInput::Surface(attachment(first, NoControl)))?;
+    renderer.send(RendererInput::Surface(attachment(second, NoControl)))?;
+    renderer.send(RendererInput::Surface(attachment(third, NoControl)))?;
+    renderer.send(RendererInput::Surface(SurfaceAttachment::Detach(first)))?;
+    renderer.send(RendererInput::CommitState {
+        surface: second,
+        built: empty_scene(),
+    })?;
+    let first_output = outputs_rx.recv()?;
+    assert!(matches!(
+        first_output,
+        RendererOutput::Committed(surface, CommitOutcome::Committed) if surface == second
+    ));
+
+    assert!(events_tx.send(DeferredEvent::Release(first)).is_ok());
+    progress.push(())?;
+    let retired = outputs_rx.recv()?;
+    assert!(matches!(retired, RendererOutput::Retired(surface) if surface == first));
+
+    renderer.send(RendererInput::Surface(SurfaceAttachment::Detach(second)))?;
+    assert!(events_tx.send(DeferredEvent::LoseNextDraw).is_ok());
+    renderer.send(RendererInput::Render {
+        surface: third,
+        time: FrameTime {
+            sequence: 1,
+            ..FrameTime::default()
+        },
+        scaled_viewport: scaled(PixelScale::SQUARE),
+        built: empty_scene(),
+    })?;
+    let mut saw_retired_second = false;
+    while !saw_retired_second {
+        match outputs_rx.recv()? {
+            RendererOutput::Retired(surface) if surface == second => {
+                saw_retired_second = true;
+            }
+            RendererOutput::Rendered(_)
+            | RendererOutput::Committed(..)
+            | RendererOutput::Retired(_)
+            | RendererOutput::ContentsLost(_)
+            | RendererOutput::SceneWake(_) => {}
+        }
+    }
+    assert!(saw_retired_second);
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Ok(()))
+    ));
+    Ok(())
+}
+
+#[test]
+fn stopping_a_renderer_drains_live_surfaces_and_emits_retired_before_ending() -> TestResult {
+    let (events_tx, events_rx) = lavashell_actor::drain_queue();
+    let (receivers_tx, receivers_rx) = lavashell_actor::drain_queue();
+    assert!(receivers_tx.send(events_rx).is_ok());
+    drop(receivers_tx);
+    let (progress_tx, progress_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = mpsc::channel();
+    let backend = DeferredRetireBackend {
+        receivers: receivers_rx,
+        progress_tx,
+        shutdown_tx: Some(shutdown_tx),
+        inner: TestBackend::default(),
+    };
+    let (outputs_tx, outputs_rx) = mpsc::channel();
+    let started: Result<Renderer<NoControl, DeferredRetireBackend>, _> = Renderer::start(
+        &ActorHome::Threads,
+        backend,
+        renderer_setup(),
+        Arc::new(SystemClock::start()),
+        None,
+        Box::new(move |output| match outputs_tx.send(output) {
+            Ok(()) => Ok(()),
+            Err(mpsc::SendError(unsent)) => {
+                drop(unsent);
+                Err(Closed)
+            }
+        }),
+    );
+    let Ok(mut renderer) = started else {
+        return Err(TestError::from(Closed));
+    };
+    let progress = progress_rx.recv()?;
+    let surface = issued_surface_id(4)?;
+    renderer.send(RendererInput::Surface(attachment(surface, NoControl)))?;
+    renderer.send(RendererInput::CommitState {
+        surface,
+        built: empty_scene(),
+    })?;
+    assert!(matches!(
+        outputs_rx.recv()?,
+        RendererOutput::Committed(committed, CommitOutcome::Committed) if committed == surface
+    ));
+
+    renderer.request_stop();
+    shutdown_rx.recv()?;
+    assert!(matches!(renderer.try_join(), JoinAttempt::Running));
+    assert!(events_tx.send(DeferredEvent::Release(surface)).is_ok());
+    progress.push(())?;
+    assert!(matches!(
+        outputs_rx.recv()?,
+        RendererOutput::Retired(retired) if retired == surface
+    ));
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Ok(()))
+    ));
+    Ok(())
+}
+
+#[test]
+fn stopping_while_restoring_emits_retired_for_every_queued_surface() -> TestResult {
+    let (starts, started) = mpsc::channel();
+    let backend =
+        TestBackend::losing_devices([DeviceLoss::WhileDrawing(1)], starts).failing_starts([1]);
+    let (mut renderer, outputs) = start_on(backend)?;
+    let first = issued_surface_id(1)?;
+    let second = issued_surface_id(2)?;
+    renderer.send(attach(1)?)?;
+    renderer.send(attach(2)?)?;
+    renderer.send(render(1, 1)?)?;
+    assert_eq!(drawn_outcome(&outputs)?, Some(FrameOutcome::Pending));
+
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Ok(()))
+    ));
+    let mut retired = Vec::new();
+    while let Ok(output) = outputs.recv() {
+        if let RendererOutput::Retired(surface) = output {
+            retired.push(surface);
+        }
+    }
+    assert_eq!(retired, [first, second]);
+    assert_eq!(started.try_iter().count(), 2);
+    Ok(())
+}
+
+#[test]
+fn attach_arriving_while_draining_emits_retired_immediately() -> TestResult {
+    let (events_tx, events_rx) = lavashell_actor::drain_queue();
+    let (receivers_tx, receivers_rx) = lavashell_actor::drain_queue();
+    assert!(receivers_tx.send(events_rx).is_ok());
+    drop(receivers_tx);
+    let (progress_tx, progress_rx) = mpsc::channel();
+    let (shutdown_tx, shutdown_rx) = mpsc::channel();
+    let backend = DeferredRetireBackend {
+        receivers: receivers_rx,
+        progress_tx,
+        shutdown_tx: Some(shutdown_tx),
+        inner: TestBackend::default(),
+    };
+    let (outputs_tx, outputs_rx) = mpsc::channel();
+    let started: Result<Renderer<NoControl, DeferredRetireBackend>, _> = Renderer::start(
+        &ActorHome::Threads,
+        backend,
+        renderer_setup(),
+        Arc::new(SystemClock::start()),
+        None,
+        Box::new(move |output| match outputs_tx.send(output) {
+            Ok(()) => Ok(()),
+            Err(mpsc::SendError(unsent)) => {
+                drop(unsent);
+                Err(Closed)
+            }
+        }),
+    );
+    let Ok(mut renderer) = started else {
+        return Err(TestError::from(Closed));
+    };
+    let progress = progress_rx.recv()?;
+    let attachments = renderer.attachments()?;
+    let existing = issued_surface_id(4)?;
+    let late = issued_surface_id(5)?;
+    renderer.send(RendererInput::Surface(attachment(existing, NoControl)))?;
+    renderer.send(RendererInput::CommitState {
+        surface: existing,
+        built: empty_scene(),
+    })?;
+    assert!(matches!(
+        outputs_rx.recv()?,
+        RendererOutput::Committed(committed, CommitOutcome::Committed) if committed == existing
+    ));
+
+    renderer.request_stop();
+    shutdown_rx.recv()?;
+    assert!(matches!(renderer.try_join(), JoinAttempt::Running));
+    attachments.push(attachment(late, NoControl))?;
+    assert!(matches!(
+        outputs_rx.recv()?,
+        RendererOutput::Retired(retired) if retired == late
+    ));
+    assert!(events_tx.send(DeferredEvent::Release(existing)).is_ok());
+    progress.push(())?;
+    assert!(matches!(
+        outputs_rx.recv()?,
+        RendererOutput::Retired(retired) if retired == existing
+    ));
+    assert!(matches!(
+        renderer.stop_and_wait(),
+        JoinAttempt::Ended(Ok(()))
+    ));
     Ok(())
 }

@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::frame_slots::FRAMES_IN_FLIGHT;
 use crate::test_device::DeviceTestFailure;
 use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
-    BackdropBlur, BlurEdgeMode, CanvasBackend, CornerRadii, ExecutionPlan, FrameId, FramePlanner,
-    FrameSession, FrameTimings, Group, LeafDraft, Paint, PixelExtent, PixelRect, PositiveScalar,
-    ProgramLayer, RoundedRect, TimingLabel, UnitInterval, WorkingColor,
+    BackdropBlur, BlurEdgeMode, CanvasBackend, CompletedFrame, CornerRadii, DrawError,
+    ExecutionPlan, FrameId, FramePlanner, FrameSession, FrameTimings, Group, LeafDraft, Paint,
+    PixelExtent, PixelRect, PositiveScalar, ProgramLayer, RoundedRect, TimingLabel, UnitInterval,
+    WorkingColor,
 };
 use lavashell_enum_values::FlagSet;
 use lavashell_test_vulkan::open_test_device;
@@ -18,7 +18,10 @@ use lavashell_vulkan::{
     RenderTarget,
 };
 use std::collections::BTreeMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
+
+const IN_FLIGHT_DEPTH: NonZeroUsize = NonZeroUsize::MIN.saturating_add(2);
 
 const CARDS_PER_FRAME: [u32; 3] = [1, 12, 40];
 const PRESENTED_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
@@ -49,13 +52,16 @@ impl PresentingDevice {
             contents: ImageContents::Cleared([0.0; 4]),
         };
         let resting = TargetRest::Kept(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-        Ok(self.reader.target(
-            &self.device,
-            &mut self.queue,
-            &request,
-            vk::ColorSpaceKHR::SRGB_NONLINEAR,
-            resting,
-        )?)
+        Ok(self
+            .reader
+            .target(
+                &self.device,
+                &mut self.queue,
+                &request,
+                vk::ColorSpaceKHR::SRGB_NONLINEAR,
+                resting,
+            )?
+            .with_image_count(IN_FLIGHT_DEPTH))
     }
 }
 
@@ -132,6 +138,22 @@ fn cards_over_a_backdrop(
     })
 }
 
+fn draw_allowing_backpressure(
+    backend: &mut VulkanDrawBackend,
+    queue: &mut DeviceQueue,
+    target: &mut RenderTarget,
+    plan: &ExecutionPlan,
+) -> Result<CompletedFrame, DeviceTestFailure> {
+    match backend.execute_plan(&mut target.on(queue), plan) {
+        Ok(completed) => Ok(completed),
+        Err(DrawError::TargetBusy) => {
+            queue.wait_until_idle()?;
+            Ok(backend.execute_plan(&mut target.on(queue), plan)?)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
 fn memory_once_the_last_frame_alone_is_in_flight(
     device: &Device,
     queue: &mut DeviceQueue,
@@ -143,10 +165,12 @@ fn memory_once_the_last_frame_alone_is_in_flight(
         return Ok(device.memory_in_use());
     };
     for plan in drawn_without_waiting {
-        let _frame_in_flight = backend.execute_plan(&mut target.on(queue), plan)?;
+        let drawn = draw_allowing_backpressure(backend, queue, target, plan)?;
+        drop(drawn);
     }
     queue.wait_until_idle()?;
-    let _frame_in_flight = backend.execute_plan(&mut target.on(queue), last)?;
+    let last_frame = backend.execute_plan(&mut target.on(queue), last)?;
+    drop(last_frame);
     Ok(device.memory_in_use())
 }
 
@@ -158,8 +182,9 @@ fn frames_drawn_without_waiting_hold_the_same_device_memory_once_every_slot_drew
         .map(|cards| cards_over_a_backdrop(extent, cards))
         .collect::<Result<Vec<_>, _>>()?;
     on_validated_device(|presenting| {
-        let every_slot_draws_every_frame = FRAMES_IN_FLIGHT * plans.len();
         let mut held = presenting.presented_target(extent)?;
+        let depth = held.draw(|target| target.image_count())?;
+        let every_slot_draws_every_frame = depth * plans.len();
         let PresentingDevice {
             device,
             queue,
@@ -167,15 +192,14 @@ fn frames_drawn_without_waiting_hold_the_same_device_memory_once_every_slot_drew
             ..
         } = presenting;
         let mut cycle = plans.iter().cycle();
-        let mut next_frames = || {
-            (cycle.by_ref())
-                .take(every_slot_draws_every_frame)
-                .collect::<Vec<_>>()
-        };
-        let (warm_up, steady) = (next_frames(), next_frames());
+        let warm_up: Vec<_> = (cycle.by_ref()).take((depth + 1) * plans.len()).collect();
+        let steady: Vec<_> = (cycle.by_ref())
+            .take(every_slot_draws_every_frame)
+            .collect();
         let warmed_up = held.draw(|target| {
             memory_once_the_last_frame_alone_is_in_flight(device, queue, backend, target, &warm_up)
         })??;
+        queue.wait_until_idle()?;
         let finished = held.draw(|target| {
             memory_once_the_last_frame_alone_is_in_flight(device, queue, backend, target, &steady)
         })??;
@@ -185,7 +209,7 @@ fn frames_drawn_without_waiting_hold_the_same_device_memory_once_every_slot_drew
             .ok_or(DeviceTestFailure::Missing("render surface"))?
             .state
             .slots;
-        assert_eq!(slots.idle.len() + slots.in_flight.len(), FRAMES_IN_FLIGHT);
+        assert_eq!(slots.idle.len() + slots.in_flight.len(), depth);
         backend.retire_surface(held.key());
         assert_eq!(finished, warmed_up);
         Ok(())
@@ -203,8 +227,9 @@ fn allocations_once_drawn(
     plan: &ExecutionPlan,
     frames: usize,
 ) -> Result<u64, DeviceTestFailure> {
-    for _frame in 0..frames {
-        let _frame_in_flight = backend.execute_plan(&mut target.on(queue), plan)?;
+    for () in std::iter::repeat_n((), frames) {
+        let drawn = draw_allowing_backpressure(backend, queue, target, plan)?;
+        drop(drawn);
     }
     queue.wait_until_idle()?;
     Ok(device.memory_in_use().allocations)
@@ -227,8 +252,8 @@ fn a_surface_gives_back_the_layer_images_its_frames_no_longer_draw_into()
         });
     })?;
     on_validated_device(|presenting| {
-        let every_slot = FRAMES_IN_FLIGHT + 1;
         let mut held = presenting.presented_target(extent)?;
+        let every_slot = held.draw(|target| target.image_count())? + 1;
         let plain_only =
             held.draw(|target| allocations_once_drawn(presenting, target, &plain, every_slot))??;
         let with_a_layer =
@@ -252,23 +277,28 @@ fn the_gpu_times_of_a_frame_left_in_flight_arrive_under_that_frame_never_as_the_
 -> Result<(), DeviceTestFailure> {
     let extent = PixelExtent::new(64, 64)?;
     let card = rounded([4.0, 4.0, 40.0, 40.0], 4.0)?;
-    let frames = (0..=FRAMES_IN_FLIGHT)
-        .map(|frame| {
-            let label = TimingLabel::numbered(u64::try_from(frame)?);
-            let plan = plan_of(extent, |leaf| {
-                leaf.timed(label, |timed| timed.fill_rounded_rect(card, paint()));
-            })?;
-            Ok((label, plan))
-        })
-        .collect::<Result<Vec<_>, DeviceTestFailure>>()?;
     on_validated_device(|presenting| {
         let mut held = presenting.presented_target(extent)?;
+        let depth = held.draw(|target| target.image_count())?;
+        let frames = (0..=depth)
+            .map(|frame| {
+                let label = TimingLabel::numbered(u64::try_from(frame)?);
+                let plan = plan_of(extent, |leaf| {
+                    leaf.timed(label, |timed| timed.fill_rounded_rect(card, paint()));
+                })?;
+                Ok((label, plan))
+            })
+            .collect::<Result<Vec<_>, DeviceTestFailure>>()?;
         let PresentingDevice { queue, backend, .. } = presenting;
         let mut label_of_frame = BTreeMap::new();
         let mut arrived = Vec::new();
-        for (label, plan) in &frames {
-            let timings =
-                (held.draw(|target| backend.execute_plan(&mut target.on(queue), plan))??).timings?;
+        for (index, (label, plan)) in frames.iter().enumerate() {
+            if index == depth {
+                queue.wait_until_idle()?;
+            }
+            let timings = (held
+                .draw(|target| draw_allowing_backpressure(backend, queue, target, plan))??)
+            .timings?;
             let _first_frame_with_this_id = label_of_frame.insert(timings.drawn, *label);
             for finished in &timings.finished {
                 assert_ne!(finished.frame, timings.drawn);

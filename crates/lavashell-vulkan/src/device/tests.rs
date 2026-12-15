@@ -119,7 +119,7 @@ fn waiting_or_dropping_an_unsignaled_fence_returns_immediately_once_the_queue_is
 #[test]
 fn create_sibling_opens_an_isolated_logical_device_and_queue() -> Result<(), DeviceTestError> {
     let (device, mut queue) = open_device()?;
-    let (sibling, mut sibling_queue) = device.create_sibling()?;
+    let (sibling, mut sibling_queue) = device.create_sibling(None)?;
     assert!(!Arc::ptr_eq(&device, &sibling));
     assert_eq!(device.queue_family(), sibling.queue_family());
     let first = queue.signal()?;
@@ -176,7 +176,7 @@ fn create_sibling_filters_out_wsi_and_swapchain_dependent_extensions() -> Result
             .contains(DeviceFeature::SwapchainMaintenance)
     );
 
-    let (sibling, sibling_queue) = device.create_sibling()?;
+    let (sibling, sibling_queue) = device.create_sibling(None)?;
     assert_eq!(sibling.extensions(), NO_EXTENSIONS);
     assert!(
         !sibling

@@ -31,6 +31,7 @@ pub enum RendererInput<C: SurfaceControl, B: RendererBackend<C>> {
     Surface(SurfaceAttachment<C, B::Surface>),
     Streams(StreamTask<B::Streams>),
     ServiceExportedSurfaces,
+    GpuProgress,
     Outline {
         surface: SurfaceId,
         outline: Option<PathData>,
@@ -60,6 +61,7 @@ pub enum RendererKey {
     Render(SurfaceId),
     AdvanceScene,
     ServiceExportedSurfaces,
+    GpuProgress,
 }
 
 impl<C: SurfaceControl, B: RendererBackend<C>> Merge for RendererInput<C, B> {
@@ -78,6 +80,7 @@ impl<C: SurfaceControl, B: RendererBackend<C>> Merge for RendererInput<C, B> {
             Self::ServiceExportedSurfaces => {
                 MergeEffect::Overwrites(RendererKey::ServiceExportedSurfaces)
             }
+            Self::GpuProgress => MergeEffect::Overwrites(RendererKey::GpuProgress),
             Self::Surface(_) | Self::Streams(_) | Self::CommitState { .. } | Self::Stop => {
                 MergeEffect::Appends
             }
@@ -125,6 +128,8 @@ impl<C: SurfaceControl, B: RendererBackend<C>> Renderer<C, B> {
     ) -> Result<Self, SpawnError<RendererError<C, B>>> {
         let queue = setup.exported_surfaces.clone();
         let (inbox, receiver) = mailbox_on(clock.as_ref());
+        let mut setup = setup;
+        setup.gpu_progress = Some(inbox.outlet(|()| RendererInput::GpuProgress));
         let (actor, thread) = match home.spawn_with("renderer", receiver, move || {
             let thread = frame_work_hints
                 .as_ref()
@@ -247,6 +252,9 @@ impl<C: SurfaceControl, B: RendererBackend<C>> Actor for RendererActor<C, B> {
     type Error = RendererError<C, B>;
 
     fn handle(&mut self, input: RendererInput<C, B>) -> Result<Flow, RendererError<C, B>> {
+        if self.gpu.is_draining() {
+            return Ok(self.handle_draining(input));
+        }
         let deadline = self.gpu.scene_deadline();
         let mut outputs = Vec::new();
         match input {
@@ -254,6 +262,9 @@ impl<C: SurfaceControl, B: RendererBackend<C>> Actor for RendererActor<C, B> {
             RendererInput::Streams(task) => self.gpu.run_on_streams(task),
             RendererInput::ServiceExportedSurfaces => {
                 self.gpu.service_exported_surfaces(&self.setup);
+            }
+            RendererInput::GpuProgress => {
+                outputs.extend(self.gpu.retire_completed());
             }
             RendererInput::Outline { surface, outline } => {
                 (self.gpu.set_outline(surface, outline)).map_err(RendererError::Outline)?;
@@ -275,24 +286,69 @@ impl<C: SurfaceControl, B: RendererBackend<C>> Actor for RendererActor<C, B> {
                 let outcome = match &mut self.gpu {
                     Gpu::Ready(renderer) => (renderer.commit_state(surface, &state))
                         .map_err(RendererError::CommitState)?,
-                    Gpu::Restoring(_) => CommitOutcome::AwaitsFrame,
+                    Gpu::Restoring(_) | Gpu::Draining(_) => CommitOutcome::AwaitsFrame,
                 };
                 outputs.push(RendererOutput::Committed(surface, outcome));
             }
             RendererInput::AdvanceScene(scaled_viewport) => {
                 self.advance_scene(scaled_viewport, &mut outputs)?;
             }
-            RendererInput::Stop => return Ok(Flow::Stop),
+            RendererInput::Stop => {
+                let (drain_outputs, finished) = self.gpu.begin_shutdown();
+                self.send_best_effort(drain_outputs);
+                return Ok(if finished { Flow::Stop } else { Flow::Continue });
+            }
         }
         if let Some(wake) = scene_wake(deadline, self.gpu.scene_deadline()) {
             outputs.push(wake);
         }
-        let sent = outputs.into_iter().try_for_each(&mut self.observer);
-        Ok(sent.map_or(Flow::Stop, |()| Flow::Continue))
+        if outputs
+            .into_iter()
+            .try_for_each(&mut self.observer)
+            .is_err()
+        {
+            let (drain_outputs, finished) = self.gpu.begin_shutdown();
+            drop(drain_outputs);
+            return Ok(if finished { Flow::Stop } else { Flow::Continue });
+        }
+        Ok(Flow::Continue)
     }
 }
 
 impl<C: SurfaceControl, B: RendererBackend<C>> RendererActor<C, B> {
+    fn handle_draining(&mut self, input: RendererInput<C, B>) -> Flow {
+        match input {
+            RendererInput::GpuProgress | RendererInput::Stop => {
+                let (outputs, finished) = self.gpu.poll_shutdown();
+                self.send_best_effort(outputs);
+                if finished { Flow::Stop } else { Flow::Continue }
+            }
+            RendererInput::Surface(SurfaceAttachment::Attach(attach)) => {
+                let surface = attach.surface;
+                drop(attach);
+                self.send_best_effort(vec![RendererOutput::Retired(surface)]);
+                Flow::Continue
+            }
+            RendererInput::Surface(
+                SurfaceAttachment::Control { .. } | SurfaceAttachment::Detach(_),
+            )
+            | RendererInput::Streams(_)
+            | RendererInput::ServiceExportedSurfaces
+            | RendererInput::Outline { .. }
+            | RendererInput::BackdropBlur { .. }
+            | RendererInput::Render { .. }
+            | RendererInput::CommitState { .. }
+            | RendererInput::AdvanceScene(_) => Flow::Continue,
+        }
+    }
+
+    fn send_best_effort(&mut self, outputs: Vec<RendererOutput>) {
+        for output in outputs {
+            if (self.observer)(output).is_err() {
+                break;
+            }
+        }
+    }
     fn attachment(
         &mut self,
         attachment: SurfaceAttachment<C, B::Surface>,
@@ -304,7 +360,7 @@ impl<C: SurfaceControl, B: RendererBackend<C>> RendererActor<C, B> {
                     Gpu::Ready(state) if state.device_lost() => {
                         outputs.extend(self.gpu.replace_lost(&self.backend, &self.setup));
                     }
-                    Gpu::Ready(_) => {}
+                    Gpu::Ready(_) | Gpu::Draining(_) => {}
                     Gpu::Restoring(_) => {
                         outputs.extend(self.gpu.try_restore(&self.backend, &self.setup));
                     }
@@ -317,6 +373,7 @@ impl<C: SurfaceControl, B: RendererBackend<C>> RendererActor<C, B> {
                     Gpu::Restoring(restoring) => {
                         (restoring.attach(*attach)).map_err(RendererError::AttachedTwice)?;
                     }
+                    Gpu::Draining(_) => {}
                 }
                 Ok(())
             }
@@ -330,8 +387,7 @@ impl<C: SurfaceControl, B: RendererBackend<C>> RendererActor<C, B> {
                 self.backdrop_blurs.forget(surface);
                 self.rejected_surfaces
                     .retain(|rejected| *rejected != surface);
-                self.gpu.detach(surface);
-                outputs.push(RendererOutput::Retired(surface));
+                outputs.extend(self.gpu.detach(surface));
                 Ok(())
             }
         }
@@ -413,7 +469,7 @@ impl<C: SurfaceControl, B: RendererBackend<C>> RendererActor<C, B> {
                 };
                 state.draw(surface, frame, &built.scene)
             }
-            Gpu::Restoring(_) => Ok(Drawn::unmeasured(FrameOutcome::Pending)),
+            Gpu::Restoring(_) | Gpu::Draining(_) => Ok(Drawn::unmeasured(FrameOutcome::Pending)),
         };
         let drawn = match drawn {
             Ok(drawn) => {
@@ -441,7 +497,7 @@ impl<C: SurfaceControl, B: RendererBackend<C>> RendererActor<C, B> {
                 self.recover_lost_device(error, RendererError::Draw, outputs)?;
                 let outcome = match self.gpu {
                     Gpu::Ready(_) => FrameOutcome::Stale,
-                    Gpu::Restoring(_) => FrameOutcome::Pending,
+                    Gpu::Restoring(_) | Gpu::Draining(_) => FrameOutcome::Pending,
                 };
                 Drawn::unmeasured(outcome)
             }
@@ -455,7 +511,7 @@ impl<C: SurfaceControl, B: RendererBackend<C>> RendererActor<C, B> {
         }
         let contents = match &self.gpu {
             Gpu::Ready(state) => state.contents(surface, scaled_viewport),
-            Gpu::Restoring(_) => Ok(SurfaceContents::Outdated),
+            Gpu::Restoring(_) | Gpu::Draining(_) => Ok(SurfaceContents::Outdated),
         };
         let contents = match contents {
             Ok(contents) => contents,
@@ -464,6 +520,7 @@ impl<C: SurfaceControl, B: RendererBackend<C>> RendererActor<C, B> {
                 SurfaceContents::Outdated
             }
         };
+        outputs.extend(self.gpu.retire_completed());
         outputs.push(RendererOutput::Rendered(Box::new(Rendered {
             surface,
             time,

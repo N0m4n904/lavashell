@@ -129,19 +129,30 @@ impl Swapchain {
         let display_timing = device.contains(ash::google::display_timing::NAME).then(|| {
             ash::google::display_timing::Device::new(device.instance().ash(), device.ash())
         });
+        // SAFETY: The swapchain was just created on the live device. ash 0.38 offers vkGetSwapchainImagesKHR only as an
+        // unsafe function.
+        let raw_images = queue.observe_result(unsafe { functions.get_swapchain_images(raw) });
+        let raw_images = match raw_images {
+            Ok(images) => images,
+            Err(error) => {
+                // SAFETY: The swapchain was created above, no image was acquired or presented, and `functions` came
+                // from the same live device. ash 0.38 offers vkDestroySwapchainKHR only as an unsafe function.
+                unsafe { functions.destroy_swapchain(raw, None) };
+                return Err(Error::SwapchainImages(error));
+            }
+        };
+        let image_count = raw_images.len().max(1);
         let owner = Arc::new(SwapchainHandle {
             id: UniqueId::new(),
             raw,
+            image_count,
             functions,
             maintenance,
             display_timing,
             device,
             surface: surface.clone(),
         });
-        // SAFETY: The swapchain was just created on the live device. ash 0.38 offers vkGetSwapchainImagesKHR only as an
-        // unsafe function.
-        let images = queue.observe_result(unsafe { owner.functions.get_swapchain_images(raw) });
-        let images = (images.map_err(Error::SwapchainImages)?.into_iter())
+        let images = (raw_images.into_iter())
             .map(|image| {
                 let format = request.format.format;
                 Arc::new(Image::of_swapchain(

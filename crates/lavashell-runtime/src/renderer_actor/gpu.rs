@@ -59,9 +59,61 @@ impl<C: SurfaceControl, B: RendererBackend<C>> Restoring<C, B> {
 pub(super) enum Gpu<C: SurfaceControl, B: RendererBackend<C>> {
     Ready(StartedRenderer<C, B>),
     Restoring(Restoring<C, B>),
+    Draining(StartedRenderer<C, B>),
 }
 
 impl<C: SurfaceControl, B: RendererBackend<C>> Gpu<C, B> {
+    pub(super) const fn is_draining(&self) -> bool {
+        matches!(self, Self::Draining(_))
+    }
+
+    pub(super) fn begin_shutdown(&mut self) -> (Vec<RendererOutput>, bool) {
+        if let Self::Restoring(restoring) = self {
+            let outputs = mem::take(&mut restoring.reattach)
+                .into_iter()
+                .map(|entry| RendererOutput::Retired(entry.attach.surface))
+                .collect();
+            restoring.pending_streams.clear();
+            return (outputs, true);
+        }
+        if matches!(self, Self::Ready(_)) {
+            let previous = mem::replace(
+                self,
+                Self::Restoring(Restoring {
+                    reattach: Vec::new(),
+                    streams: None,
+                    pending_streams: Vec::new(),
+                }),
+            );
+            if let Self::Ready(mut state) = previous {
+                let progress = state.begin_shutdown();
+                *self = Self::Draining(state);
+                let outputs = progress
+                    .retired
+                    .into_iter()
+                    .map(RendererOutput::Retired)
+                    .collect();
+                return (outputs, progress.finished);
+            }
+        }
+        self.poll_shutdown()
+    }
+
+    pub(super) fn poll_shutdown(&mut self) -> (Vec<RendererOutput>, bool) {
+        match self {
+            Self::Draining(state) => {
+                let progress = state.poll_shutdown();
+                let outputs = progress
+                    .retired
+                    .into_iter()
+                    .map(RendererOutput::Retired)
+                    .collect();
+                (outputs, progress.finished)
+            }
+            Self::Ready(_) | Self::Restoring(_) => (Vec::new(), true),
+        }
+    }
+
     pub(super) fn device_lost(&self) -> bool {
         matches!(self, Self::Ready(state) if state.device_lost())
     }
@@ -69,7 +121,7 @@ impl<C: SurfaceControl, B: RendererBackend<C>> Gpu<C, B> {
     pub(super) fn scene_deadline(&self) -> Option<Duration> {
         match self {
             Self::Ready(state) => state.scene_deadline(),
-            Self::Restoring(_) => None,
+            Self::Restoring(_) | Self::Draining(_) => None,
         }
     }
 
@@ -79,17 +131,38 @@ impl<C: SurfaceControl, B: RendererBackend<C>> Gpu<C, B> {
             Self::Restoring(restoring) => restoring
                 .reattach_mut(surface)
                 .map(|entry| &mut entry.attach.control),
+            Self::Draining(_) => None,
         }
     }
 
-    pub(super) fn detach(&mut self, surface: SurfaceId) {
+    pub(super) fn detach(&mut self, surface: SurfaceId) -> Vec<RendererOutput> {
         match self {
-            Self::Ready(state) => drop(state.retire(surface)),
+            Self::Ready(state) => {
+                drop(state.retire(surface));
+                let mut retired = state.retire_completed();
+                if !state.retiring_surfaces().contains(&surface) && !retired.contains(&surface) {
+                    retired.push(surface);
+                }
+                retired.into_iter().map(RendererOutput::Retired).collect()
+            }
             Self::Restoring(restoring) => {
                 restoring
                     .reattach
                     .retain(|entry| entry.attach.surface != surface);
+                vec![RendererOutput::Retired(surface)]
             }
+            Self::Draining(_) => Vec::new(),
+        }
+    }
+
+    pub(super) fn retire_completed(&mut self) -> Vec<RendererOutput> {
+        match self {
+            Self::Ready(state) => state
+                .retire_completed()
+                .into_iter()
+                .map(RendererOutput::Retired)
+                .collect(),
+            Self::Restoring(_) | Self::Draining(_) => Vec::new(),
         }
     }
 
@@ -106,6 +179,7 @@ impl<C: SurfaceControl, B: RendererBackend<C>> Gpu<C, B> {
                 }
                 Ok(())
             }
+            Self::Draining(_) => Ok(()),
         }
     }
 
@@ -113,6 +187,7 @@ impl<C: SurfaceControl, B: RendererBackend<C>> Gpu<C, B> {
         match self {
             Self::Ready(state) => state.run_on_streams(task),
             Self::Restoring(restoring) => restoring.pending_streams.push(task),
+            Self::Draining(_) => drop(task),
         }
     }
 
@@ -130,9 +205,9 @@ impl<C: SurfaceControl, B: RendererBackend<C>> Gpu<C, B> {
         }
     }
 
-    pub(super) fn enter_restoring(&mut self) {
+    pub(super) fn enter_restoring(&mut self) -> Vec<RendererOutput> {
         if matches!(self, Self::Restoring(_)) {
-            return;
+            return Vec::new();
         }
         let Self::Ready(mut lost) = mem::replace(
             self,
@@ -142,8 +217,14 @@ impl<C: SurfaceControl, B: RendererBackend<C>> Gpu<C, B> {
                 pending_streams: Vec::new(),
             }),
         ) else {
-            return;
+            return Vec::new();
         };
+        let mut retired = lost.retire_completed();
+        for surface in lost.retiring_surfaces() {
+            if !retired.contains(&surface) {
+                retired.push(surface);
+            }
+        }
         let streams = lost.take_streams();
         let reattach = lost.into_reattachments();
         *self = Self::Restoring(Restoring {
@@ -151,6 +232,7 @@ impl<C: SurfaceControl, B: RendererBackend<C>> Gpu<C, B> {
             streams: Some(streams),
             pending_streams: Vec::new(),
         });
+        retired.into_iter().map(RendererOutput::Retired).collect()
     }
 
     pub(super) fn replace_lost(
@@ -159,8 +241,9 @@ impl<C: SurfaceControl, B: RendererBackend<C>> Gpu<C, B> {
         setup: &RendererSetup,
     ) -> Vec<RendererOutput> {
         log::warn!("the GPU device was lost, and a new one replaces it");
-        self.enter_restoring();
-        self.try_restore(backend, setup)
+        let mut outputs = self.enter_restoring();
+        outputs.extend(self.try_restore(backend, setup));
+        outputs
     }
 
     pub(super) fn try_restore(

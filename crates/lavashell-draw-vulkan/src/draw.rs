@@ -8,7 +8,7 @@ use crate::frame_path::{
 };
 use crate::frame_root::FrameRoot;
 use crate::frame_slots::{
-    FrameBindings, FrameCompletion, FrameSlot, FrameSlots, FrameTimer, PreparedBindings,
+    FrameBindings, FrameSlot, FrameSlots, FrameTimer, PreparedBindings, SlotAvailability,
 };
 use crate::glyph_pages::mask_staging;
 use crate::instance_buffer::{DeviceInstanceSpace, reserve_space};
@@ -38,7 +38,7 @@ use lavashell_ids::IdCounter;
 use lavashell_vulkan::ExternalSampling;
 use lavashell_vulkan::{
     BoundExternalImage, Commands, Device, DeviceQueue, ExternalBindings, GpuTimer, Recorded,
-    Recording, SpanEdge, TimestampClock,
+    Recording, SpanEdge, SubmissionId, TimestampClock,
 };
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -82,7 +82,8 @@ struct RecordingInputs<'frame> {
 
 pub(crate) struct DrawnFrame {
     pub(crate) completed: CompletedFrame,
-    pub(crate) submitted_until_finished: Option<Duration>,
+    pub(crate) submission: Option<SubmissionId>,
+    pub(crate) submitted_at: Instant,
 }
 
 struct PreparedSubmission {
@@ -90,7 +91,7 @@ struct PreparedSubmission {
     generated: Option<GeneratedLevels>,
     staged: StagedUploads,
     commands: Commands,
-    slot: FrameSlot,
+    slot: Box<FrameSlot>,
     prepared: PreparedBindings,
 }
 
@@ -187,15 +188,14 @@ impl DrawResources {
             .map_err(UntimedPasses::clone)
     }
 
-    fn finished_timings(
-        &self,
-        drawn: FrameId,
-        slots: &mut FrameSlots,
-    ) -> Result<PassTimings, UntimedPasses> {
-        self.pass_timing().map(|()| PassTimings {
-            drawn,
-            finished: slots.take_finished_timings(),
-        })
+    pub(crate) fn begin_shutdown(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.routing.begin_shutdown(wake);
+    }
+
+    pub(crate) fn poll_shutdown(&mut self) -> bool {
+        let finished = self.routing.poll_shutdown(&mut self.pipelines);
+        self.publish_pipeline_cache();
+        finished
     }
 
     pub(crate) fn draw(
@@ -204,12 +204,15 @@ impl DrawResources {
         surface: &mut SurfaceFrame<'_>,
         mut root: FrameRoot<'_>,
         queue: &mut DeviceQueue,
-        completion: FrameCompletion,
     ) -> Result<DrawnFrame, DrawError> {
         let start = ThreadCpuStamp::now();
         self.routing.start_frame(&mut self.pipelines);
         queue.poll_retired();
         surface.slots.reclaim_finished(queue)?;
+        let depth = root.target.image_count();
+        if !surface.slots.has_available_slot(depth) {
+            return Err(DrawError::TargetBusy);
+        }
         let progress = surface.slots.progress()?;
         let resident = *surface.resident;
         let packed_surface = surface.start_packing(&self.device, progress)?;
@@ -240,18 +243,13 @@ impl DrawResources {
             .map_err(VulkanDrawError::from)?;
         let externals = bound_externals(root.external.bindings(), &self.frame.external_uses)?;
         let mut submission =
-            self.prepare_submission(plan, surface, &root, queue, (path, promotion))?;
+            self.prepare_submission(plan, surface, &root, queue, (path, promotion), depth)?;
         let uploaded_bytes = self.frame.uploaded_bytes() + submission.images.level_staged_bytes();
         let drawn =
             FrameId::numbered((self.frame_ids.next_id()).map_err(VulkanDrawError::NumberFrame)?);
-        let measure_whole_frame = self.routing.observes_app_frame_gpu();
-        let timer = match &self.pass_clock {
-            Ok(clock) => {
-                submission
-                    .slot
-                    .time(drawn, clock, &self.frame.timed_spans, measure_whole_frame)?
-            }
-            Err(_untimed_frames_carry_the_reason) => None,
+        let (timer, timings_ready) = match self.frame_timer(&mut submission.slot, drawn)? {
+            Ok(timer) => (timer, Ok(())),
+            Err(untimed) => (None, Err(untimed)),
         };
         let prepared = ThreadCpuStamp::now();
         let inputs = RecordingInputs {
@@ -271,6 +269,7 @@ impl DrawResources {
         let frame = self.record(plan, surface, &mut root, queue, inputs)?;
         let submitting = Instant::now();
         let submitted = root.submit(queue, frame.recorded)?;
+        let submission_id = submitted.id();
         let frame_interval = (self.last_submitted.replace(submitting))
             .map(|prev| submitting.saturating_duration_since(prev));
         *surface.resident = path.next_resident(root.target.keeps_its_pixels());
@@ -279,9 +278,7 @@ impl DrawResources {
         (surface.images.held_mut()).commit_frame(submission.images.images(), progress);
         surface.space.commit_frame();
         let submitted_at = ThreadCpuStamp::now();
-        (surface.slots).finish(queue, submitted, submission.slot, completion)?;
-        let submitted_until_finished =
-            (completion == FrameCompletion::Awaited).then(|| submitting.elapsed());
+        surface.slots.submitted(submitted, submission.slot);
         self.note_submitted_frame(
             surface.slots,
             frame_interval,
@@ -299,10 +296,35 @@ impl DrawResources {
         Ok(DrawnFrame {
             completed: CompletedFrame {
                 metrics,
-                timings: self.finished_timings(drawn, surface.slots),
+                timings: timings_ready.map(|()| PassTimings {
+                    drawn,
+                    finished: surface.slots.take_finished_timings(),
+                }),
             },
-            submitted_until_finished,
+            submission: submission_id,
+            submitted_at: submitting,
         })
+    }
+
+    pub(crate) const fn has_timestamps(&self) -> bool {
+        self.pass_clock.is_ok()
+    }
+
+    fn frame_timer(
+        &self,
+        slot: &mut FrameSlot,
+        drawn: FrameId,
+    ) -> Result<Result<Option<FrameTimer>, UntimedPasses>, DrawError> {
+        let measure_whole_frame = self.routing.observes_app_frame_gpu();
+        match &self.pass_clock {
+            Ok(clock) => Ok(Ok(slot.time(
+                drawn,
+                clock,
+                &self.frame.timed_spans,
+                measure_whole_frame,
+            )?)),
+            Err(untimed) => Ok(Err(untimed.clone())),
+        }
     }
 
     fn note_submitted_frame(
@@ -334,6 +356,7 @@ impl DrawResources {
         root: &FrameRoot<'_>,
         queue: &mut DeviceQueue,
         (path, promotion): (FramePath, RootPromotion),
+        depth: usize,
     ) -> Result<PreparedSubmission, DrawError> {
         let (images, image_copies) = self.images.prepare(
             &self.device,
@@ -371,9 +394,13 @@ impl DrawResources {
             &self.frame.steps,
         )?;
         let (commands, mut slot) =
-            surface
+            match surface
                 .slots
-                .take(&self.device, queue, &self.pipelines.shapes().sets)?;
+                .take(&self.device, &self.pipelines.shapes().sets, depth)?
+            {
+                SlotAvailability::Ready(commands, slot) => (commands, slot),
+                SlotAvailability::AllBusy => return Err(DrawError::TargetBusy),
+            };
         let space = reserve_space(surface.space, &self.device, self.frame.space_bytes())?;
         let prepared = slot.prepare_bindings(&self.device, queue, &self.frame, &space.buffer)?;
         let mut copies = (surface.images.glyphs_mut()).prepare(

@@ -34,6 +34,22 @@ pub trait SurfaceRenderer<C: SurfaceControl, Surface, Streams> {
 
     fn retire(&mut self, surface: SurfaceId) -> Option<C>;
 
+    fn retire_completed(&mut self) -> Vec<SurfaceId> {
+        Vec::new()
+    }
+
+    fn retiring_surfaces(&self) -> Vec<SurfaceId> {
+        Vec::new()
+    }
+
+    fn begin_shutdown(&mut self) -> ShutdownProgress {
+        ShutdownProgress::finished()
+    }
+
+    fn poll_shutdown(&mut self) -> ShutdownProgress {
+        ShutdownProgress::finished()
+    }
+
     fn control_mut(&mut self, surface: SurfaceId) -> Option<&mut C>;
 
     fn set_outline(
@@ -76,6 +92,21 @@ pub trait SurfaceRenderer<C: SurfaceControl, Surface, Streams> {
     ) -> Result<CommitOutcome, Self::CommitError>;
 
     fn device_lost(&self) -> bool;
+}
+
+pub struct ShutdownProgress {
+    pub retired: Vec<SurfaceId>,
+    pub finished: bool,
+}
+
+impl ShutdownProgress {
+    #[must_use]
+    pub const fn finished() -> Self {
+        Self {
+            retired: Vec::new(),
+            finished: true,
+        }
+    }
 }
 
 pub struct AttachError<E, C, S> {

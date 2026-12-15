@@ -295,3 +295,139 @@ fn a_backend_forbidden_to_probe_routes_by_its_stored_calibration_and_never_probe
     assert_eq!(stored.measured.take(), None);
     Ok(())
 }
+
+#[test]
+fn shader_routing_begin_shutdown_and_poll_shutdown_reap_probe_link_cleanly()
+-> Result<(), DeviceTestFailure> {
+    let (device, mut queue) = open_test_device_and_queue()?;
+    let mut backend = without_a_stored_calibration(&device, ShaderProbes::Allowed)?;
+    let plan = every_class_scene()?;
+    let mut target = create_render_target(&device, &mut queue, SIDE_EXTENT)?;
+    submitted(&mut backend, &mut queue, &mut target, &plan)?;
+    queue.wait_until_idle()?;
+    submitted(&mut backend, &mut queue, &mut target, &plan)?;
+    backend.retire_surface(target.key());
+    assert!(matches!(
+        calibration_of(&mut backend),
+        Some(CalibrationState::Probing(ProbeLink {
+            handle: Some(_),
+            ..
+        }))
+    ));
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if let Err(std::sync::mpsc::SendError(())) = wake_tx.send(()) {
+            log::debug!("test shader routing shutdown wake closed");
+        }
+    });
+    backend.resources.routing.begin_shutdown(wake);
+    while !backend
+        .resources
+        .routing
+        .poll_shutdown(&mut backend.resources.pipelines)
+    {
+        wake_rx.recv()?;
+    }
+    assert!(backend.resources.routing.compiler.is_none());
+    assert!(
+        !backend
+            .resources
+            .routing
+            .calibration
+            .as_ref()
+            .is_some_and(Calibration::has_running_probe)
+    );
+    Ok(())
+}
+
+#[test]
+fn calibrated_costs_arriving_while_draining_are_published_and_reaped()
+-> Result<(), DeviceTestFailure> {
+    use crate::shader_calibration::ProbeWorker;
+    use crate::shader_routing::probe_link::ProbeRun;
+    use lavashell_actor::{mailbox, spawn_background};
+
+    let (device, queue) = open_test_device_and_queue()?;
+    let properties = device.physical_device().properties();
+    let key = CalibrationKey::of(&properties);
+    let measured = MeasuredShaderCalibration::default();
+    let store = CalibrationStore::new(key, measured.clone());
+    let mut pipelines =
+        Pipelines::new(PipelineCache::new(&device, None)?, &ProgramLayer::default())?;
+    let cache_bytes = pipelines.cache_bytes()?;
+    let (requests_tx, requests_rx) = mailbox();
+    let (replies_tx, replies_rx) = mailbox();
+    let keep_requests_open = requests_tx.clone();
+    let worker_replies = replies_tx.clone();
+    let worker_device = Arc::clone(&device);
+    let handle = spawn_background("lavashell-test-probe-drain", requests_rx, move || {
+        Ok(ProbeWorker::start(
+            worker_device,
+            cache_bytes,
+            worker_replies,
+            None,
+        ))
+    })
+    .map_err(|failure| {
+        drop(failure);
+        DeviceTestFailure::Missing("spawned test probe worker")
+    })?;
+    let mut routing = ShaderRouting {
+        partition: Arc::new(Partition::specialized()),
+        compiler: None,
+        calibration: Some(Calibration {
+            store,
+            state: CalibrationState::Probing(ProbeLink {
+                requests: Some(requests_tx),
+                replies: replies_rx,
+                handle: Some(handle),
+                run: ProbeRun::Active,
+            }),
+            reaping_probe: None,
+            workloads: HashMap::new(),
+            app_frame_pace: AppFramePace::default(),
+            frames_since_evaluation: 0,
+        }),
+        drawn_pipelines: None,
+    };
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let wake: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+        if let Err(std::sync::mpsc::SendError(())) = wake_tx.send(()) {
+            log::debug!("test draining calibration wake closed");
+        }
+    });
+    let expected_costs = smaller_groups_much_faster()?;
+    replies_tx.deliver(ProbeReply::Calibrated {
+        costs: expected_costs.clone(),
+        pipeline_bytes: Vec::new(),
+        built_pipelines: 0,
+    })?;
+    routing.begin_shutdown(wake);
+    let done_before_exit = routing.poll_shutdown(&mut pipelines);
+    let published = measured.take();
+    let restored = published
+        .as_deref()
+        .map(|record| StoredCalibration::decode(record, &key));
+    assert_eq!(
+        restored,
+        Some(Ok(StoredCalibration {
+            costs: expected_costs,
+            members: Partition::specialized().members(),
+        }))
+    );
+    drop(keep_requests_open);
+    drop(replies_tx);
+    let mut finished = done_before_exit;
+    while !finished {
+        wake_rx.recv()?;
+        finished = routing.poll_shutdown(&mut pipelines);
+    }
+    assert!(
+        !routing
+            .calibration
+            .as_ref()
+            .is_some_and(Calibration::has_running_probe)
+    );
+    queue.retire_device();
+    Ok(())
+}

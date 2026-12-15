@@ -157,7 +157,9 @@ pub(super) fn setup() -> RendererSetup {
         damage: DamageMode::Tracked,
         packet_caching: PacketCaching::Enabled,
         cache_store: None,
+        cache_writers: lavashell_platform::CacheOutlets::default(),
         exported_surfaces: None,
+        gpu_progress: None,
     }
 }
 
@@ -468,4 +470,89 @@ fn a_reattachment_carries_every_setting_the_surface_had() -> Result<(), TestErro
     );
     assert_eq!(settings, [attached]);
     Ok(())
+}
+
+#[test]
+fn begin_shutdown_drains_in_flight_surface_via_fence_waiter_and_emits_retired()
+-> Result<(), TestError> {
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let progress = Outlet::new(move |()| match wake_tx.send(()) {
+        Ok(()) => Ok(()),
+        Err(std::sync::mpsc::SendError(())) => Err(Closed),
+    });
+    let shutdown_setup = RendererSetup {
+        gpu_progress: Some(progress),
+        ..setup()
+    };
+    let events = RecordedEvents::default();
+    let mut state = RendererState::new(
+        &HeadlessPresentation::with_surfaces(),
+        &registered(),
+        &shutdown_setup,
+    )?;
+    attach_recording(&mut state, &events)?;
+    let drawn = state.draw(surface()?, frame(1, &SurfaceState::default()), &scene()?)?;
+    assert_eq!(drawn.outcome, FrameOutcome::Shown);
+
+    let first = state.begin_shutdown();
+    let mut retired = first.retired;
+    let mut finished = first.finished;
+    while !finished {
+        wake_rx.recv()?;
+        let progress = state.poll_shutdown();
+        retired.extend(progress.retired);
+        finished = progress.finished;
+    }
+    assert_eq!(retired, [surface()?]);
+    assert_eq!(state.retiring_surfaces(), Vec::<SurfaceId>::new());
+    drop(state);
+    Ok(())
+}
+
+#[test]
+fn detaching_a_surface_on_an_idle_renderer_wakes_and_completes_retirement() -> Result<(), TestError>
+{
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    let progress = Outlet::new(move |()| match wake_tx.send(()) {
+        Ok(()) => Ok(()),
+        Err(std::sync::mpsc::SendError(())) => Err(Closed),
+    });
+    let idle_setup = RendererSetup {
+        gpu_progress: Some(progress),
+        ..setup()
+    };
+    let events = RecordedEvents::default();
+    let mut state = RendererState::new(
+        &HeadlessPresentation::with_surfaces(),
+        &registered(),
+        &idle_setup,
+    )?;
+    attach_recording(&mut state, &events)?;
+    let drawn = state.draw(surface()?, frame(1, &SurfaceState::default()), &scene()?)?;
+    assert_eq!(drawn.outcome, FrameOutcome::Shown);
+
+    assert!(state.retire(surface()?).is_some());
+    let mut retired = state.retire_completed();
+    while !state.retiring_surfaces().is_empty() {
+        wake_rx.recv()?;
+        retired.extend(state.retire_completed());
+    }
+    assert_eq!(state.retiring_surfaces(), Vec::<SurfaceId>::new());
+    if !retired.is_empty() {
+        assert_eq!(retired, [surface()?]);
+    }
+    drop(state);
+    Ok(())
+}
+
+pub(super) fn stop_cache_writer(
+    writer: &mut lavashell_platform::CacheWriter,
+) -> lavashell_actor::JoinAttempt<Result<(), lavashell_actor::JoinError<Infallible>>> {
+    writer.request_stop();
+    loop {
+        match writer.try_join() {
+            lavashell_actor::JoinAttempt::Running => writer.wait_until_joinable(),
+            ended => return ended,
+        }
+    }
 }

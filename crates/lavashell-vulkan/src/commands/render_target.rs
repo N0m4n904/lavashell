@@ -14,6 +14,7 @@ use ash::vk;
 pub use error::RenderTargetError;
 use lavashell_ids::{ExternalImageId, SurfaceKey};
 use std::collections::HashMap;
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -67,6 +68,7 @@ enum TargetSync {
     Kept {
         resting: ImageState,
         ready: Arc<Semaphore>,
+        image_count: NonZeroUsize,
     },
     Presenting {
         acquired: AcquiredImage,
@@ -76,6 +78,7 @@ enum TargetSync {
         entry: ImageState,
         exit: ImageState,
         stage: HostedStage,
+        image_count: NonZeroUsize,
     },
 }
 
@@ -143,6 +146,7 @@ impl RenderTarget {
                 entry,
                 exit,
                 stage: HostedStage::Signaled(ready),
+                image_count: NonZeroUsize::MIN,
             },
             external: HashMap::new(),
             _lent_by: None,
@@ -199,6 +203,27 @@ impl RenderTarget {
     #[must_use]
     pub const fn keeps_its_pixels(&self) -> bool {
         matches!(self.sync, TargetSync::Kept { .. })
+    }
+
+    #[must_use]
+    pub const fn with_image_count(mut self, count: NonZeroUsize) -> Self {
+        match &mut self.sync {
+            TargetSync::Kept { image_count, .. } | TargetSync::Hosted { image_count, .. } => {
+                *image_count = count;
+            }
+            TargetSync::Presenting { .. } => {}
+        }
+        self
+    }
+
+    #[must_use]
+    pub fn image_count(&self) -> usize {
+        match &self.sync {
+            TargetSync::Presenting { acquired, .. } => acquired.swapchain_image_count(),
+            TargetSync::Kept { image_count, .. } | TargetSync::Hosted { image_count, .. } => {
+                image_count.get()
+            }
+        }
     }
 
     #[must_use]
@@ -261,6 +286,7 @@ impl Recording {
                 entry,
                 exit,
                 stage: HostedStage::Signaled(_),
+                ..
             } => {
                 self.track(&target.image, *entry)?;
                 *exit
@@ -366,7 +392,11 @@ impl Recorded {
             image: claim,
             color_space,
             refresh_cycle: None,
-            sync: TargetSync::Kept { resting, ready },
+            sync: TargetSync::Kept {
+                resting,
+                ready,
+                image_count: NonZeroUsize::MIN,
+            },
             external: HashMap::new(),
             _lent_by: lent_by,
         };

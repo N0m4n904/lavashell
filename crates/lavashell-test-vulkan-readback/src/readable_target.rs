@@ -7,6 +7,7 @@ use lavashell_vulkan::{
     ColorFormat, Commands, Device, DeviceQueue, Error, ExternalRelease, ImageState, LentRelease,
     QueueFamily, Recorded, Recording, RenderTarget, RenderTargetError,
 };
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 const HOSTED_ENTRY: ImageState =
@@ -103,6 +104,12 @@ impl ReadableTarget {
             image,
             sync,
         })
+    }
+
+    #[must_use]
+    pub fn with_image_count(mut self, count: NonZeroUsize) -> Self {
+        self.target = self.target.with_image_count(count);
+        self
     }
 
     pub fn draw<T>(

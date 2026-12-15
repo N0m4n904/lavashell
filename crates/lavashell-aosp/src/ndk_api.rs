@@ -179,14 +179,14 @@ impl ForeignImports for Ndk {
         gpu: &mut VulkanRenderer,
         imports: &[Rc<ForeignImport>],
     ) -> Result<Option<OwnedFd>, RendererError> {
-        importer.release(gpu.queue_mut(), imports.iter().map(Rc::as_ref))
+        importer.release(gpu.queue_mut()?, imports.iter().map(Rc::as_ref))
     }
 
     fn completion(
         importer: &ForeignImporter,
         gpu: &mut VulkanRenderer,
     ) -> Result<Completion, RendererError> {
-        importer.completion(gpu.queue_mut())
+        importer.completion(gpu.queue_mut()?)
     }
 
     fn completion_status(completion: &Completion) -> Result<CompletionStatus, RendererError> {
@@ -194,7 +194,7 @@ impl ForeignImports for Ndk {
     }
 
     fn poll(importer: &mut ForeignImporter, gpu: &mut VulkanRenderer) -> Result<(), RendererError> {
-        importer.poll(gpu.queue_mut())
+        importer.poll(gpu.queue_mut()?)
     }
 
     fn copy_release_fence(_: &ForeignImporter, fence: &OwnedFd) -> std::io::Result<OwnedFd> {

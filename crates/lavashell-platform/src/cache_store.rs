@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use envelope::{open_verified_body, seal_body};
+use lavashell_enum_values::enum_with_values;
 use lavashell_error_chain::erased_failure::ErasedFailure;
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 use std::error::Error;
@@ -11,11 +12,14 @@ pub use envelope::CacheDefect;
 
 mod envelope;
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum CacheEntry {
-    PipelineCache,
-    ShaderCalibration,
-    DrawnPipelines,
+enum_with_values! {
+    #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+    pub enum CacheEntry {
+        PipelineCache,
+        ShaderCalibration,
+        DrawnPipelines,
+    }
+    pub const ALL;
 }
 
 impl CacheEntry {

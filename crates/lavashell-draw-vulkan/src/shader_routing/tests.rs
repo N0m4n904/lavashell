@@ -7,7 +7,6 @@ mod format_workloads;
 mod observed_prebuild;
 
 use super::*;
-use crate::frame_slots::FrameCompletion;
 use crate::pipelines::WORKING_FORMAT;
 use crate::shader_calibration::{CalibrationKey, CalibrationStore};
 use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
@@ -235,8 +234,10 @@ fn awaited(
     target: &mut RenderTarget,
     plan: &ExecutionPlan,
 ) -> Result<(), DeviceTestFailure> {
-    let drawn = backend.draw_frame(target, queue, plan, FrameCompletion::Awaited)?;
-    assert!(drawn.submitted_until_finished.is_some());
+    let drawn = backend.draw_frame(target, queue, plan)?;
+    assert!(drawn.submission.is_some());
+    queue.wait_until_idle()?;
+    drop(backend.reclaim_surface_timings(queue, target.key())?);
     Ok(())
 }
 
@@ -381,8 +382,8 @@ fn submitted(
     target: &mut RenderTarget,
     plan: &ExecutionPlan,
 ) -> Result<(), DeviceTestFailure> {
-    let drawn = backend.draw_frame(target, queue, plan, FrameCompletion::Submitted)?;
-    assert!(drawn.submitted_until_finished.is_none());
+    let drawn = backend.draw_frame(target, queue, plan)?;
+    assert!(drawn.submission.is_some());
     Ok(())
 }
 

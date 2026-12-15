@@ -4,12 +4,14 @@ use crate::frame_texture_sets::{FrameTextureSets, ReservedTextureSets, TextureLa
 use crate::pipelines::{Pipelines, SetLayouts};
 use crate::resources::{GrowingBuffer, ReservedSets, SetPool};
 use crate::steps::{FrameData, Step};
-use lavashell_draw::{DrawError, FrameId, FrameTimings, FramesInFlight, PassTiming, TimingLabel};
+use lavashell_draw::{
+    DrawError, FrameId, FrameSlotReadiness, FrameTimings, FramesInFlight, PassTiming, TimingLabel,
+};
 use lavashell_draw_gpu::{BufferGrowth, CountedValue, TimedSpan};
 use lavashell_draw_shaders::ShaderResource;
 use lavashell_vulkan::{
     Buffer, Commands, DescriptorSet, Device, DeviceQueue, ExternalSampling, GpuTimer, ImageView,
-    SpanTime, Submitted, TimestampClock,
+    SpanTime, Status, Submitted, TimestampClock,
 };
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::num::NonZeroU32;
@@ -82,18 +84,15 @@ pub(crate) struct FrameSlot {
     frame: u64,
 }
 
-pub(crate) const FRAMES_IN_FLIGHT: usize = 2;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FrameCompletion {
-    Submitted,
-    Awaited,
+pub(crate) enum SlotAvailability {
+    Ready(Commands, Box<FrameSlot>),
+    AllBusy,
 }
 
 #[derive(Default)]
 pub(crate) struct FrameSlots {
-    idle: VecDeque<(Commands, FrameSlot)>,
-    in_flight: VecDeque<(Submitted, FrameSlot)>,
+    idle: VecDeque<(Commands, Box<FrameSlot>)>,
+    in_flight: VecDeque<(Submitted, Box<FrameSlot>)>,
     finished_timings: Vec<FrameTimings>,
     finished_app_frame_gpu: Vec<Duration>,
     taken: u64,
@@ -238,47 +237,6 @@ impl FrameSlot {
             })
             .collect::<Result<_, _>>()?;
         Ok((Some(FrameTimings { frame, passes }), whole_frame_gpu))
-    }
-
-    fn reclaim(
-        &mut self,
-        queue: &mut DeviceQueue,
-        submitted: Submitted,
-    ) -> Result<ReclaimedSlot, VulkanDrawError> {
-        let Some(SlotTimes {
-            frame,
-            labels,
-            whole_frame_span,
-            timer,
-        }) = self.times.take()
-        else {
-            let commands = waited(queue.wait_for(submitted))?;
-            self.pools.reset_per_frame()?;
-            return Ok(ReclaimedSlot {
-                commands,
-                timings: None,
-                whole_frame_gpu: None,
-            });
-        };
-        let Some(timer) = timer else {
-            let commands = waited(queue.wait_for(submitted))?;
-            self.pools.reset_per_frame()?;
-            let passes = Vec::new();
-            return Ok(ReclaimedSlot {
-                commands,
-                timings: Some(FrameTimings { frame, passes }),
-                whole_frame_gpu: None,
-            });
-        };
-        let (commands, span_times) = waited(queue.wait_for_timed(submitted, &timer))?;
-        self.pools.reset_per_frame()?;
-        let (timings, whole_frame_gpu) =
-            Self::finish_timed(frame, labels, whole_frame_span, span_times)?;
-        Ok(ReclaimedSlot {
-            commands,
-            timings,
-            whole_frame_gpu,
-        })
     }
 
     fn try_reclaim(
@@ -429,43 +387,46 @@ impl FrameSlot {
 }
 
 impl FrameSlots {
+    pub(crate) fn can_accept_frame(
+        &self,
+        depth: usize,
+    ) -> Result<FrameSlotReadiness, VulkanDrawError> {
+        if self.has_available_slot(depth) {
+            return Ok(FrameSlotReadiness::Ready);
+        }
+        match self.in_flight.front() {
+            Some((oldest, ..)) => match waited(oldest.poll_status())? {
+                Status::Complete => Ok(FrameSlotReadiness::Ready),
+                Status::Pending => Ok(FrameSlotReadiness::Busy),
+            },
+            None => Ok(FrameSlotReadiness::Ready),
+        }
+    }
+
+    pub(crate) fn has_available_slot(&self, depth: usize) -> bool {
+        let depth = depth.max(1);
+        !self.idle.is_empty() || self.in_flight.len() < depth
+    }
+
     pub(crate) fn take(
         &mut self,
         device: &Arc<Device>,
-        queue: &mut DeviceQueue,
         sets: &SetLayouts,
-    ) -> Result<(Commands, FrameSlot), VulkanDrawError> {
-        let (commands, mut slot) = if let Some(reused) = self.take_least_recently_used(queue)? {
-            reused
-        } else {
+        depth: usize,
+    ) -> Result<SlotAvailability, VulkanDrawError> {
+        let depth = depth.max(1);
+        let (commands, mut slot) = if self.idle.len() + self.in_flight.len() < depth {
             let commands =
                 Commands::new(device).map_err(VulkanDrawError::at(BackendStep::RecordFrame))?;
-            (commands, FrameSlot::new(sets))
+            (commands, Box::new(FrameSlot::new(sets)))
+        } else if let Some(idle) = self.idle.pop_front() {
+            idle
+        } else {
+            return Ok(SlotAvailability::AllBusy);
         };
         slot.frame = self.taken;
         self.taken += 1;
-        Ok((commands, slot))
-    }
-
-    fn take_least_recently_used(
-        &mut self,
-        queue: &mut DeviceQueue,
-    ) -> Result<Option<(Commands, FrameSlot)>, VulkanDrawError> {
-        if self.idle.len() + self.in_flight.len() < FRAMES_IN_FLIGHT {
-            return Ok(None);
-        }
-        if let Some(idle) = self.idle.pop_front() {
-            return Ok(Some(idle));
-        }
-        (self.in_flight.pop_front())
-            .map(|(oldest, mut slot)| {
-                let reclaimed = slot.reclaim(queue, oldest)?;
-                self.finished_timings.extend(reclaimed.timings);
-                self.finished_app_frame_gpu
-                    .extend(reclaimed.whole_frame_gpu);
-                Ok((reclaimed.commands, slot))
-            })
-            .transpose()
+        Ok(SlotAvailability::Ready(commands, slot))
     }
 
     pub(crate) fn reclaim_finished(
@@ -486,14 +447,8 @@ impl FrameSlots {
         Ok(())
     }
 
-    fn waits_for_the_oldest(&self) -> bool {
-        self.idle.is_empty() && self.in_flight.len() >= FRAMES_IN_FLIGHT
-    }
-
     pub(crate) fn progress(&self) -> Result<FramesInFlight, DrawError> {
-        let first_unfinished = (self.in_flight)
-            .get(usize::from(self.waits_for_the_oldest()))
-            .map_or(self.taken, |(_, slot)| slot.frame);
+        let first_unfinished = (self.in_flight.front()).map_or(self.taken, |(_, slot)| slot.frame);
         FramesInFlight::new(self.taken, first_unfinished)
     }
 
@@ -502,38 +457,8 @@ impl FrameSlots {
         first_unfinished > 0
     }
 
-    pub(crate) fn finish(
-        &mut self,
-        queue: &mut DeviceQueue,
-        submitted: Submitted,
-        slot: FrameSlot,
-        completion: FrameCompletion,
-    ) -> Result<(), VulkanDrawError> {
-        match completion {
-            FrameCompletion::Awaited => self.completed(queue, submitted, slot),
-            FrameCompletion::Submitted => {
-                self.submitted(submitted, slot);
-                Ok(())
-            }
-        }
-    }
-
-    fn submitted(&mut self, submitted: Submitted, slot: FrameSlot) {
+    pub(crate) fn submitted(&mut self, submitted: Submitted, slot: Box<FrameSlot>) {
         self.in_flight.push_back((submitted, slot));
-    }
-
-    fn completed(
-        &mut self,
-        queue: &mut DeviceQueue,
-        submitted: Submitted,
-        mut slot: FrameSlot,
-    ) -> Result<(), VulkanDrawError> {
-        let reclaimed = slot.reclaim(queue, submitted)?;
-        self.finished_timings.extend(reclaimed.timings);
-        self.finished_app_frame_gpu
-            .extend(reclaimed.whole_frame_gpu);
-        self.idle.push_back((reclaimed.commands, slot));
-        Ok(())
     }
 
     pub(crate) fn take_finished_timings(&mut self) -> Vec<FrameTimings> {

@@ -3,17 +3,17 @@ use crate::VulkanDrawBackend;
 use crate::draw::{DrawnFrame, SurfaceFrame};
 use crate::external_sampling::SampledBindings;
 use crate::frame_root::FrameRoot;
-use crate::frame_slots::{FRAMES_IN_FLIGHT, FrameCompletion};
 use crate::output_encode::{OutputImage, SurfaceOutput, surface_encoding};
 use crate::surface_state::{ResidentRootSpace, SurfaceState};
 use ash::vk;
 use lavashell_draw::{
-    CanvasBackend, CompletedFrame, DrawError, ExecutionPlan, OutputColorSpace, PixelExtent,
-    SurfaceBackend, SurfaceHistory, UntimedPasses,
+    CanvasBackend, CompletedFrame, DrawError, ExecutionPlan, FrameSlotReadiness, FrameTimings,
+    OutputColorSpace, PixelExtent, SurfaceBackend, SurfaceHistory, UntimedPasses,
 };
 use lavashell_ids::SurfaceKey;
 use lavashell_vulkan::{DeviceQueue, QueuedTarget, RenderTarget};
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 
 pub(crate) struct RenderSurface {
     pub(crate) state: SurfaceState,
@@ -33,15 +33,22 @@ impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR> for VulkanDrawBacken
             Some(_) | None => SurfaceHistory::Empty,
         }
     }
-
-    fn max_frames_in_flight(&self) -> Option<usize> {
-        Some(FRAMES_IN_FLIGHT)
-    }
 }
 
 impl CanvasBackend<QueuedTarget<'_>> for VulkanDrawBackend {
     fn pass_timing(&self) -> Result<(), UntimedPasses> {
         self.resources.pass_timing()
+    }
+
+    fn frame_slot_readiness(
+        &self,
+        surface: SurfaceKey,
+        depth: usize,
+    ) -> Result<FrameSlotReadiness, DrawError> {
+        match self.renders.get(&surface) {
+            Some(rendered) => Ok(rendered.state.slots.can_accept_frame(depth)?),
+            None => Ok(FrameSlotReadiness::Ready),
+        }
     }
 
     fn execute_plan(
@@ -50,12 +57,19 @@ impl CanvasBackend<QueuedTarget<'_>> for VulkanDrawBackend {
         plan: &ExecutionPlan,
     ) -> Result<CompletedFrame, DrawError> {
         let (target, queue) = target.parts_mut();
-        (self.draw_frame(target, queue, plan, FrameCompletion::Submitted))
-            .map(|drawn| drawn.completed)
+        (self.draw_frame(target, queue, plan)).map(|drawn| drawn.completed)
     }
 
     fn retire(&mut self, surface: &SurfaceKey) {
         self.retire_surface(surface);
+    }
+
+    fn begin_shutdown(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        self.resources.begin_shutdown(wake);
+    }
+
+    fn poll_shutdown(&mut self) -> bool {
+        self.resources.poll_shutdown()
     }
 }
 
@@ -65,7 +79,6 @@ impl VulkanDrawBackend {
         target: &mut RenderTarget,
         queue: &mut DeviceQueue,
         plan: &ExecutionPlan,
-        completion: FrameCompletion,
     ) -> Result<DrawnFrame, DrawError> {
         let resources = &mut self.resources;
         let output = OutputImage::of(target, &resources.device)?;
@@ -100,6 +113,27 @@ impl VulkanDrawBackend {
             output,
             encoded,
         };
-        resources.draw(plan, &mut frame, root, queue, completion)
+        resources.draw(plan, &mut frame, root, queue)
+    }
+
+    pub(crate) fn reclaim_surface_timings(
+        &mut self,
+        queue: &mut DeviceQueue,
+        surface: &SurfaceKey,
+    ) -> Result<Vec<FrameTimings>, DrawError> {
+        let Some(rendered) = self.renders.get_mut(surface) else {
+            return Ok(Vec::new());
+        };
+        rendered.state.slots.reclaim_finished(queue)?;
+        let app_frame_gpu = rendered.state.slots.take_finished_app_frame_gpu();
+        if rendered.state.slots.finished_a_frame() {
+            let has_timestamps = self.resources.has_timestamps();
+            self.resources.routing.note_frame_finished(
+                &mut self.resources.pipelines,
+                &app_frame_gpu,
+                has_timestamps,
+            );
+        }
+        Ok(rendered.state.slots.take_finished_timings())
     }
 }

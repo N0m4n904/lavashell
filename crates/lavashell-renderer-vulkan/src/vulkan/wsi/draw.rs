@@ -7,7 +7,7 @@ use crate::Error;
 use ash::vk;
 use lavashell_core::frame::FrameTime;
 use lavashell_core::prelude::PixelSize;
-use lavashell_draw::{DrawError, SurfaceBackend};
+use lavashell_draw::{DrawError, FrameSlotReadiness, SurfaceBackend};
 use lavashell_vulkan::{
     Acquisition, DeviceQueue, Fit, PresentTiming, Presented, QueuedTarget, RenderTarget, Submission,
 };
@@ -95,7 +95,15 @@ impl SurfaceTarget {
             presentation_time,
             tracked_frame,
         } = schedule;
-        if chain.frame_slot(queue, backend.max_frames_in_flight())? == FrameSlot::Busy {
+        let slot_readiness = match backend.frame_slot_readiness(chain.key.clone(), chain.depth) {
+            Ok(readiness) => readiness,
+            Err(error) => {
+                queue.poll_retired();
+                return Err(Error::DrawFrame(error));
+            }
+        };
+        if chain.frame_slot(queue)? == FrameSlot::Busy || slot_readiness == FrameSlotReadiness::Busy
+        {
             self.collect_feedback(chain, queue);
             return Ok(DrawnFrame::Skipped(SkippedFrame::ImageNotReady));
         }
@@ -115,7 +123,15 @@ impl SurfaceTarget {
         let color_space = chain.swapchain.request().format.color_space;
         let mut target = RenderTarget::presenting(chain.key.clone(), acquired, color_space)
             .with_refresh_cycle(chain.refresh_cycle);
-        let painted = draw(backend, &mut target.on(queue)).map_err(Error::DrawFrame)?;
+        let painted = match draw(backend, &mut target.on(queue)) {
+            Ok(painted) => painted,
+            Err(DrawError::TargetBusy) => {
+                drop(target);
+                self.collect_feedback(chain, queue);
+                return Ok(DrawnFrame::Skipped(SkippedFrame::ImageNotReady));
+            }
+            Err(error) => return Err(Error::DrawFrame(error)),
+        };
         let finished = target.into_presentation().map_err(Error::FinishDrawing)?;
         self.presentation = self.presentation.after_submission(presentation_time);
         let (tracked, timing) = if chain.swapchain.supports_display_timing() {

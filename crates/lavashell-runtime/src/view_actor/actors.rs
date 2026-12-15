@@ -2,22 +2,29 @@
 use super::stop::StopPart;
 use super::{Stopped, ViewError, ViewInput, observer};
 use crate::controls_actor::{PlatformControlsError, SurfaceControls};
+use crate::failures::log_failure_to_stop;
 use crate::renderer_actor::{PlatformRendererError, Renderer, RendererInput, RendererStopped};
 use crate::run::RunError;
 use crate::scene_pipeline::{self, BuiltSurface, ScenePipeline};
 use crate::scheduler::RedrawPolicy;
 use crate::scheduler_actor::{self, SchedulerRun};
 use crate::start_failure::StartFailure;
-use crate::stoppable_actor::{StartedActors, StoppableActor};
+use crate::stoppable_actor::{StartedActors, StartedCacheWriter, StoppableActor};
 use lavashell_actor::{ActorHome, Clock, Closed, JoinAttempt, JoinError, Outlet, Sender};
 use lavashell_core::surface::SurfaceId;
-use lavashell_platform::{FrameWorkHints, RenderedPlatform, RendererSetup, Reports};
+use lavashell_error_chain::message_chain;
+use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
+use lavashell_platform::{
+    CacheEntry, CacheError, CacheStorage, CacheWriter, FrameWorkHints, RenderedPlatform,
+    RendererSetup, Reports,
+};
 use std::sync::Arc;
 
 pub(super) struct Actors<P: RenderedPlatform> {
     pub(super) scene: ScenePipeline,
     pub(super) attached: AttachedSurfaces<P>,
     pub(super) scheduler: SchedulerRun,
+    cache_writers: Vec<StartedCacheWriter>,
 }
 
 pub(super) enum AttachedSurfaces<P: RenderedPlatform> {
@@ -59,7 +66,7 @@ impl<P: RenderedPlatform> Actors<P> {
     ) -> Result<Self, StartFailure<P>> {
         let ActorSetup {
             backend,
-            renderer: renderer_setup,
+            renderer: mut renderer_setup,
             redraw,
             frame_work_hints,
         } = setup;
@@ -84,7 +91,11 @@ impl<P: RenderedPlatform> Actors<P> {
                 ));
             }
         };
+        let mut cache_writers = Vec::new();
         let attached = if let Some(backend) = backend {
+            if let Some(store) = renderer_setup.cache_store.clone() {
+                cache_writers = start_cache_writers(home, &store, &mut renderer_setup);
+            }
             let outputs = observer(inbox, ViewInput::Renderer, Stopped::Renderer);
             let started = Renderer::start(
                 home,
@@ -97,7 +108,10 @@ impl<P: RenderedPlatform> Actors<P> {
             match started {
                 Ok(renderer) => AttachedSurfaces::Rendered(renderer),
                 Err(error) => {
-                    let started = StartedActors::default().with(scheduler).with(scene);
+                    let mut started = StartedActors::default().with(scheduler).with(scene);
+                    for writer in cache_writers {
+                        started = started.with(writer);
+                    }
                     return Err(StartFailure::after_starting(
                         RunError::StartRenderer(error),
                         started,
@@ -124,15 +138,20 @@ impl<P: RenderedPlatform> Actors<P> {
             scene,
             attached,
             scheduler,
+            cache_writers,
         })
     }
 
     pub(super) fn into_started(self) -> StartedActors {
-        let started = match self.attached {
+        let mut started = match self.attached {
             AttachedSurfaces::Rendered(renderer) => StartedActors::default().with(renderer),
             AttachedSurfaces::Unrendered(controls) => StartedActors::default().with(controls),
         };
-        started.with(self.scheduler).with(self.scene)
+        started = started.with(self.scheduler).with(self.scene);
+        for writer in self.cache_writers {
+            started = started.with(writer);
+        }
+        started
     }
 
     pub(super) fn reports(
@@ -164,15 +183,21 @@ impl<P: RenderedPlatform> Actors<P> {
             (StopPart::Attached, AttachedSurfaces::Unrendered(controls)) => controls.request_stop(),
             (StopPart::Scheduler, _) => self.scheduler.request_stop(),
             (StopPart::Scene, _) => self.scene.request_stop(),
+            (StopPart::CacheWriters, _) => {
+                for writer in &mut self.cache_writers {
+                    writer.request_stop();
+                }
+            }
         }
     }
 
-    pub(super) fn notice_of(&self, part: StopPart) -> Stopped {
+    pub(super) fn notice_of(&self, part: StopPart) -> Option<Stopped> {
         match (part, &self.attached) {
-            (StopPart::Attached, AttachedSurfaces::Rendered(_)) => Stopped::Renderer,
-            (StopPart::Attached, AttachedSurfaces::Unrendered(_)) => Stopped::Controls,
-            (StopPart::Scheduler, _) => Stopped::Scheduler,
-            (StopPart::Scene, _) => Stopped::Scene,
+            (StopPart::Attached, AttachedSurfaces::Rendered(_)) => Some(Stopped::Renderer),
+            (StopPart::Attached, AttachedSurfaces::Unrendered(_)) => Some(Stopped::Controls),
+            (StopPart::Scheduler, _) => Some(Stopped::Scheduler),
+            (StopPart::Scene, _) => Some(Stopped::Scene),
+            (StopPart::CacheWriters, _) => None,
         }
     }
 
@@ -182,7 +207,10 @@ impl<P: RenderedPlatform> Actors<P> {
             AttachedSurfaces::Unrendered(controls) => controls.wake_when_joinable(wake.clone()),
         }
         self.scheduler.wake_when_joinable(wake.clone());
-        self.scene.wake_when_joinable(wake);
+        self.scene.wake_when_joinable(wake.clone());
+        for writer in &self.cache_writers {
+            writer.wake_when_joinable(wake.clone());
+        }
     }
 
     pub(super) fn try_join_into(&mut self, part: StopPart, stops: &mut ActorStops<P>) -> bool {
@@ -195,6 +223,18 @@ impl<P: RenderedPlatform> Actors<P> {
             }
             (StopPart::Scheduler, _) => record_end(&mut self.scheduler, &mut stops.scheduler),
             (StopPart::Scene, _) => record_end(&mut self.scene, &mut stops.scene),
+            (StopPart::CacheWriters, _) => {
+                self.cache_writers
+                    .retain_mut(|writer| match writer.try_join() {
+                        JoinAttempt::Running => true,
+                        JoinAttempt::Ended(stopped) => {
+                            log_failure_to_stop(stopped);
+                            false
+                        }
+                        JoinAttempt::AlreadyJoined => false,
+                    });
+                self.cache_writers.is_empty()
+            }
         }
     }
 
@@ -229,4 +269,53 @@ fn record_end<A: StoppableActor>(actor: &mut A, end: &mut Option<Result<(), A::E
         }
         JoinAttempt::AlreadyJoined => true,
     }
+}
+
+fn start_cache_writers(
+    home: &ActorHome,
+    store: &CacheStorage,
+    setup: &mut RendererSetup,
+) -> Vec<StartedCacheWriter> {
+    let mut writers = Vec::new();
+    for entry in CacheEntry::ALL {
+        let slot = store.slot(entry);
+        let stored = match slot.read() {
+            Ok(bytes) => bytes,
+            Err(failure) => {
+                log::warn!(
+                    "the {entry} cache entry cannot be read at startup, so the app rebuilds it; \
+                     the cause: {}. {}",
+                    message_chain(&failure),
+                    failure.next_step()
+                );
+                None
+            }
+        };
+        match CacheWriter::start_on(home, slot, stored, warn_of_failed_write) {
+            Ok(writer) => {
+                if let Some(outlet) = writer.outlet() {
+                    setup.cache_writers.set(entry, outlet);
+                }
+                writers.push(StartedCacheWriter(writer));
+            }
+            Err(failure) => {
+                log::warn!(
+                    "the runtime cannot start the thread that writes the {entry} cache entry; the \
+                     cause: {}. {}",
+                    message_chain(&failure),
+                    NextStep::FreeSystemResources
+                );
+            }
+        }
+    }
+    writers
+}
+
+fn warn_of_failed_write(failure: CacheError) {
+    let next_step = failure.next_step();
+    log::warn!(
+        "a cache entry cannot be written, so the app rebuilds it at the next start; the cause: \
+         {}. {next_step}",
+        message_chain(failure)
+    );
 }

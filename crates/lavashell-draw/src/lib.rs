@@ -37,8 +37,8 @@ mod tests;
 
 pub use backend::{
     BackendFactory, BackendLayer, CanvasBackend, CompletedFrame, FrameCpuTime, FrameMetrics,
-    SelectedBackend, SubmissionTimes, SurfaceBackend, SurfaceHistory, register_backend,
-    select_backend,
+    FrameSlotReadiness, SelectedBackend, SubmissionTimes, SurfaceBackend, SurfaceHistory,
+    register_backend, select_backend,
 };
 #[cfg(target_arch = "wasm32")]
 pub use backend::{

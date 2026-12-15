@@ -1,12 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-only
 mod pace;
 
+use super::super::super::probe_link::ProbeRun;
 use super::super::super::*;
 use super::super::{
     SIDE, SIDE_EXTENT, awaited, smaller_groups_much_faster, solid, without_a_stored_calibration,
 };
 use super::{clipped_scene, drive_until_compiled, rect_scene, shape_key};
-use crate::frame_slots::FrameCompletion;
 use crate::pipelines::{Pipelines, TargetFormat};
 use crate::shader_calibration::{CalibrationKey, ProbeReply, ProbeRequest, StoredCalibration};
 use crate::test_device::{
@@ -22,7 +22,6 @@ use lavashell_draw_shaders::{BlendRoute, Brushing, MenuGroup, MenuGroups, Shader
 use lavashell_enum_values::FlagSet;
 use lavashell_vulkan::{MeasuredShaderCalibration, PipelineCache, ShaderProbes};
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 struct ControlledProbe {
     link: ProbeLink,
@@ -34,10 +33,10 @@ fn controlled_probe() -> ControlledProbe {
     let (requests_tx, requests_rx) = mailbox();
     let (replies_tx, replies_rx) = mailbox();
     let link = ProbeLink {
-        cancelled: Arc::new(AtomicBool::new(false)),
         requests: Some(requests_tx),
         replies: replies_rx,
         handle: None,
+        run: ProbeRun::Active,
     };
     ControlledProbe {
         link,
@@ -278,16 +277,13 @@ fn caller_whole_frame_timings_exclude_internal_calibration_span() -> Result<(), 
     let timed_plan = FramePlanner::default().plan(draft.finish_borrowed())?;
 
     let mut target = create_render_target(&device, &mut queue, SIDE_EXTENT)?;
-    let drawn_frame = backend.draw_frame(
-        &mut target,
-        &mut queue,
-        &timed_plan,
-        FrameCompletion::Awaited,
-    )?;
+    let drawn_frame = backend.draw_frame(&mut target, &mut queue, &timed_plan)?;
+    queue.wait_until_idle()?;
+    let finished = backend.reclaim_surface_timings(&mut queue, target.key())?;
 
-    if let Ok(pass_timings) = drawn_frame.completed.timings {
-        assert_eq!(pass_timings.finished.len(), 1);
-        let passes = &pass_timings.finished[0].passes;
+    if drawn_frame.completed.timings.is_ok() {
+        assert_eq!(finished.len(), 1);
+        let passes = &finished[0].passes;
         assert_eq!(passes.len(), 1);
         assert_eq!(passes[0].label, caller_label);
     }

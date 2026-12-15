@@ -34,7 +34,7 @@ use lavashell_vulkan::{
     Device, DeviceQueue, HostImage, HostOwnedImage, ImageDescription, ImageState, QueueFamily,
     Semaphore, SignaledSemaphore,
 };
-use std::{cell::RefCell, convert::Infallible, sync::Arc, time::Duration};
+use std::{cell::RefCell, convert::Infallible, num::NonZeroUsize, sync::Arc, time::Duration};
 
 pub struct LavashellOverlayPlugin {
     painting: OverlayPainting,
@@ -179,7 +179,7 @@ impl GpuOverlay {
         } = self;
         let texture = view.main_texture();
         let color_space = color_space(texture.format())?;
-        forget_textures_left_behind(hosted, gpu, view)?;
+        let image_count = forget_textures_left_behind(hosted, gpu, view)?;
         let hosted = hosted_image(hosted, device, texture)?;
         signal_on_queue(queue, ready.handle())?;
         let host_started = ThreadCpuStamp::now();
@@ -214,8 +214,8 @@ impl GpuOverlay {
         let replaced_by_the_host = || Ok::<_, Infallible>(SurfaceContents::Outdated);
         let plan = (painter.plan_frame(paint, request, replaced_by_the_host))
             .map_err(Error::OverlayPlan)?;
-        let completed =
-            (gpu.draw(device_queue, image, color_space, plan)).map_err(Error::OverlayDraw)?;
+        let completed = (gpu.draw(device_queue, image, color_space, image_count, plan))
+            .map_err(Error::OverlayDraw)?;
         Ok(OverlayTiming {
             submit: cpu_time_since(started),
             host_flush,
@@ -323,14 +323,15 @@ fn forget_textures_left_behind(
     hosted: &mut Vec<HostOwnedImage>,
     gpu: &mut EmbeddedVulkanRenderer,
     view: &ViewTarget,
-) -> Result<(), Error> {
-    let held = [view.main_texture(), view.main_texture_other()].map(|texture| image_of(texture));
-    let held = held.into_iter().collect::<Result<Vec<_>, _>>()?;
+) -> Result<NonZeroUsize, Error> {
+    let main = image_of(view.main_texture())?;
+    let other = image_of(view.main_texture_other())?;
+    let held = [main, other];
     let left_behind = hosted.extract_if(.., |image| !held.contains(&image.handle()));
     if left_behind.count() > 0 {
         gpu.forget_host_images();
     }
-    Ok(())
+    Ok(NonZeroUsize::MIN.saturating_add(usize::from(main != other)))
 }
 
 fn hosted_image<'hosted>(

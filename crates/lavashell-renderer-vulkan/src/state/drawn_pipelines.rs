@@ -1,31 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::{LoadedCache, load_cache_entry};
+use lavashell_actor::Outlet;
 use lavashell_error_chain::message_chain;
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
-use lavashell_platform::{CacheError, CacheSlot, CacheWriter};
+use lavashell_platform::{CacheEntry, CacheError, RendererSetup};
 use lavashell_vulkan::{OfferedDrawnPipelines, RecordedDrawnPipelines};
 
 pub(super) struct StoredDrawnPipelines {
-    slot: CacheSlot,
     bytes: Option<Vec<u8>>,
 }
 
 pub(super) struct PersistedDrawnPipelines {
     recorded: RecordedDrawnPipelines,
-    writer: CacheWriter,
+    writer: Outlet<Vec<u8>>,
+}
+
+fn log_read_failure(failure: &CacheError) {
+    log::warn!(
+        "the drawn pipelines cache entry cannot be used, so the renderer builds its \
+         pipelines on demand; the cause: {}. {}",
+        message_chain(failure),
+        failure.next_step()
+    );
 }
 
 impl StoredDrawnPipelines {
-    pub(super) fn read(slot: CacheSlot) -> Self {
-        let bytes = slot.read().unwrap_or_else(|failure| {
-            log::warn!(
-                "the drawn pipelines cache entry cannot be used, so the renderer builds its \
-                 pipelines on demand; the cause: {}. {}",
-                message_chain(&failure),
-                failure.next_step()
-            );
-            None
-        });
-        Self { slot, bytes }
+    pub(super) fn load(setup: &RendererSetup) -> Option<LoadedCache<Self>> {
+        load_cache_entry(
+            setup,
+            CacheEntry::DrawnPipelines,
+            log_read_failure,
+            |bytes| Self { bytes },
+        )
     }
 
     pub(super) fn offer(&self, offered: &mut OfferedDrawnPipelines) {
@@ -34,33 +40,17 @@ impl StoredDrawnPipelines {
         }
     }
 
-    pub(super) fn open(self, offered: &OfferedDrawnPipelines) -> Option<PersistedDrawnPipelines> {
-        match CacheWriter::start(self.slot, self.bytes, warn_of_failed_write) {
-            Ok(writer) => Some(PersistedDrawnPipelines {
-                recorded: offered.recorded().clone(),
-                writer,
-            }),
-            Err(failure) => {
-                log::warn!(
-                    "the renderer cannot start the thread that writes its drawn pipelines \
-                     manifest, so it builds its pipelines on demand at the next start; the cause: \
-                     {}. {}",
-                    message_chain(&failure),
-                    NextStep::FreeSystemResources
-                );
-                None
-            }
-        }
+    pub(super) fn open(
+        self,
+        offered: &OfferedDrawnPipelines,
+        writer: Option<Outlet<Vec<u8>>>,
+    ) -> Option<PersistedDrawnPipelines> {
+        drop(self);
+        writer.map(|writer| PersistedDrawnPipelines {
+            recorded: offered.recorded().clone(),
+            writer,
+        })
     }
-}
-
-fn warn_of_failed_write(failure: CacheError) {
-    let next_step = failure.next_step();
-    log::warn!(
-        "the drawn pipelines cache entry cannot be written, so the app builds its pipelines on \
-         demand at the next start; the cause: {}. {next_step}",
-        message_chain(failure)
-    );
 }
 
 impl PersistedDrawnPipelines {
@@ -68,11 +58,11 @@ impl PersistedDrawnPipelines {
         let Some(manifest) = self.recorded.take() else {
             return;
         };
-        if let Err(stopped) = self.writer.replace(manifest) {
+        if let Err(closed) = self.writer.push(manifest) {
             log::warn!(
                 "the renderer cannot hand its drawn pipelines manifest to be written, so the app \
                  builds its pipelines on demand at the next start; the cause: {}. {}",
-                message_chain(stopped),
+                message_chain(closed),
                 NextStep::ReportTheFailure
             );
         }
@@ -81,18 +71,7 @@ impl PersistedDrawnPipelines {
 
 impl Drop for PersistedDrawnPipelines {
     fn drop(&mut self) {
-        let stopped = match self.recorded.take() {
-            Some(last) => self.writer.replace_and_stop(last),
-            None => self.writer.stop(),
-        };
-        if let Err(failure) = stopped {
-            log::warn!(
-                "the thread that writes the drawn pipelines manifest failed, so the app may build \
-                 its pipelines on demand at the next start; the cause: {}. {}",
-                message_chain(&failure),
-                NextStep::ReportTheFailure
-            );
-        }
+        self.flush();
     }
 }
 

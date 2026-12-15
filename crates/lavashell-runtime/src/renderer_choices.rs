@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use lavashell_platform::{CacheStorage, ExportedSurfaceQueue, RendererSetup};
+use lavashell_platform::{CacheOutlets, CacheStorage, ExportedSurfaceQueue, RendererSetup};
 use lavashell_renderer::text::TextConfiguration;
 use lavashell_renderer::{
     DamageMode, FontRegistrationError, Fonts, FrameTiming, PacketCaching, SystemFonts,
@@ -42,7 +42,9 @@ impl RendererChoices {
             damage: self.damage,
             packet_caching: self.packet_caching,
             cache_store: self.cache_store,
+            cache_writers: CacheOutlets::default(),
             exported_surfaces,
+            gpu_progress: None,
         })
     }
 }

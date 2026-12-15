@@ -146,7 +146,9 @@ pub(crate) fn renderer_setup() -> RendererSetup {
         damage: DamageMode::Tracked,
         packet_caching: PacketCaching::Enabled,
         cache_store: None,
+        cache_writers: lavashell_platform::CacheOutlets::default(),
         exported_surfaces: None,
+        gpu_progress: None,
     }
 }
 

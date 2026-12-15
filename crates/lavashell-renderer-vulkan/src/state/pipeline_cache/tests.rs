@@ -1,19 +1,21 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::state::tests::{
-    RecordedEvents, RecordingControl, attach_recording, frame, registered, scene, setup, surface,
+    RecordedEvents, RecordingControl, attach_recording, frame, registered, scene, setup,
+    stop_cache_writer, surface,
 };
 use crate::state::{RendererState, StartError};
 use crate::test_cache_store::MemoryCacheStore;
 use crate::test_error::TestError;
 use crate::{HeadlessPresentation, NoStreams};
+use lavashell_actor::{ActorHome, JoinAttempt};
 use lavashell_core::prelude::{
     DpExt, Image, ImageFit, PixelFormat, PixelSize, Rect, SceneSnapshot,
 };
 use lavashell_core::scene::tree::{Content, ImageLeaf};
 use lavashell_core::surface::SurfaceState;
 use lavashell_platform::{
-    CacheEntry, CacheError, CacheSlot, CacheStorage, FrameOutcome, RendererSetup, RendererStart,
-    SurfaceRenderer,
+    CacheEntry, CacheError, CacheOutlets, CacheSlot, CacheStorage, CacheWriter, FrameOutcome,
+    RendererSetup, RendererStart, SurfaceRenderer,
 };
 use lavashell_test_fixtures::tree_of_leaves;
 use std::sync::Arc;
@@ -66,11 +68,22 @@ fn written_cache(
     Ok((bytes, store.write_count_of(CacheEntry::PipelineCache)?))
 }
 
-fn setup_with(cache: &CacheStorage) -> RendererSetup {
-    RendererSetup {
-        cache_store: Some(cache.clone()),
-        ..setup()
+fn setup_with(cache: &CacheStorage) -> Result<(RendererSetup, CacheWriter), TestError> {
+    let slot = cache.slot(CacheEntry::PipelineCache);
+    let stored = slot.read().ok().flatten();
+    let writer = CacheWriter::start_on(&ActorHome::Threads, slot, stored, drop)?;
+    let mut cache_writers = CacheOutlets::default();
+    if let Some(outlet) = writer.outlet() {
+        cache_writers.set(CacheEntry::PipelineCache, outlet);
     }
+    Ok((
+        RendererSetup {
+            cache_store: Some(cache.clone()),
+            cache_writers,
+            ..setup()
+        },
+        writer,
+    ))
 }
 
 fn pipeline_cache_of(cache: &CacheStorage) -> CacheSlot {
@@ -83,11 +96,15 @@ fn a_frame_that_builds_pipelines_writes_the_cache_entry_while_the_renderer_runs(
     let store = MemoryCacheStore::shared();
     let cache = store.storage();
     let slot = pipeline_cache_of(&cache);
-    let mut state = started(&setup_with(&cache))?;
+    let (renderer_setup, mut writer) = setup_with(&cache)?;
+    let mut state = started(&renderer_setup)?;
     let cache_uuid = state.gpu.device().physical_device().pipeline_cache_uuid();
     draw_one_frame(&mut state)?;
     draw_one_frame(&mut state)?;
-    drop(state.pipeline_cache.take());
+    assert!(matches!(
+        stop_cache_writer(&mut writer),
+        JoinAttempt::Ended(Ok(()))
+    ));
     let (written, writes_while_running) = written_cache(&store, &slot)?;
     assert_eq!(writes_while_running, 1);
     assert_eq!(written.get(16..32), Some(cache_uuid.as_slice()));
@@ -103,7 +120,12 @@ fn a_renderer_that_builds_no_pipeline_writes_no_cache_entry() -> Result<(), Test
     let store = MemoryCacheStore::shared();
     let cache = store.storage();
     let slot = pipeline_cache_of(&cache);
-    drop(started(&setup_with(&cache))?);
+    let (renderer_setup, mut writer) = setup_with(&cache)?;
+    drop(started(&renderer_setup)?);
+    assert!(matches!(
+        stop_cache_writer(&mut writer),
+        JoinAttempt::Ended(Ok(()))
+    ));
     assert_eq!(slot.read()?, None);
     Ok(())
 }
@@ -111,7 +133,6 @@ fn a_renderer_that_builds_no_pipeline_writes_no_cache_entry() -> Result<(), Test
 #[test]
 fn a_renderer_without_a_cache_store_opens_no_pipeline_cache_writer() -> Result<(), TestError> {
     let mut state = started(&setup())?;
-    assert!(state.pipeline_cache.is_none());
     draw_one_frame(&mut state)?;
     drop(state);
     Ok(())
@@ -123,13 +144,23 @@ fn a_renderer_started_over_the_cache_entry_of_an_earlier_renderer_keeps_a_cache_
     let store = MemoryCacheStore::shared();
     let cache = store.storage();
     let slot = pipeline_cache_of(&cache);
-    let mut first = started(&setup_with(&cache))?;
+    let (first_setup, mut first_writer) = setup_with(&cache)?;
+    let mut first = started(&first_setup)?;
     let cache_uuid = first.gpu.device().physical_device().pipeline_cache_uuid();
     draw_one_frame(&mut first)?;
     drop(first);
-    let mut second = started(&setup_with(&cache))?;
+    assert!(matches!(
+        stop_cache_writer(&mut first_writer),
+        JoinAttempt::Ended(Ok(()))
+    ));
+    let (second_setup, mut second_writer) = setup_with(&cache)?;
+    let mut second = started(&second_setup)?;
     draw_one_frame(&mut second)?;
     drop(second);
+    assert!(matches!(
+        stop_cache_writer(&mut second_writer),
+        JoinAttempt::Ended(Ok(()))
+    ));
     let (written, writes) = written_cache(&store, &slot)?;
     assert!(writes >= 1);
     assert_eq!(written.get(16..32), Some(cache_uuid.as_slice()));
@@ -141,10 +172,15 @@ fn assert_started_over(
     cache: &CacheStorage,
 ) -> Result<(), TestError> {
     let slot = pipeline_cache_of(cache);
-    let mut state = started(&setup_with(cache))?;
+    let (renderer_setup, mut cache_writer) = setup_with(cache)?;
+    let mut state = started(&renderer_setup)?;
     let cache_uuid = state.gpu.device().physical_device().pipeline_cache_uuid();
     draw_one_frame(&mut state)?;
     drop(state);
+    assert!(matches!(
+        stop_cache_writer(&mut cache_writer),
+        JoinAttempt::Ended(Ok(()))
+    ));
     let (written, writes) = written_cache(store, &slot)?;
     assert!(writes >= 1);
     assert_eq!(written.get(16..32), Some(cache_uuid.as_slice()));
@@ -176,9 +212,14 @@ fn after_a_failed_cache_write_only_a_frame_that_builds_a_pipeline_writes_the_cac
     let baseline_store = MemoryCacheStore::shared();
     let baseline_cache = baseline_store.storage();
     let baseline_slot = pipeline_cache_of(&baseline_cache);
-    let mut baseline = started(&setup_with(&baseline_cache))?;
+    let (baseline_setup, mut baseline_cache_writer) = setup_with(&baseline_cache)?;
+    let mut baseline = started(&baseline_setup)?;
     draw_one_frame(&mut baseline)?;
     drop(baseline);
+    assert!(matches!(
+        stop_cache_writer(&mut baseline_cache_writer),
+        JoinAttempt::Ended(Ok(()))
+    ));
     let (first_scene_written, baseline_writes) = written_cache(&baseline_store, &baseline_slot)?;
     assert_eq!(baseline_writes, 1);
 
@@ -186,10 +227,15 @@ fn after_a_failed_cache_write_only_a_frame_that_builds_a_pipeline_writes_the_cac
     same_frame_store.fail_next_writes(CacheEntry::PipelineCache, 2)?;
     let same_frame_cache = same_frame_store.storage();
     let same_frame_slot = pipeline_cache_of(&same_frame_cache);
-    let mut same_frame = started(&setup_with(&same_frame_cache))?;
+    let (same_frame_setup, mut same_frame_writer) = setup_with(&same_frame_cache)?;
+    let mut same_frame = started(&same_frame_setup)?;
     draw_one_frame(&mut same_frame)?;
     draw_one_frame(&mut same_frame)?;
     drop(same_frame);
+    assert!(matches!(
+        stop_cache_writer(&mut same_frame_writer),
+        JoinAttempt::Ended(Ok(()))
+    ));
     assert_eq!(
         same_frame_store.write_count_of(CacheEntry::PipelineCache)?,
         0
@@ -204,12 +250,16 @@ fn after_a_failed_cache_write_only_a_frame_that_builds_a_pipeline_writes_the_cac
     store.fail_next_writes(CacheEntry::PipelineCache, 1)?;
     let cache = store.storage();
     let slot = pipeline_cache_of(&cache);
-    let mut state = started(&setup_with(&cache))?;
+    let (renderer_setup, mut writer) = setup_with(&cache)?;
+    let mut state = started(&renderer_setup)?;
     let cache_uuid = state.gpu.device().physical_device().pipeline_cache_uuid();
     draw_one_frame(&mut state)?;
     draw_one_frame(&mut state)?;
     draw_frame_of(&mut state, &image_scene()?)?;
-    drop(state.pipeline_cache.take());
+    assert!(matches!(
+        stop_cache_writer(&mut writer),
+        JoinAttempt::Ended(Ok(()))
+    ));
     let (written, writes_after_new_pipeline) = written_cache(&store, &slot)?;
     assert_eq!(writes_after_new_pipeline, 1);
     assert_eq!(written.get(16..32), Some(cache_uuid.as_slice()));
@@ -226,10 +276,15 @@ fn a_renderer_that_failed_to_write_the_cache_writes_it_when_it_stops() -> Result
     store.fail_next_writes(CacheEntry::PipelineCache, 1)?;
     let cache = store.storage();
     let slot = pipeline_cache_of(&cache);
-    let mut state = started(&setup_with(&cache))?;
+    let (renderer_setup, mut cache_writer) = setup_with(&cache)?;
+    let mut state = started(&renderer_setup)?;
     let cache_uuid = state.gpu.device().physical_device().pipeline_cache_uuid();
     draw_one_frame(&mut state)?;
     drop(state);
+    assert!(matches!(
+        stop_cache_writer(&mut cache_writer),
+        JoinAttempt::Ended(Ok(()))
+    ));
     assert_eq!(store.failed_write_count_of(CacheEntry::PipelineCache)?, 1);
     let (written, writes) = written_cache(&store, &slot)?;
     assert_eq!(writes, 1);

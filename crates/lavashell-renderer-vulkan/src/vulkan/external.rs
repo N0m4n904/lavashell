@@ -158,18 +158,23 @@ impl Drop for Lease {
 
 impl VulkanRenderer {
     pub fn poll_scene_imports(&mut self) -> Result<(), Error> {
-        self.queue.poll_retired();
+        let Some(queue) = &mut self.queue else {
+            return Ok(());
+        };
+        queue.poll_retired();
         let queued = self.imported.queued.take_deferred();
         let mut failures = FailureList::default();
         failures.add(self.hand_back(queued));
-        failures.add(self.imported.drop_finished(&mut self.queue));
+        if let Some(queue) = &mut self.queue {
+            failures.add(self.imported.drop_finished(queue));
+        }
         failures.add(self.evict_dropped());
         failures.into_result()
     }
 
     fn hand_back(&mut self, queued: Vec<Leased>) -> Result<(), Error> {
         let imports = &mut self.imported;
-        let queue = &mut self.queue;
+        let queue = self.queue.as_mut().ok_or(Error::QueueRetired)?;
         let mut failures = FailureList::default();
         let unreleased = std::mem::take(&mut imports.unreleased);
         for Leased {
@@ -213,7 +218,8 @@ impl VulkanRenderer {
             return Ok(());
         }
         let allocations = dropped.into_iter().map(|imported| imported.allocation);
-        match Completion::after_submitted(&mut self.queue) {
+        let queue = self.queue.as_mut().ok_or(Error::QueueRetired)?;
+        match Completion::after_submitted(queue) {
             Ok(completion) => {
                 imports.evicted.push(Evicted {
                     completion,
@@ -236,7 +242,8 @@ impl VulkanRenderer {
     ) -> Result<PendingScene, Error> {
         self.poll_scene_imports()?;
         let allocation = self.imported_allocation(external.lent.release())?;
-        let (acquired, held) = allocation.acquire(&mut self.queue, external.lent)?;
+        let queue = self.queue.as_mut().ok_or(Error::QueueRetired)?;
+        let (acquired, held) = allocation.acquire(queue, external.lent)?;
         let bound = allocation.bound(&held);
         let lease = Lease {
             leased: Some(Leased {

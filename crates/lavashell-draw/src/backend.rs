@@ -45,8 +45,27 @@ pub struct CompletedFrame {
     pub timings: Result<PassTimings, UntimedPasses>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FrameSlotReadiness {
+    Ready,
+    Busy,
+}
+
 pub trait CanvasBackend<Target>: Send {
     fn pass_timing(&self) -> Result<(), UntimedPasses>;
+
+    fn frame_slot_readiness(
+        &self,
+        surface: SurfaceKey,
+        depth: usize,
+    ) -> Result<FrameSlotReadiness, DrawError> {
+        drop(surface);
+        Ok(if depth > 0 {
+            FrameSlotReadiness::Ready
+        } else {
+            FrameSlotReadiness::Busy
+        })
+    }
 
     fn execute_plan(
         &mut self,
@@ -55,6 +74,14 @@ pub trait CanvasBackend<Target>: Send {
     ) -> Result<CompletedFrame, DrawError>;
 
     fn retire(&mut self, surface: &SurfaceKey);
+
+    fn begin_shutdown(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        drop(wake);
+    }
+
+    fn poll_shutdown(&mut self) -> bool {
+        true
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -67,10 +94,6 @@ pub trait SurfaceBackend<Target, SurfaceFormat>: CanvasBackend<Target> {
     fn surface_encoding(&self, format: SurfaceFormat) -> Option<OutputColorSpace>;
 
     fn surface_history(&self, surface: &SurfaceKey) -> SurfaceHistory;
-
-    fn max_frames_in_flight(&self) -> Option<usize> {
-        None
-    }
 }
 
 pub type BackendFactory<Backend> =

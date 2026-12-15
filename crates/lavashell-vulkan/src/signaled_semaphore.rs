@@ -57,16 +57,16 @@ impl Drop for SignaledSemaphore {
 impl DeviceQueue {
     pub fn signal_semaphore(&mut self) -> Result<SignaledSemaphore, Error> {
         let semaphore = Semaphore::new(self.device())?;
-        let fence = Fence::new(self.device())?;
+        let mut fence = Fence::new(self.device())?;
         let signals = [semaphore.handle()];
         let info = vk::SubmitInfo::default().signal_semaphores(&signals);
         // SAFETY: The batch has no command buffers and waits on nothing. The semaphore it signals
         // was created just above, so it is unsignaled and has no pending operation. The submission
         // below holds the semaphore until its fence signals.
-        unsafe { self.submit(&info, &fence) }?;
+        unsafe { self.submit(&info, &mut fence) }?;
         let submission = Submission::new(fence).holding(Arc::clone(&semaphore));
         self.wait_for_submission(&submission)?;
-        submission.drop_completed();
+        submission.drop_completed_on(self);
         // SAFETY: The batch above signaled the semaphore and completed. Only this function has the semaphore, so nothing
         // waits on that signal.
         Ok(unsafe { SignaledSemaphore::assume(semaphore) })

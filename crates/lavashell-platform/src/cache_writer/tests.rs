@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{CacheWriter, CacheWriterStopped};
+use super::{CacheOutlet, CacheWriter};
 use crate::test_cache_store::{MemoryCacheStore, MemoryStoreError};
 use crate::{CacheEntry, CacheError, CacheSlot};
-use lavashell_actor::{JoinError, SpawnError};
+use lavashell_actor::{ActorHome, Closed, JoinAttempt, JoinError, SpawnError};
 use std::convert::Infallible;
 use std::sync::mpsc::{self, Receiver};
 
@@ -14,34 +14,52 @@ enum TestError {
     Store(#[from] MemoryStoreError),
     #[error(transparent)]
     Start(#[from] SpawnError<Infallible>),
-    #[error(transparent)]
-    Stopped(#[from] CacheWriterStopped),
-    #[error(transparent)]
-    Stop(#[from] JoinError<Infallible>),
+    #[error("the thread that writes the cache entry has stopped")]
+    Stopped(#[from] Closed),
     #[error("the writer stopped before it reported a failed write")]
     NoFailureReported(#[from] mpsc::RecvError),
+    #[error("the started cache writer exposed no outlet")]
+    MissingOutlet,
 }
 
 fn writer_reporting_failures(
     slot: &CacheSlot,
     stored: Option<Vec<u8>>,
-) -> Result<(CacheWriter, Receiver<CacheError>), TestError> {
+) -> Result<(CacheWriter, CacheOutlet, Receiver<CacheError>), TestError> {
     let (failed, failures) = mpsc::channel();
-    let writer = CacheWriter::start(slot.clone(), stored, move |failure| {
-        let _test_gone_needs_no_failure = failed.send(failure);
-    })?;
-    Ok((writer, failures))
+    let writer =
+        CacheWriter::start_on(&ActorHome::Threads, slot.clone(), stored, move |failure| {
+            if let Err(mpsc::SendError(unsent)) = failed.send(failure) {
+                drop(unsent);
+            }
+        })?;
+    let outlet = writer.outlet().ok_or(TestError::MissingOutlet)?;
+    Ok((writer, outlet, failures))
+}
+
+fn stop_and_wait(writer: &mut CacheWriter) -> JoinAttempt<Result<(), JoinError<Infallible>>> {
+    writer.request_stop();
+    loop {
+        match writer.try_join() {
+            JoinAttempt::Running => writer.wait_until_joinable(),
+            ended => return ended,
+        }
+    }
 }
 
 #[test]
 fn a_stopped_writer_leaves_the_latest_of_several_replacements_stored() -> Result<(), TestError> {
     let store = MemoryCacheStore::shared();
     let slot = store.storage().slot(CacheEntry::PipelineCache);
-    let (mut writer, failures) = writer_reporting_failures(&slot, None)?;
+    let (mut writer, outlet, failures) = writer_reporting_failures(&slot, None)?;
     for bytes in [vec![1], vec![2, 2], vec![3, 3, 3]] {
-        writer.replace(bytes)?;
+        outlet.writer().push(bytes)?;
     }
-    writer.stop()?;
+    assert_eq!(outlet.latest_bytes(), Some(vec![3, 3, 3]));
+    assert!(matches!(
+        stop_and_wait(&mut writer),
+        JoinAttempt::Ended(Ok(()))
+    ));
     assert_eq!(slot.read()?, Some(vec![3, 3, 3]));
     assert_eq!(failures.iter().count(), 0);
     Ok(())
@@ -53,15 +71,23 @@ fn a_writer_leaves_the_store_alone_when_it_already_holds_the_bytes() -> Result<(
     let slot = store.storage().slot(CacheEntry::PipelineCache);
     slot.replace(&[1, 2])?;
     let writes_before = store.write_count()?;
-    let (mut unchanged_writer, unchanged_failures) =
+    let (mut unchanged_writer, unchanged_outlet, unchanged_failures) =
         writer_reporting_failures(&slot, Some(vec![1, 2]))?;
-    unchanged_writer.replace(vec![1, 2])?;
-    unchanged_writer.stop()?;
+    assert_eq!(unchanged_outlet.latest_bytes(), Some(vec![1, 2]));
+    unchanged_outlet.writer().push(vec![1, 2])?;
+    assert!(matches!(
+        stop_and_wait(&mut unchanged_writer),
+        JoinAttempt::Ended(Ok(()))
+    ));
     assert_eq!(store.write_count()?, writes_before);
-    let (mut changing_writer, changing_failures) =
+    let (mut changing_writer, changing_outlet, changing_failures) =
         writer_reporting_failures(&slot, Some(vec![1, 2]))?;
-    changing_writer.replace(vec![3])?;
-    changing_writer.stop()?;
+    changing_outlet.writer().push(vec![3])?;
+    assert_eq!(changing_outlet.latest_bytes(), Some(vec![3]));
+    assert!(matches!(
+        stop_and_wait(&mut changing_writer),
+        JoinAttempt::Ended(Ok(()))
+    ));
     assert_eq!(store.write_count()?, writes_before + 1);
     assert_eq!(slot.read()?, Some(vec![3]));
     assert_eq!(
@@ -77,11 +103,15 @@ fn a_writer_reports_a_failed_write_and_writes_the_bytes_again_when_it_stops()
     let store = MemoryCacheStore::shared();
     store.set_fail_writes(true)?;
     let slot = store.storage().slot(CacheEntry::PipelineCache);
-    let (mut writer, failures) = writer_reporting_failures(&slot, None)?;
-    writer.replace(vec![4, 5])?;
+    let (mut writer, outlet, failures) = writer_reporting_failures(&slot, None)?;
+    outlet.writer().push(vec![4, 5])?;
     let first_failure = failures.recv()?;
+    assert_eq!(outlet.latest_bytes(), Some(vec![4, 5]));
     store.set_fail_writes(false)?;
-    writer.stop()?;
+    assert!(matches!(
+        stop_and_wait(&mut writer),
+        JoinAttempt::Ended(Ok(()))
+    ));
     assert_eq!(slot.read()?, Some(vec![4, 5]));
     assert!(matches!(first_failure, CacheError::Write { .. }));
     assert_eq!(failures.iter().count(), 0);
@@ -89,27 +119,20 @@ fn a_writer_reports_a_failed_write_and_writes_the_bytes_again_when_it_stops()
 }
 
 #[test]
-fn a_last_write_that_fails_at_stop_is_tried_and_reported_once() -> Result<(), TestError> {
+fn a_replacement_before_stop_supersedes_an_earlier_failed_write() -> Result<(), TestError> {
     let store = MemoryCacheStore::shared();
     store.set_fail_writes(true)?;
     let slot = store.storage().slot(CacheEntry::PipelineCache);
-    let (mut writer, failures) = writer_reporting_failures(&slot, None)?;
-    writer.replace_and_stop(vec![6, 7])?;
-    let reported: Vec<_> = failures.iter().collect();
-    assert!(matches!(reported.as_slice(), [CacheError::Write { .. }]));
-    Ok(())
-}
-
-#[test]
-fn a_last_write_given_at_stop_supersedes_an_earlier_failed_write() -> Result<(), TestError> {
-    let store = MemoryCacheStore::shared();
-    store.set_fail_writes(true)?;
-    let slot = store.storage().slot(CacheEntry::PipelineCache);
-    let (mut writer, failures) = writer_reporting_failures(&slot, None)?;
-    writer.replace(vec![4, 5])?;
+    let (mut writer, outlet, failures) = writer_reporting_failures(&slot, None)?;
+    outlet.writer().push(vec![4, 5])?;
     let first_failure = failures.recv()?;
     store.set_fail_writes(false)?;
-    writer.replace_and_stop(vec![6, 7])?;
+    outlet.writer().push(vec![6, 7])?;
+    assert_eq!(outlet.latest_bytes(), Some(vec![6, 7]));
+    assert!(matches!(
+        stop_and_wait(&mut writer),
+        JoinAttempt::Ended(Ok(()))
+    ));
     assert_eq!(slot.read()?, Some(vec![6, 7]));
     assert!(matches!(first_failure, CacheError::Write { .. }));
     assert_eq!(failures.iter().count(), 0);
@@ -117,12 +140,16 @@ fn a_last_write_given_at_stop_supersedes_an_earlier_failed_write() -> Result<(),
 }
 
 #[test]
-fn a_dropped_writer_finishes_its_replacement_before_the_drop_returns() -> Result<(), TestError> {
+fn requesting_stop_drains_the_replacement_without_joining_in_drop() -> Result<(), TestError> {
     let store = MemoryCacheStore::shared();
     let slot = store.storage().slot(CacheEntry::PipelineCache);
-    let (writer, _failures) = writer_reporting_failures(&slot, None)?;
-    writer.replace(vec![6])?;
+    let (mut writer, outlet, failures) = writer_reporting_failures(&slot, None)?;
+    outlet.writer().push(vec![6])?;
+    writer.request_stop();
+    writer.wait_until_joinable();
+    assert!(matches!(writer.try_join(), JoinAttempt::Ended(Ok(()))));
     drop(writer);
+    assert!(failures.recv().is_err());
     assert_eq!(slot.read()?, Some(vec![6]));
     Ok(())
 }
@@ -133,13 +160,20 @@ fn writers_of_two_entries_in_one_store_each_leave_their_own_bytes() -> Result<()
     let storage = store.storage();
     let pipelines = storage.slot(CacheEntry::PipelineCache);
     let calibration = storage.slot(CacheEntry::ShaderCalibration);
-    let (mut pipeline_writer, pipeline_failures) = writer_reporting_failures(&pipelines, None)?;
-    let (mut calibration_writer, calibration_failures) =
+    let (mut pipeline_writer, pipeline_outlet, pipeline_failures) =
+        writer_reporting_failures(&pipelines, None)?;
+    let (mut calibration_writer, calibration_outlet, calibration_failures) =
         writer_reporting_failures(&calibration, None)?;
-    pipeline_writer.replace(vec![7; 9])?;
-    calibration_writer.replace(vec![4, 2])?;
-    pipeline_writer.stop()?;
-    calibration_writer.stop()?;
+    pipeline_outlet.writer().push(vec![7; 9])?;
+    calibration_outlet.writer().push(vec![4, 2])?;
+    assert!(matches!(
+        stop_and_wait(&mut pipeline_writer),
+        JoinAttempt::Ended(Ok(()))
+    ));
+    assert!(matches!(
+        stop_and_wait(&mut calibration_writer),
+        JoinAttempt::Ended(Ok(()))
+    ));
     assert_eq!(pipelines.read()?, Some(vec![7; 9]));
     assert_eq!(calibration.read()?, Some(vec![4, 2]));
     assert_eq!(

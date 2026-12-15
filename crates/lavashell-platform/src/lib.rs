@@ -3,7 +3,6 @@
 mod accessibility;
 mod backend;
 mod cache_store;
-#[cfg(unix)]
 mod cache_writer;
 mod capability;
 mod clipboard;
@@ -46,8 +45,7 @@ pub use backend::{
     Backend, HeadlessRendererBackend, RendererBackend, RendererSetup, RendererStart,
 };
 pub use cache_store::{CacheDefect, CacheEntry, CacheError, CacheSlot, CacheStorage, CacheStore};
-#[cfg(unix)]
-pub use cache_writer::{CacheWriter, CacheWriterStopped};
+pub use cache_writer::{CacheOutlet, CacheOutlets, CacheWriter};
 pub use capability::Capability;
 pub use clipboard::{
     ClipboardEvent, ClipboardRequest, FormatId, ReceiveId, ReceiveRefusal, SelectionId,
@@ -101,7 +99,7 @@ pub use surface::{
     Attach, CreateRefusal, PanelRole, Role, SurfaceAlpha, SurfaceAppearance, SurfaceEvent,
     SurfaceRequest, SurfaceSpec, WindowPlacement, WindowRole,
 };
-pub use surface_renderer::{AttachError, Drawn, Reattach, SurfaceRenderer};
+pub use surface_renderer::{AttachError, Drawn, Reattach, ShutdownProgress, SurfaceRenderer};
 pub use text_input::TextInputRequest;
 pub use timing::{DisplayFrameTiming, TimingEvent};
 #[cfg(not(unix))]

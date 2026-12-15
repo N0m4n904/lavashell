@@ -8,6 +8,7 @@ use std::sync::Arc;
 pub(crate) struct SwapchainHandle {
     pub(super) id: UniqueId,
     pub(super) raw: vk::SwapchainKHR,
+    pub(super) image_count: usize,
     pub(super) functions: ash::khr::swapchain::Device,
     pub(super) maintenance: ash::ext::swapchain_maintenance1::Device,
     pub(super) display_timing: Option<ash::google::display_timing::Device>,

@@ -1,16 +1,17 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::frame_slots::FRAMES_IN_FLIGHT;
 use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
 use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
 use lavashell_draw::{
-    CanvasBackend, ExecutionPlan, FramePlanner, FrameSession, ImageBrush, ImageHandle,
+    CanvasBackend, DrawError, ExecutionPlan, FramePlanner, FrameSession, ImageBrush, ImageHandle,
     ImageSampling, ImageSource, PixelExtent, PixelRect, ProgramLayer, WorkingImage, WorkingPixel,
 };
 use lavashell_vulkan::{DeviceQueue, PipelineCache, RenderTarget};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 const SIDE: u32 = 96;
+const IN_FLIGHT_DEPTH: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
 
 fn gradient_image(width: u32, height: u32) -> Result<ImageHandle, DeviceTestFailure> {
     let pixels = (0..height)
@@ -56,8 +57,17 @@ fn draw_on_every_slot(
     target: &mut RenderTarget,
     plan: &ExecutionPlan,
 ) -> Result<(), DeviceTestFailure> {
-    for _slot in 0..FRAMES_IN_FLIGHT {
-        let _frame_in_flight = backend.execute_plan(&mut target.on(queue), plan)?;
+    let depth = target.image_count();
+    for () in std::iter::repeat_n((), depth) {
+        match backend.execute_plan(&mut target.on(queue), plan) {
+            Ok(drawn) => drop(drawn),
+            Err(DrawError::TargetBusy) => {
+                queue.wait_until_idle()?;
+                let drawn = backend.execute_plan(&mut target.on(queue), plan)?;
+                drop(drawn);
+            }
+            Err(error) => return Err(error.into()),
+        }
     }
     Ok(())
 }
@@ -75,7 +85,8 @@ fn the_levels_a_draw_generated_go_once_their_generation_finished_while_the_surfa
         width: SIDE,
         height: SIDE,
     };
-    let mut target = create_render_target(&device, &mut queue, extent)?;
+    let mut target =
+        create_render_target(&device, &mut queue, extent)?.with_image_count(IN_FLIGHT_DEPTH);
     let (held, uploaded) = (gradient_image(64, 48)?, gradient_image(64, 48)?);
     let warm = mipmapped_pair([&held, &held])?;
     let generating = mipmapped_pair([&held, &uploaded])?;

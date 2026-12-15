@@ -51,8 +51,8 @@ impl TestLease {
         let release = (self.handed_back()).ok_or(TestError::Missing("handed back scene image"))?;
         let mut recording = Commands::new(producer.device())?.record()?;
         let image = recording.reacquire(release)?;
-        let submitted = recording.finish()?.submit(producer.queue_mut())?;
-        drop(producer.queue_mut().wait_for(submitted)?);
+        let submitted = recording.finish()?.submit(producer.queue_mut()?)?;
+        drop(producer.queue_mut()?.wait_for(submitted)?);
         Ok(image)
     }
 }
@@ -109,7 +109,7 @@ fn the_presenter_creates_its_device_with_the_registered_features_that_the_device
         requests.request(RequestableFeature::DualSourceBlending);
         requests.request(RequestableFeature::RobustBufferAccess);
     });
-    let (device, queue) = create_device(&instance, &WindowlessPresentation, &registered)?;
+    let (device, queue) = create_device(&instance, &WindowlessPresentation, &registered, None)?;
     let offered = device.physical_device().features();
     let enabled = Features::new([
         DeviceFeature::DualSourceBlending,

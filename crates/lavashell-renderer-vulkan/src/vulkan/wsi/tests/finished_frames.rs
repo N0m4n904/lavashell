@@ -88,12 +88,9 @@ fn checking_for_a_frame_slot_drains_completed_frames_without_blocking() -> Resul
         .ok_or(TestError::Missing("active swapchain"))?;
     assert_eq!(chain.frames.len(), 1);
     if let Some(oldest) = chain.frames.front() {
-        gpu.queue_mut().wait_for_submission(oldest)?;
+        gpu.queue_mut()?.wait_for_submission(oldest)?;
     }
-    assert_eq!(
-        chain.frame_slot(gpu.queue_mut(), backend.max_frames_in_flight())?,
-        FrameSlot::Ready
-    );
+    assert_eq!(chain.frame_slot(gpu.queue_mut()?)?, FrameSlot::Ready);
     assert!(chain.frames.is_empty());
     Ok(())
 }
@@ -268,7 +265,7 @@ fn replace_with_unpresented_chain(
         .drawn_key()
         .cloned()
         .ok_or(TestError::Missing("presented swapchain key"))?;
-    let replacement = target.current_chain(gpu.queue_mut(), backend, resized)?;
+    let replacement = target.current_chain(gpu.queue_mut()?, backend, resized)?;
     target.chain = Some(replacement);
     assert_eq!(
         target.retired.as_ref().map(|chain| chain.key.clone()),
@@ -333,10 +330,10 @@ fn an_out_of_date_present_keeps_the_retired_swapchain_alive() -> Result<(), Test
         .chain
         .take()
         .ok_or(TestError::Missing("replacement swapchain"))?;
-    let completion = Arc::new(gpu.queue_mut().signal()?);
+    let completion = Arc::new(gpu.queue_mut()?.signal()?);
     let outcome = target.complete_present(
         &mut chain,
-        gpu.queue_mut(),
+        gpu.queue_mut()?,
         Ok((Presented::OutOfDate, completion)),
         Fit::Optimal,
         None,
@@ -377,7 +374,7 @@ fn a_present_error_keeps_the_retired_swapchain_alive() -> Result<(), TestError> 
         .ok_or(TestError::Missing("replacement swapchain"))?;
     let failed = target.complete_present(
         &mut chain,
-        gpu.queue_mut(),
+        gpu.queue_mut()?,
         Err(lavashell_vulkan::Error::Present(
             vk::Result::ERROR_SURFACE_LOST_KHR,
         )),

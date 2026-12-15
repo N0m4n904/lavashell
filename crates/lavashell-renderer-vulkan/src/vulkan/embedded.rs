@@ -3,10 +3,11 @@
 use super::PresentingBackend;
 use crate::Error;
 use ash::vk;
-use lavashell_draw::{CompletedFrame, ExecutionPlan, select_backend};
+use lavashell_draw::{CompletedFrame, ExecutionPlan, FrameSlotReadiness, select_backend};
 use lavashell_ids::SurfaceKey;
 use lavashell_store::Store;
 use lavashell_vulkan::{Device, DeviceQueue, HostImage, ImageFormat, OfferedDevice, RenderTarget};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 pub struct EmbeddedVulkanRenderer {
@@ -45,12 +46,27 @@ impl EmbeddedVulkanRenderer {
         queue: &mut DeviceQueue,
         image: HostImage,
         color_space: vk::ColorSpaceKHR,
+        image_count: NonZeroUsize,
         plan: &ExecutionPlan,
     ) -> Result<CompletedFrame, Error> {
         queue.poll_retired();
         let key = self.surface_of(&image);
-        let mut target =
-            RenderTarget::hosted(key, image, color_space).map_err(Error::EmbeddedTarget)?;
+        let slot_readiness = match self
+            .backend
+            .frame_slot_readiness(key.clone(), image_count.get())
+        {
+            Ok(readiness) => readiness,
+            Err(error) => {
+                queue.poll_retired();
+                return Err(Error::DrawEmbedded(error));
+            }
+        };
+        if slot_readiness == FrameSlotReadiness::Busy {
+            queue.wait_until_idle().map_err(Error::WaitFrame)?;
+        }
+        let mut target = RenderTarget::hosted(key, image, color_space)
+            .map_err(Error::EmbeddedTarget)?
+            .with_image_count(image_count);
         (self.backend)
             .execute_plan(&mut target.on(queue), plan)
             .map_err(Error::DrawEmbedded)

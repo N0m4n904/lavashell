@@ -26,6 +26,7 @@ pub(crate) struct ShaderRouting {
 struct Calibration {
     store: CalibrationStore,
     state: CalibrationState,
+    reaping_probe: Option<ProbeLink>,
     workloads: HashMap<TargetFormat, WorkloadTracker>,
     app_frame_pace: AppFramePace,
     frames_since_evaluation: u32,
@@ -179,6 +180,7 @@ impl ShaderRouting {
                     costs,
                     pending_switch: None,
                 },
+                reaping_probe: None,
                 workloads: HashMap::new(),
                 app_frame_pace: AppFramePace::default(),
                 frames_since_evaluation: 0,
@@ -186,6 +188,7 @@ impl ShaderRouting {
             (None, ShaderProbes::Allowed) => Some(Calibration {
                 store,
                 state: CalibrationState::BeforeAFinishedFrame,
+                reaping_probe: None,
                 workloads: HashMap::new(),
                 app_frame_pace: AppFramePace::default(),
                 frames_since_evaluation: 0,
@@ -287,21 +290,93 @@ impl ShaderRouting {
         });
     }
 
+    pub(crate) fn note_frame_finished(
+        &mut self,
+        pipelines: &mut Pipelines,
+        app_frame_gpu: &[Duration],
+        has_timestamps: bool,
+    ) {
+        let compiler = &mut self.compiler;
+        self.calibration = (self.calibration.take()).and_then(|calibration| {
+            calibration.note_frame_finished(pipelines, compiler, app_frame_gpu, has_timestamps)
+        });
+    }
+
+    pub(crate) fn begin_shutdown(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        if let Some(compiler) = &mut self.compiler {
+            compiler.begin_shutdown(Arc::clone(&wake));
+        }
+        if let Some(calibration) = &mut self.calibration {
+            calibration.begin_shutdown(wake);
+        }
+    }
+
+    pub(crate) fn poll_shutdown(&mut self, pipelines: &mut Pipelines) -> bool {
+        if let Some(compiler) = self.compiler.take() {
+            self.compiler = compiler.poll_shutdown(pipelines);
+        }
+        let compiler = self.compiler.as_ref();
+        self.calibration = (self.calibration.take()).and_then(|calibration| {
+            calibration.take_replies(pipelines, compiler, &mut self.partition)
+        });
+        let probe_running = self
+            .calibration
+            .as_ref()
+            .is_some_and(Calibration::has_running_probe);
+        self.compiler.is_none() && !probe_running
+    }
+
     pub(crate) fn stop_and_merge(&mut self, pipelines: &mut Pipelines) {
         if let Some(compiler) = self.compiler.take() {
-            compiler.stop_and_merge(pipelines);
+            drop(compiler.stop_and_merge(pipelines));
+        }
+        if let Some(mut calibration) = self.calibration.take() {
+            calibration.request_stop();
+            drop(calibration.take_replies(pipelines, None, &mut self.partition));
         }
     }
 }
 
 impl Calibration {
+    const fn has_running_probe(&self) -> bool {
+        matches!(self.state, CalibrationState::Probing(_)) || self.reaping_probe.is_some()
+    }
+
+    fn request_stop(&mut self) {
+        if let CalibrationState::Probing(link) = &mut self.state {
+            link.request_stop();
+        }
+        if let Some(link) = &mut self.reaping_probe {
+            link.request_stop();
+        }
+    }
+
+    fn begin_shutdown(&mut self, wake: Arc<dyn Fn() + Send + Sync>) {
+        if let CalibrationState::Probing(link) = &mut self.state {
+            link.begin_shutdown(Arc::clone(&wake));
+        }
+        if let Some(link) = &mut self.reaping_probe {
+            link.begin_shutdown(wake);
+        }
+    }
+
     fn take_replies(
         mut self,
         pipelines: &mut Pipelines,
         compiler: Option<&AsyncCompiler>,
         partition: &mut Arc<Partition>,
     ) -> Option<Self> {
-        let (state, changed) = self.state.take_replies(pipelines, compiler, partition)?;
+        if let Some(link) = &mut self.reaping_probe {
+            link.try_reap();
+            if link.is_reaped() {
+                self.reaping_probe = None;
+            }
+        }
+        let (state, changed, newly_reaping) =
+            self.state.take_replies(pipelines, compiler, partition)?;
+        if let Some(link) = newly_reaping {
+            self.reaping_probe = Some(link);
+        }
         if let CalibrationState::Calibrated { costs, .. } = &state {
             self.app_frame_pace.clear();
             if changed {
@@ -349,6 +424,34 @@ impl Calibration {
         }
         Some(Self { state, ..self })
     }
+
+    fn note_frame_finished(
+        mut self,
+        pipelines: &mut Pipelines,
+        compiler: &mut Option<AsyncCompiler>,
+        app_frame_gpu: &[Duration],
+        has_timestamps: bool,
+    ) -> Option<Self> {
+        self.app_frame_pace.record(app_frame_gpu, None);
+        if !matches!(self.state, CalibrationState::BeforeAFinishedFrame) {
+            return Some(self);
+        }
+        let progress = FrameProgress {
+            finished_a_frame: true,
+            evaluates: false,
+            refresh_cycle: None,
+            has_timestamps,
+        };
+        let state = (self.state).request(
+            pipelines,
+            &Partition::specialized(),
+            &self.workloads,
+            compiler,
+            progress,
+            &self.app_frame_pace,
+        )?;
+        Some(Self { state, ..self })
+    }
 }
 
 impl CalibrationState {
@@ -357,34 +460,54 @@ impl CalibrationState {
         pipelines: &mut Pipelines,
         compiler: Option<&AsyncCompiler>,
         partition: &mut Arc<Partition>,
-    ) -> Option<(Self, bool)> {
+    ) -> Option<(Self, bool, Option<ProbeLink>)> {
         match self {
-            Self::Probing(link) => {
+            Self::Probing(mut link) => {
+                if link.is_stopped() {
+                    link.try_reap();
+                    return (!link.is_reaped()).then_some((Self::Probing(link), false, None));
+                }
                 let Ok(replies) = link.replies.take_arrived() else {
-                    link.stop();
-                    return None;
+                    link.finish_stopped();
+                    return (!link.is_reaped()).then_some((Self::Probing(link), false, None));
                 };
                 let mut measured = None;
+                let mut stopped = false;
                 for reply in replies {
-                    let ProbeReply::Calibrated {
-                        costs,
-                        pipeline_bytes,
-                        built_pipelines,
-                    } = reply;
-                    merge_probe_cache(pipelines, &pipeline_bytes, built_pipelines);
-                    measured = Some(costs);
+                    match reply {
+                        ProbeReply::Calibrated {
+                            costs,
+                            pipeline_bytes,
+                            built_pipelines,
+                        } => {
+                            merge_probe_cache(pipelines, &pipeline_bytes, built_pipelines);
+                            measured = Some(costs);
+                        }
+                        ProbeReply::Stopped {
+                            pipeline_bytes,
+                            built_pipelines,
+                        } => {
+                            merge_probe_cache(pipelines, &pipeline_bytes, built_pipelines);
+                            stopped = true;
+                        }
+                    }
                 }
                 if let Some(costs) = measured {
-                    link.stop();
+                    link.finish_stopped();
+                    let reaping = (!link.is_reaped()).then_some(link);
                     Some((
                         Self::Calibrated {
                             costs,
                             pending_switch: None,
                         },
                         true,
+                        reaping,
                     ))
+                } else if stopped {
+                    link.finish_stopped();
+                    (!link.is_reaped()).then_some((Self::Probing(link), false, None))
                 } else {
-                    Some((Self::Probing(link), false))
+                    Some((Self::Probing(link), false, None))
                 }
             }
             Self::Calibrated {
@@ -398,7 +521,7 @@ impl CalibrationState {
                         costs,
                         pending_switch: Some(pending),
                     };
-                    return Some((state, false));
+                    return Some((state, false, None));
                 }
                 let all_built = pending.keys.iter().all(|&key| pipelines.is_built(key));
                 if all_built {
@@ -408,13 +531,13 @@ impl CalibrationState {
                     costs,
                     pending_switch: None,
                 };
-                Some((state, all_built))
+                Some((state, all_built, None))
             }
             Self::BeforeAFinishedFrame
             | Self::Calibrated {
                 pending_switch: None,
                 ..
-            } => Some((self, false)),
+            } => Some((self, false, None)),
         }
     }
 
@@ -423,16 +546,16 @@ impl CalibrationState {
         compiling: bool,
         app_frame_pace: &AppFramePace,
         progress: FrameProgress,
-    ) -> Option<Self> {
-        if compiling {
-            return Some(Self::Probing(link));
+    ) -> Self {
+        if compiling || !link.is_active() {
+            return Self::Probing(link);
         }
         let gpu_headroom =
             match app_frame_pace.headroom(progress.has_timestamps, progress.refresh_cycle) {
                 ProbeHeadroom::Untimed => None,
                 ProbeHeadroom::Available(headroom) => Some(headroom),
                 ProbeHeadroom::Waiting | ProbeHeadroom::Saturated => {
-                    return Some(Self::Probing(link));
+                    return Self::Probing(link);
                 }
             };
         link.send(ProbeRequest::Tick { gpu_headroom }, Self::Probing)
@@ -451,9 +574,19 @@ impl CalibrationState {
         match self {
             Self::BeforeAFinishedFrame if progress.finished_a_frame => {
                 let link = ProbeLink::start(pipelines)?;
-                Self::tick_or_wait(link, compiling, app_frame_pace, progress)
+                Some(Self::tick_or_wait(
+                    link,
+                    compiling,
+                    app_frame_pace,
+                    progress,
+                ))
             }
-            Self::Probing(link) => Self::tick_or_wait(link, compiling, app_frame_pace, progress),
+            Self::Probing(link) => Some(Self::tick_or_wait(
+                link,
+                compiling,
+                app_frame_pace,
+                progress,
+            )),
             Self::Calibrated {
                 costs,
                 pending_switch: None,

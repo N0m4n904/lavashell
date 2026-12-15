@@ -129,7 +129,9 @@ fn a_registered_surface_backend_preserves_custom_surfaces_across_reattachment()
         damage: DamageMode::Tracked,
         packet_caching: PacketCaching::Enabled,
         cache_store: None,
+        cache_writers: crate::CacheOutlets::default(),
         exported_surfaces: None,
+        gpu_progress: None,
     };
     let backend = RegisteredSurfaceBackend::<DirectControl, CanvasSurface>::new(
         DirectBackend,

@@ -225,10 +225,6 @@ impl lavashell_draw::SurfaceBackend<lavashell_vulkan::QueuedTarget<'_>, ash::vk:
     ) -> lavashell_draw::SurfaceHistory {
         self.inner.surface_history(surface)
     }
-
-    fn max_frames_in_flight(&self) -> Option<usize> {
-        self.inner.max_frames_in_flight()
-    }
 }
 
 #[test]

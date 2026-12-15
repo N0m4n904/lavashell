@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::device_queue::retirement::{RetirementWork, Retiring};
 use crate::sync::{Fence, SyncFdSemaphore};
-use crate::{DeviceQueue, Error, Semaphore, Status};
+use crate::{DeviceQueue, Error, Semaphore, Status, SubmissionId};
 use std::any::Any;
 use std::os::fd::OwnedFd;
 use std::sync::Arc;
@@ -86,13 +86,23 @@ impl Submission {
         Some((fence, Box::new((signaled, held))))
     }
 
-    pub(crate) fn drop_completed(mut self) {
+    #[must_use]
+    pub fn id(&self) -> Option<SubmissionId> {
+        self.pending
+            .as_ref()
+            .and_then(|pending| pending.fence.submission_id())
+    }
+
+    pub(crate) fn drop_completed_on(mut self, queue: &mut DeviceQueue) {
         if let Some(PendingSubmission {
             fence,
             signaled,
             held,
         }) = self.pending.take()
         {
+            if let Some(id) = fence.submission_id() {
+                queue.forget_submission(id);
+            }
             drop(held);
             drop(signaled);
             drop(fence);

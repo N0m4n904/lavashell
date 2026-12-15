@@ -16,18 +16,19 @@ use crate::vulkan::{
 };
 use crate::{NoStreams, RendererStreams, VulkanWindow};
 use drawn_pipelines::{PersistedDrawnPipelines, StoredDrawnPipelines};
+use lavashell_actor::{Closed, Outlet};
 use lavashell_core::prelude::{OutputInfo, OutputRequest, ScaledViewport, SceneSnapshot};
 use lavashell_core::surface::{SurfaceId, SurfaceState};
 use lavashell_draw::{PathData, select_backend};
 use lavashell_platform::{
-    Attach, AttachError, CacheEntry, CommitOutcome, Drawn, ExportedSurfaceService, PresentFrame,
-    Reattach, RendererSetup, RendererStart, StreamTask, SurfaceContents, SurfaceControl,
-    SurfaceRenderer,
+    Attach, AttachError, CacheEntry, CacheError, CacheOutlet, CommitOutcome, Drawn,
+    ExportedSurfaceService, PresentFrame, Reattach, RendererSetup, RendererStart, ShutdownProgress,
+    StreamTask, SurfaceContents, SurfaceControl, SurfaceRenderer,
 };
 use lavashell_renderer::{DamageMode, Painter, StreamBackend};
 use lavashell_store::Store;
 use lavashell_vulkan::{OfferedDevice, OfferedDrawnPipelines, OfferedShaderCalibration};
-use pipeline_cache::{PersistedPipelineCache, StoredPipelineCache};
+use pipeline_cache::StoredPipelineCache;
 use present::FrameInputs;
 use scene_source::SceneImages;
 use shader_calibration::{PersistedShaderCalibration, StoredShaderCalibration, shader_probes};
@@ -45,9 +46,9 @@ pub struct RendererState<C: SurfaceControl, S = NoStreams> {
     surfaces: BTreeMap<SurfaceId, AttachedSurface<C>>,
     scene: Option<SceneImages>,
     streams: S,
-    pipeline_cache: Option<PersistedPipelineCache>,
     shader_calibration: Option<PersistedShaderCalibration>,
     drawn_pipelines: Option<PersistedDrawnPipelines>,
+    progress_wake: Option<Outlet<()>>,
     gpu: VulkanRenderer,
     damage: DamageMode,
 }
@@ -81,36 +82,34 @@ impl<C: SurfaceControl, S: StreamBackend<Gpu = VulkanRenderer, Import = ForeignI
         scene: Option<&SceneSetup>,
         streams: impl FnOnce(&VulkanRenderer) -> Result<S, S::Error>,
     ) -> Result<Self, StartError<S::Error>> {
-        let gpu = VulkanRenderer::new(backend, registered).map_err(StateError::CreateRenderer)?;
+        let gpu =
+            VulkanRenderer::new_with_progress(backend, registered, setup.gpu_progress.clone())
+                .map_err(StateError::CreateRenderer)?;
         let mut painter = setup
             .painter(registered)
             .map_err(StateError::CreatePainter)?;
         let mut offered = Store::default();
         offered.layer(|layer: &mut OfferedDevice| layer.offer(Arc::clone(gpu.device())));
-        let cache_store = setup.cache_store.as_ref();
-        let calibration = cache_store
-            .map(|store| StoredShaderCalibration::read(store.slot(CacheEntry::ShaderCalibration)));
+        let calibration = StoredShaderCalibration::load(setup);
         offered.layer(|layer: &mut OfferedShaderCalibration| {
-            if let Some(calibration) = &calibration {
-                calibration.offer(layer);
+            if let Some(loaded) = &calibration {
+                loaded.stored.offer(layer);
             }
             layer.set_probes(shader_probes(start));
         });
-        let drawn_manifest = cache_store
-            .map(|store| StoredDrawnPipelines::read(store.slot(CacheEntry::DrawnPipelines)));
-        if let Some(drawn_manifest) = &drawn_manifest {
-            offered.layer(|layer: &mut OfferedDrawnPipelines| drawn_manifest.offer(layer));
+        let drawn_manifest = StoredDrawnPipelines::load(setup);
+        if let Some(loaded) = &drawn_manifest {
+            offered.layer(|layer: &mut OfferedDrawnPipelines| loaded.stored.offer(layer));
         }
-        let pipeline_cache = cache_store.and_then(|store| {
-            StoredPipelineCache::read(store.slot(CacheEntry::PipelineCache))
-                .offer_and_open(&mut offered)
-        });
+        if let Some(loaded) = StoredPipelineCache::load(setup) {
+            loaded.stored.offer(loaded.writer, &mut offered);
+        }
         let selected = select_backend::<PresentingBackend>(registered, &offered)
             .map_err(StateError::SelectDrawBackend)?;
         let shader_calibration = (calibration.zip(offered.get::<OfferedShaderCalibration>()))
-            .and_then(|(calibration, offered)| calibration.open(offered));
+            .and_then(|(loaded, offered)| loaded.stored.open(offered, loaded.writer));
         let drawn_pipelines = (drawn_manifest.zip(offered.get::<OfferedDrawnPipelines>()))
-            .and_then(|(manifest, offered)| manifest.open(offered));
+            .and_then(|(loaded, offered)| loaded.stored.open(offered, loaded.writer));
         painter.time_passes_on(selected.value.pass_timing());
         let streams = streams(&gpu).map_err(StartError::Streams)?;
         Ok(Self {
@@ -119,9 +118,9 @@ impl<C: SurfaceControl, S: StreamBackend<Gpu = VulkanRenderer, Import = ForeignI
             surfaces: BTreeMap::new(),
             scene: scene.map(|make| SceneImages::new(make())),
             streams,
-            pipeline_cache,
             shader_calibration,
             drawn_pipelines,
+            progress_wake: setup.gpu_progress.clone(),
             gpu,
             damage: setup.damage,
         })
@@ -232,8 +231,60 @@ impl<C: SurfaceControl, S: RendererStreams> SurfaceRenderer<C, VulkanWindow, S>
         if let Some(drawn) = attached.target.drawn_key() {
             self.backend.retire(drawn);
         }
-        self.gpu.retire_target(attached.target);
+        self.gpu.retire_target(surface, attached.target);
         Some(attached.control)
+    }
+
+    fn retire_completed(&mut self) -> Vec<SurfaceId> {
+        self.gpu.retire_completed()
+    }
+
+    fn retiring_surfaces(&self) -> Vec<SurfaceId> {
+        self.gpu.retiring_surfaces()
+    }
+
+    fn begin_shutdown(&mut self) -> ShutdownProgress {
+        let mut retired = Vec::new();
+        self.scene = None;
+        for (surface, attached) in mem::take(&mut self.surfaces) {
+            self.painter.forget_surface(surface);
+            if let Some(drawn) = attached.target.drawn_key() {
+                self.backend.retire(drawn);
+            }
+            self.gpu.retire_target(surface, attached.target);
+            if !self.gpu.retiring_surfaces().contains(&surface) {
+                retired.push(surface);
+            }
+            drop(attached.control);
+            drop(attached.window);
+        }
+        self.painter.retire_gpu_resources();
+        let wake = shutdown_wake(self.progress_wake.as_ref());
+        self.backend.begin_shutdown(wake);
+        self.gpu.begin_shutdown();
+        let progress = self.poll_shutdown();
+        for surface in progress.retired {
+            if !retired.contains(&surface) {
+                retired.push(surface);
+            }
+        }
+        ShutdownProgress {
+            retired,
+            finished: progress.finished,
+        }
+    }
+
+    fn poll_shutdown(&mut self) -> ShutdownProgress {
+        let backend_done = self.backend.poll_shutdown();
+        if let Some(calibration) = &self.shader_calibration {
+            calibration.flush();
+        }
+        if let Some(drawn_pipelines) = &self.drawn_pipelines {
+            drawn_pipelines.flush();
+        }
+        let wake = shutdown_wake(self.progress_wake.as_ref());
+        let (retired, finished) = self.gpu.poll_shutdown(backend_done, &wake);
+        ShutdownProgress { retired, finished }
     }
 
     fn control_mut(&mut self, surface: SurfaceId) -> Option<&mut C> {
@@ -253,7 +304,7 @@ impl<C: SurfaceControl, S: RendererStreams> SurfaceRenderer<C, VulkanWindow, S>
 
     fn run_on_streams(&mut self, task: StreamTask<S>) {
         task(&mut self.streams, &self.painter);
-        self.gpu.queue_mut().poll_retired();
+        self.gpu.poll_retired();
     }
 
     fn service_exported_surfaces(&mut self) -> ExportedSurfaceService {
@@ -290,7 +341,6 @@ impl<C: SurfaceControl, S: RendererStreams> SurfaceRenderer<C, VulkanWindow, S>
             surfaces,
             gpu,
             streams,
-            pipeline_cache,
             shader_calibration,
             drawn_pipelines,
             ..
@@ -307,9 +357,6 @@ impl<C: SurfaceControl, S: RendererStreams> SurfaceRenderer<C, VulkanWindow, S>
         let (drawn, streams) = streams.draw(gpu, painter, shown, |device| {
             attached.present(device, backend.as_mut(), inputs)
         });
-        if gpu.is_lost() {
-            drop(pipeline_cache.take());
-        }
         if let Some(calibration) = shader_calibration {
             calibration.flush();
         }
@@ -345,10 +392,51 @@ impl<C: SurfaceControl, S: RendererStreams> SurfaceRenderer<C, VulkanWindow, S>
 
 impl<C: SurfaceControl, S> Drop for RendererState<C, S> {
     fn drop(&mut self) {
-        if self.gpu.is_lost() {
-            drop(self.pipeline_cache.take());
-        }
         self.painter.retire_gpu_resources();
+    }
+}
+
+struct LoadedCache<T> {
+    stored: T,
+    writer: Option<Outlet<Vec<u8>>>,
+}
+
+fn load_cache_entry<T>(
+    setup: &RendererSetup,
+    entry: CacheEntry,
+    on_error: impl FnOnce(&CacheError),
+    wrap: impl FnOnce(Option<Vec<u8>>) -> T,
+) -> Option<LoadedCache<T>> {
+    let outlet = setup.cache_writers.get(entry);
+    let slot = setup.cache_store.as_ref().map(|store| store.slot(entry));
+    if outlet.is_none() && slot.is_none() {
+        return None;
+    }
+    let bytes = if let Some(outlet) = outlet {
+        outlet.latest_bytes()
+    } else {
+        slot.and_then(|slot| match slot.read() {
+            Ok(bytes) => bytes,
+            Err(failure) => {
+                on_error(&failure);
+                None
+            }
+        })
+    };
+    Some(LoadedCache {
+        stored: wrap(bytes),
+        writer: outlet.map(CacheOutlet::writer),
+    })
+}
+
+fn shutdown_wake(progress: Option<&Outlet<()>>) -> Arc<dyn Fn() + Send + Sync> {
+    match progress.cloned() {
+        Some(outlet) => Arc::new(move || {
+            if let Err(Closed) = outlet.push(()) {
+                log::debug!("the renderer inbox closed before a shutdown wake arrived");
+            }
+        }),
+        None => Arc::new(|| {}),
     }
 }
 

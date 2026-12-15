@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::{FRAMES_IN_FLIGHT, FrameSlots, SetCounts};
+use super::{FrameSlots, SetCounts, SlotAvailability};
 use crate::error::VulkanDrawError;
 use crate::pipelines::SetLayouts;
 use crate::steps::{DrawRun, ImageTexture, Shading};
@@ -22,19 +22,22 @@ mod in_flight_frames;
 #[test]
 fn every_frame_draws_in_the_least_recently_used_slot_even_when_the_device_finished_every_earlier_frame()
 -> Result<(), DeviceTestFailure> {
+    const DEPTH: usize = 3;
     let (device, mut queue) = open_test_device_and_queue()?;
     let sets = SetLayouts::new(&device)?;
     let mut slots = FrameSlots::default();
     let mut staged = Vec::new();
-    for _ in 0..2 * FRAMES_IN_FLIGHT {
+    for () in std::iter::repeat_n((), 2 * DEPTH) {
         slots.reclaim_finished(&mut queue)?;
-        let (commands, mut slot) = slots.take(&device, &mut queue, &sets)?;
+        let SlotAvailability::Ready(commands, mut slot) = slots.take(&device, &sets, DEPTH)? else {
+            return Err(DeviceTestFailure::Missing("available frame slot"));
+        };
         staged.push(slot.stage(&device, &mut queue, &[0; 4])?);
         let submitted = commands.record()?.finish()?.submit(&mut queue)?;
         slots.submitted(submitted, slot);
         queue.wait_until_idle()?;
     }
-    let (first_round, second_round) = staged.split_at(FRAMES_IN_FLIGHT);
+    let (first_round, second_round) = staged.split_at(DEPTH);
     for (index, buffer) in first_round.iter().enumerate() {
         let earlier = &first_round[..index];
         assert!(!earlier.iter().any(|other| Arc::ptr_eq(other, buffer)));
@@ -42,6 +45,35 @@ fn every_frame_draws_in_the_least_recently_used_slot_even_when_the_device_finish
     for (first, second) in first_round.iter().zip(second_round) {
         assert!(Arc::ptr_eq(first, second));
     }
+    Ok(())
+}
+
+#[test]
+fn take_returns_all_busy_without_waiting_when_every_slot_is_in_flight()
+-> Result<(), DeviceTestFailure> {
+    const DEPTH: usize = 2;
+    let (device, mut queue) = open_test_device_and_queue()?;
+    let sets = SetLayouts::new(&device)?;
+    let mut slots = FrameSlots::default();
+    for () in std::iter::repeat_n((), DEPTH) {
+        let SlotAvailability::Ready(commands, slot) = slots.take(&device, &sets, DEPTH)? else {
+            return Err(DeviceTestFailure::Missing("available frame slot"));
+        };
+        let submitted = commands.record()?.finish()?.submit(&mut queue)?;
+        slots.submitted(submitted, slot);
+    }
+    assert!(!slots.has_available_slot(DEPTH));
+    assert!(matches!(
+        slots.take(&device, &sets, DEPTH)?,
+        SlotAvailability::AllBusy
+    ));
+    queue.wait_until_idle()?;
+    slots.reclaim_finished(&mut queue)?;
+    assert!(slots.has_available_slot(DEPTH));
+    assert!(matches!(
+        slots.take(&device, &sets, DEPTH)?,
+        SlotAvailability::Ready(..)
+    ));
     Ok(())
 }
 
@@ -57,7 +89,9 @@ fn reclaim_finished_removes_a_completed_slot_when_reading_its_timings_fails()
     let label = TimingLabel::numbered(1);
     let spans = [TimedSpan { label, steps: 0..1 }];
 
-    let (commands, mut slot) = slots.take(&device, &mut queue, &sets)?;
+    let SlotAvailability::Ready(commands, mut slot) = slots.take(&device, &sets, 1)? else {
+        return Err(DeviceTestFailure::Missing("available frame slot"));
+    };
     assert!(
         slot.time(FrameId::numbered(1), &clock, &spans, false)?
             .is_some()
@@ -68,7 +102,9 @@ fn reclaim_finished_removes_a_completed_slot_when_reading_its_timings_fails()
     assert!(slots.reclaim_finished(&mut queue).is_err());
     assert!(slots.in_flight.is_empty());
 
-    let (commands, mut slot) = slots.take(&device, &mut queue, &sets)?;
+    let SlotAvailability::Ready(commands, mut slot) = slots.take(&device, &sets, 1)? else {
+        return Err(DeviceTestFailure::Missing("available frame slot"));
+    };
     let timer = slot
         .time(FrameId::numbered(2), &clock, &spans, false)?
         .ok_or(DeviceTestFailure::Missing("frame timer"))?;
@@ -83,7 +119,9 @@ fn reclaim_finished_removes_a_completed_slot_when_reading_its_timings_fails()
     ));
     assert!(slots.in_flight.is_empty());
     slots.reclaim_finished(&mut queue)?;
-    let (commands, slot) = slots.take(&device, &mut queue, &sets)?;
+    let SlotAvailability::Ready(commands, slot) = slots.take(&device, &sets, 1)? else {
+        return Err(DeviceTestFailure::Missing("available frame slot"));
+    };
     assert!(Arc::ptr_eq(commands.device(), &device));
     assert_eq!(slot.frame, 2);
     Ok(())

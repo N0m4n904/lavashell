@@ -54,7 +54,9 @@ fn wait_for_all_replies(
     let (arrived_tx, arrived_rx) = std::sync::mpsc::channel();
     if let Some(link) = &compiler.worker {
         link.replies.on_arrival(move || {
-            if let Err(std::sync::mpsc::SendError(())) = arrived_tx.send(()) {}
+            if let Err(std::sync::mpsc::SendError(())) = arrived_tx.send(()) {
+                log::debug!("test compiler reply waiter dropped before worker reply arrived");
+            }
         });
     }
     while compiler.has_in_flight() {
@@ -106,7 +108,8 @@ fn controlled_compiler(worker_cache: Arc<WorkerPipelineCache>) -> ControlledComp
         replies: replies_rx,
         commands: Some(commands_tx),
         wakes: Some(wakes_tx),
-        thread: CompilerThread { handle: None },
+        thread: None,
+        run: CompilerRun::Active,
     });
     ControlledCompiler {
         compiler,
@@ -340,7 +343,7 @@ fn worker_stops_without_draining_queued_backlog_and_stop_and_merge_merges_built_
     wakes_tx.deliver(CompileWake)?;
 
     let worker_for_thread = Arc::clone(&worker_cache);
-    let handle = spawn_background("lavashell-test-compiler-cancel", wakes_rx, move || {
+    let mut handle = spawn_background("lavashell-test-compiler-cancel", wakes_rx, move || {
         Ok(PipelineCompiler::new(
             worker_pipelines,
             worker_for_thread,
@@ -350,7 +353,8 @@ fn worker_stops_without_draining_queued_backlog_and_stop_and_merge_merges_built_
     })?;
     drop(commands_tx);
     drop(wakes_tx);
-    handle.join()?;
+    handle.wait_until_joinable();
+    assert!(matches!(handle.try_join(), JoinAttempt::Ended(Ok(()))));
 
     let replies = replies_rx.take_arrived()?;
     assert!(matches!(replies.first(), Some(CompileReply::Built(key, _)) if *key == rects));
@@ -362,13 +366,59 @@ fn worker_stops_without_draining_queued_backlog_and_stop_and_merge_merges_built_
 
     let drop_cache = PipelineCache::new(&device, None)?;
     let mut drop_pipelines = Pipelines::new(drop_cache, &ProgramLayer::default())?;
-    let compiler = AsyncCompiler::new()
+    let mut compiler = AsyncCompiler::new()
         .request(&mut drop_pipelines, vec![rects, curves])
         .ok_or(CompileTestFailure::CompilerStopped)?;
     assert_eq!(drop_pipelines.pipelines_built(), 0);
-    compiler.stop_and_merge(&mut drop_pipelines);
+    assert!(
+        compiler
+            .worker
+            .as_ref()
+            .is_some_and(|link| link.run == CompilerRun::Active)
+    );
+    let (wake_tx, wake_rx) = std::sync::mpsc::channel();
+    compiler.begin_shutdown(Arc::new(move || {
+        if let Err(std::sync::mpsc::SendError(())) = wake_tx.send(()) {
+            log::debug!("test compiler shutdown waiter already finished");
+        }
+    }));
+    assert!(
+        compiler
+            .worker
+            .as_ref()
+            .is_some_and(|link| link.run == CompilerRun::Draining)
+    );
+    let mut draining = Some(compiler);
+    while let Some(active) = draining.take() {
+        draining = active.poll_shutdown(&mut drop_pipelines);
+        if draining.is_some() {
+            wake_rx.recv()?;
+        }
+    }
     assert!(drop_pipelines.pipelines_built() >= 1);
     assert!(drop_pipelines.is_built(rects));
+
+    let stop_merge_cache = PipelineCache::new(&device, None)?;
+    let mut stop_merge_pipelines = Pipelines::new(stop_merge_cache, &ProgramLayer::default())?;
+    let mut stop_merge_compiler = AsyncCompiler::new()
+        .request(&mut stop_merge_pipelines, vec![rects])
+        .ok_or(CompileTestFailure::CompilerStopped)?;
+    stop_merge_compiler = wait_for_all_replies(stop_merge_compiler, &mut stop_merge_pipelines)?;
+    let (stop_wake_tx, stop_wake_rx) = std::sync::mpsc::channel();
+    stop_merge_compiler.begin_shutdown(Arc::new(move || {
+        if let Err(std::sync::mpsc::SendError(())) = stop_wake_tx.send(()) {
+            log::debug!("test stop_and_merge waiter already finished");
+        }
+    }));
+    let mut stopping = Some(stop_merge_compiler);
+    while let Some(active) = stopping.take() {
+        stopping = active.stop_and_merge(&mut stop_merge_pipelines);
+        if stopping.is_some() {
+            stop_wake_rx.recv()?;
+        }
+    }
+    assert!(stop_merge_pipelines.is_built(rects));
+    assert_eq!(stop_merge_pipelines.pipelines_built(), 1);
     Ok(())
 }
 

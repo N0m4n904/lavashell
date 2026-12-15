@@ -17,13 +17,13 @@ const STAIRCASE_STRIDE: u32 = 3;
 pub(super) const PROBE_FRAME: TimingLabel = TimingLabel::numbered(1);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) struct ProbeSize {
+pub(crate) struct ProbeSize {
     pub(super) class_side: u32,
     pub(super) layers: u32,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(super) enum ProbeScene {
+pub(crate) enum ProbeScene {
     Clear,
     Class(MenuGroup),
     Staircase(MenuGroup),

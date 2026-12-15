@@ -103,6 +103,8 @@ pub enum DrawError {
     UnfinishedFrameAfterTheDrawnOne { drawing: u64, first_unfinished: u64 },
     #[error("a planned shape reference is outside the shape arena")]
     MissingShape,
+    #[error("every frame slot for the target is still in flight on the GPU")]
+    TargetBusy,
     #[error("the {backend} backend failed")]
     BackendFailed {
         backend: &'static str,
@@ -128,7 +130,8 @@ impl NamesNextStep for DrawError {
             }
             Self::Lowering { source, .. } => source.next_step(),
             Self::Scalar(error) => error.next_step(),
-            Self::TargetExtentMismatch { .. }
+            Self::TargetBusy
+            | Self::TargetExtentMismatch { .. }
             | Self::PixelBufferLength { .. }
             | Self::OptionalMaskMismatch { .. }
             | Self::UnregisteredProgram { .. }

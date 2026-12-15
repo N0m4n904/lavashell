@@ -180,7 +180,7 @@ impl StreamBackend for DmaBufStreams {
         failures.add(active.latch_for_tree(painter, tree));
         let (drawn, streams) = active.frames.draw(gpu, painter, tree, draw);
         failures.add(streams);
-        gpu.queue_mut().poll_retired();
+        gpu.poll_retired();
         (drawn, failures.into_result())
     }
 }
@@ -678,19 +678,24 @@ impl ImportHandBack for DmaBufImporter {
         gpu: &mut VulkanRenderer,
         imports: &[Rc<ForeignImport>],
     ) -> Result<Option<OwnedFd>, DmaBufStreamError> {
+        let queue = gpu.queue_mut().map_err(DmaBufStreamError::HandBack)?;
         self.0
-            .release(gpu.queue_mut(), imports.iter().map(Rc::as_ref))
+            .release(queue, imports.iter().map(Rc::as_ref))
             .map_err(DmaBufStreamError::HandBack)
     }
 
     fn completion(&self, gpu: &mut VulkanRenderer) -> Result<Completion, DmaBufStreamError> {
+        let queue = gpu
+            .queue_mut()
+            .map_err(DmaBufStreamError::SubmitCompletion)?;
         self.0
-            .completion(gpu.queue_mut())
+            .completion(queue)
             .map_err(DmaBufStreamError::SubmitCompletion)
     }
 
     fn poll(&mut self, gpu: &mut VulkanRenderer) -> Result<(), DmaBufStreamError> {
-        (self.0.poll(gpu.queue_mut())).map_err(DmaBufStreamError::Retire)
+        let queue = gpu.queue_mut().map_err(DmaBufStreamError::Retire)?;
+        (self.0.poll(queue)).map_err(DmaBufStreamError::Retire)
     }
 }
 

@@ -244,7 +244,9 @@ fn started() -> Result<RegisteredRenderer, RendererFailure> {
         damage: DamageMode::Tracked,
         packet_caching: PacketCaching::Enabled,
         cache_store: None,
+        cache_writers: crate::CacheOutlets::default(),
         exported_surfaces: None,
+        gpu_progress: None,
     };
     RegisteredBackend::new(ControlsOnlyBackend, |window| window)
         .start(&setup, RendererStart::Initial)

@@ -14,7 +14,7 @@ use crate::render_target_claim::RenderTargetClaim;
 use crate::sync::{Fence, SyncFdSemaphore};
 use crate::{
     Buffer, Device, DeviceQueue, DiscardableImage, Error, Image, KeepAlive, RecordableImage,
-    Status, Submission,
+    Status, Submission, SubmissionId,
 };
 use ash::vk;
 pub use copy::{BufferRangeCopy, CopyError, CopyExtent, CopyRegion};
@@ -363,7 +363,7 @@ impl Recorded {
         if self.discards_a_render_target_image(queue, claimed_by_batch) {
             return Err(RenderTargetError::ImageDiscarded.into());
         }
-        let fence = Fence::new(&device)?;
+        let mut fence = Fence::new(&device)?;
         let buffers = [self.commands.buffer];
         let info = vk::SubmitInfo::default()
             .wait_semaphores(waits)
@@ -373,7 +373,7 @@ impl Recorded {
         // SAFETY: The fence is new and unsignaled, and the commands were recorded completely on this device. The
         // caller guarantees the states and lifetimes of the semaphores. The returned `Submitted` keeps the pool and
         // all referenced resources alive until `fence` signals through `DeviceQueue` retirement or reclaim.
-        unsafe { queue.submit(&info, &fence) }?;
+        unsafe { queue.submit(&info, &mut fence) }?;
         queue.apply_residents(&settles);
         let held: HashSet<_> = self
             .resources
@@ -393,6 +393,13 @@ impl Recorded {
 }
 
 impl Submitted {
+    #[must_use]
+    pub fn id(&self) -> Option<SubmissionId> {
+        self.pending
+            .as_ref()
+            .and_then(|pending| pending.submission.id())
+    }
+
     pub fn status(&self, queue: &mut DeviceQueue) -> Result<Status, Error> {
         match &self.pending {
             Some(pending) => pending.submission.status(queue),
@@ -423,7 +430,7 @@ impl Submitted {
             return Ok(None);
         };
         holds.release_on(queue);
-        submission.drop_completed();
+        submission.drop_completed_on(queue);
         Ok(Some(recorded.commands))
     }
 
@@ -441,7 +448,7 @@ impl Submitted {
             return Err(Error::NoCommandBuffer);
         };
         holds.release_on(queue);
-        submission.drop_completed();
+        submission.drop_completed_on(queue);
         Ok(recorded.commands)
     }
 

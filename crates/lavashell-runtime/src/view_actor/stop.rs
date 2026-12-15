@@ -33,6 +33,7 @@ pub(super) enum StopPart {
     Attached,
     Scheduler,
     Scene,
+    CacheWriters,
 }
 
 impl StopPart {
@@ -40,7 +41,8 @@ impl StopPart {
         match self {
             Self::Attached => Some(Self::Scheduler),
             Self::Scheduler => Some(Self::Scene),
-            Self::Scene => None,
+            Self::Scene => Some(Self::CacheWriters),
+            Self::CacheWriters => None,
         }
     }
 }
@@ -69,8 +71,9 @@ impl<P: RenderedPlatform> ViewStop<P> {
         match inputs {
             StopInputs::Arrived(items) => self.handle_arrived(items),
             StopInputs::SendersGone => {
-                let notice = self.view.actors.notice_of(self.part);
-                self.fail(ViewError::Stopped(notice));
+                if let Some(notice) = self.view.actors.notice_of(self.part) {
+                    self.fail(ViewError::Stopped(notice));
+                }
             }
             #[cfg(unix)]
             StopInputs::Failed(error) => self.fail(error),
@@ -88,7 +91,12 @@ impl<P: RenderedPlatform> ViewStop<P> {
         if self.ran.is_err() {
             return;
         }
-        let notice = self.view.actors.notice_of(self.part);
+        let Some(notice) = self.view.actors.notice_of(self.part) else {
+            if let Err(error) = self.view.handle_batch(items) {
+                self.ran = Err(error);
+            }
+            return;
+        };
         let (stops_of_part, items): (Vec<_>, Vec<_>) = (items.into_iter())
             .partition(|input| matches!(input, ViewInput::Stopped(ended) if *ended == notice));
         self.part_stop_arrived |= !stops_of_part.is_empty();
@@ -99,7 +107,9 @@ impl<P: RenderedPlatform> ViewStop<P> {
 
     fn advance(mut self) -> Stopping<P> {
         loop {
-            let awaits_part_stop = self.ran.is_ok() && !self.part_stop_arrived;
+            let awaits_part_stop = self.ran.is_ok()
+                && !self.part_stop_arrived
+                && self.view.actors.notice_of(self.part).is_some();
             if awaits_part_stop || !self.view.actors.try_join_into(self.part, &mut self.stops) {
                 return Stopping::Waiting(self);
             }

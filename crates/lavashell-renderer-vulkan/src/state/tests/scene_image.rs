@@ -46,7 +46,7 @@ fn red_scene(alpha: f32, buffer: PixelSize) -> Result<ExternalImage, Error> {
         .and_then(|()| recording.clear(&source, red))
         .map_err(Error::ImportScene)?;
     ExternalImage::release(
-        producer.queue_mut(),
+        producer.queue_mut()?,
         recording,
         source,
         Arc::new(ProducerGone),

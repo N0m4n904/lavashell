@@ -166,7 +166,9 @@ impl DrawFailure {
             | DrawError::TargetExtentMismatch { .. }
             | DrawError::UnfinishedFrameAfterTheDrawnOne { .. }
             | DrawError::MissingShape => Self::Drawing(DrawingFailure::MismatchedDrawState),
-            DrawError::BackendFailed { .. } => Self::Drawing(DrawingFailure::BackendFailed),
+            DrawError::TargetBusy | DrawError::BackendFailed { .. } => {
+                Self::Drawing(DrawingFailure::BackendFailed)
+            }
         }
     }
 }

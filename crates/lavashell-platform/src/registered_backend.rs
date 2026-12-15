@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::{
     Attach, AttachError, Backend, CommitOutcome, Drawn, ExportedSurfaceService, FrameOutcome,
-    PresentFrame, Reattach, RendererBackend, RendererSetup, RendererStart, StreamTask,
-    SurfaceContents, SurfaceControl, SurfaceRenderer,
+    PresentFrame, Reattach, RendererBackend, RendererSetup, RendererStart, ShutdownProgress,
+    StreamTask, SurfaceContents, SurfaceControl, SurfaceRenderer,
 };
 use erased_renderer::ErasedRenderer;
 use lavashell_core::frame::{FrameTime, ThreadCpuClockError};
@@ -148,6 +148,22 @@ impl<C: SurfaceControl, S> SurfaceRenderer<C, S, ()> for RegisteredSurfaceRender
 
     fn retire(&mut self, surface: SurfaceId) -> Option<C> {
         self.renderer.retire(surface)
+    }
+
+    fn retire_completed(&mut self) -> Vec<SurfaceId> {
+        self.renderer.retire_completed()
+    }
+
+    fn retiring_surfaces(&self) -> Vec<SurfaceId> {
+        self.renderer.retiring_surfaces()
+    }
+
+    fn begin_shutdown(&mut self) -> ShutdownProgress {
+        self.renderer.begin_shutdown()
+    }
+
+    fn poll_shutdown(&mut self) -> ShutdownProgress {
+        self.renderer.poll_shutdown()
     }
 
     fn control_mut(&mut self, surface: SurfaceId) -> Option<&mut C> {

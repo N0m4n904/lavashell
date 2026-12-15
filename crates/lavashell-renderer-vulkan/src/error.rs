@@ -95,6 +95,8 @@ pub enum Error {
     PresentationTimeRange(std::time::Duration),
     #[error("the surface requires an explicit timestamp on every frame after the first")]
     ExplicitTimestampRequired,
+    #[error("the Vulkan graphics queue has already retired")]
+    QueueRetired,
     #[error("{}", InOrder(.0))]
     Several(Vec<Error>),
 }
@@ -157,7 +159,8 @@ impl NamesNextStep for Error {
             | Self::InvalidHdrMetadata
             | Self::ForeignTarget
             | Self::PresentationTimeRange(_)
-            | Self::ExplicitTimestampRequired => NextStep::ReportTheFailure,
+            | Self::ExplicitTimestampRequired
+            | Self::QueueRetired => NextStep::ReportTheFailure,
             Self::Several(failures) => failures.next_step(),
         }
     }

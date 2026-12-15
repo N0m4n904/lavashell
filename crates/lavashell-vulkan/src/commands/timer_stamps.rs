@@ -38,7 +38,7 @@ impl Submitted {
             return Ok(None);
         };
         holds.release_on(queue);
-        submission.drop_completed();
+        submission.drop_completed_on(queue);
         let span_times = read_span_times(queue, &recorded.timers, timer)?;
         Ok(Some((recorded.commands, span_times)))
     }
@@ -61,7 +61,7 @@ impl Submitted {
             return Err(Error::NoCommandBuffer);
         };
         holds.release_on(queue);
-        submission.drop_completed();
+        submission.drop_completed_on(queue);
         let span_times = read_span_times(queue, &recorded.timers, timer)?;
         Ok((recorded.commands, span_times))
     }

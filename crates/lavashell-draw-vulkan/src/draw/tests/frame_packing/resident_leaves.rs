@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{AXIS_BAND_QUADS, AXIS_CARD_QUADS, INDEX_BYTES, PLACEMENT_BYTES};
-use crate::frame_slots::FRAMES_IN_FLIGHT;
 use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
 use crate::{BackendStores, VulkanDrawBackend};
 use ash::vk;
@@ -11,7 +10,29 @@ use lavashell_draw::{
     RoundedRect, SampledTransfer, WorkingColor,
 };
 use lavashell_test_vulkan::{ExternalEncoding, upload_external_image};
-use lavashell_vulkan::PipelineCache;
+use lavashell_vulkan::{DeviceQueue, PipelineCache, RenderTarget};
+use std::num::NonZeroUsize;
+
+const IN_FLIGHT_DEPTH: NonZeroUsize = NonZeroUsize::MIN.saturating_add(1);
+
+fn execute_allowing_backpressure(
+    backend: &mut VulkanDrawBackend,
+    queue: &mut DeviceQueue,
+    target: &mut RenderTarget,
+    plan: &ExecutionPlan,
+) -> Result<usize, DeviceTestFailure> {
+    match backend.execute_plan(&mut target.on(queue), plan) {
+        Ok(completed) => Ok(completed.metrics.uploaded_bytes),
+        Err(DrawError::TargetBusy) => {
+            queue.wait_until_idle()?;
+            Ok(backend
+                .execute_plan(&mut target.on(queue), plan)?
+                .metrics
+                .uploaded_bytes)
+        }
+        Err(error) => Err(error.into()),
+    }
+}
 
 const RESTING_AT: [f64; 2] = [24.0, 24.0];
 const MOVING_FROM: [f64; 2] = [160.0, 24.0];
@@ -59,8 +80,10 @@ fn resident_leaves_upload_only_their_instance_order_and_a_leaf_moved_by_whole_pi
             width: extent.width(),
             height: extent.height(),
         },
-    )?;
+    )?
+    .with_image_count(IN_FLIGHT_DEPTH);
     let (resting, moving) = (card(62)?, card(140)?);
+    let depth = target.image_count();
     let mut frame = |moved_by: u32| -> Result<usize, DeviceTestFailure> {
         let [x, y] = MOVING_FROM;
         let placements = (
@@ -74,17 +97,16 @@ fn resident_leaves_upload_only_their_instance_order_and_a_leaf_moved_by_whole_pi
             frame.transformed(placements.1, |placed| placed.place_retained(&moving));
         });
         planner.plan_into(draft.finish_borrowed(), &mut plan)?;
-        let completed = backend.execute_plan(&mut target.on(&mut queue), &plan)?;
-        Ok(completed.metrics.uploaded_bytes)
+        execute_allowing_backpressure(&mut backend, &mut queue, &mut target, &plan)
     };
-    let first_resident_frame = FRAMES_IN_FLIGHT + 1;
-    for _ in 0..first_resident_frame {
+    let first_resident_frame = depth + 1;
+    for () in std::iter::repeat_n((), first_resident_frame) {
         assert!(frame(0)? >= INSTANCE_ORDER_BYTES);
     }
-    for _ in 0..=FRAMES_IN_FLIGHT {
+    for () in std::iter::repeat_n((), depth + 1) {
         assert_eq!(frame(0)?, INSTANCE_ORDER_BYTES);
     }
-    for moved_by in 1..=u32::try_from(FRAMES_IN_FLIGHT + 1)? {
+    for moved_by in 1..=u32::try_from(depth + 1)? {
         assert_eq!(frame(moved_by)?, INSTANCE_ORDER_BYTES + PLACEMENT_BYTES);
     }
     Ok(())
@@ -108,7 +130,8 @@ fn a_frame_that_fails_before_its_submission_leaves_the_resident_leaves_as_the_la
             width: extent.width(),
             height: extent.height(),
         },
-    )?;
+    )?
+    .with_image_count(IN_FLIGHT_DEPTH);
     let (resting, moving) = (card(62)?, card(140)?);
     let unbound = ExternalImageId::unique();
     let crop = PixelExtent::new(4, 4)?;
@@ -126,30 +149,31 @@ fn a_frame_that_fails_before_its_submission_leaves_the_resident_leaves_as_the_la
         source: PixelRect::from_extent(crop),
         destination: PixelRect::from_extent(crop),
     };
-    let mut frame = |moved_by: f64, unbound: Option<&ImageBrush>| -> Result<usize, DrawError> {
-        let placements = (
-            AffineTransform::translation(RESTING_AT[0], RESTING_AT[1])?,
-            AffineTransform::translation(MOVING_FROM[0] + moved_by, MOVING_FROM[1])?,
-        );
-        let mut draft = session.begin(extent);
-        draft.clear(WorkingColor::from_srgb_u8(18, 20, 28, 255));
-        draft.draw(|frame| {
-            frame.transformed(placements.0, |placed| placed.place_retained(&resting));
-            frame.transformed(placements.1, |placed| placed.place_retained(&moving));
-            if let Some(brush) = unbound {
-                frame.draw_image(brush.clone());
-            }
-        });
-        planner.plan_into(draft.finish_borrowed(), &mut plan)?;
-        let completed = backend.execute_plan(&mut target.on(&mut queue), &plan)?;
-        Ok(completed.metrics.uploaded_bytes)
-    };
-    for _ in 0..=FRAMES_IN_FLIGHT {
+    let depth = target.image_count();
+    let mut frame =
+        |moved_by: f64, unbound: Option<&ImageBrush>| -> Result<usize, DeviceTestFailure> {
+            let placements = (
+                AffineTransform::translation(RESTING_AT[0], RESTING_AT[1])?,
+                AffineTransform::translation(MOVING_FROM[0] + moved_by, MOVING_FROM[1])?,
+            );
+            let mut draft = session.begin(extent);
+            draft.clear(WorkingColor::from_srgb_u8(18, 20, 28, 255));
+            draft.draw(|frame| {
+                frame.transformed(placements.0, |placed| placed.place_retained(&resting));
+                frame.transformed(placements.1, |placed| placed.place_retained(&moving));
+                if let Some(brush) = unbound {
+                    frame.draw_image(brush.clone());
+                }
+            });
+            planner.plan_into(draft.finish_borrowed(), &mut plan)?;
+            execute_allowing_backpressure(&mut backend, &mut queue, &mut target, &plan)
+        };
+    for () in std::iter::repeat_n((), depth + 1) {
         assert!(frame(0.0, None)? >= INSTANCE_ORDER_BYTES);
     }
     assert!(matches!(
         frame(1.0, Some(&unbound_image)),
-        Err(DrawError::UnboundExternalImage(refused)) if refused == unbound
+        Err(DeviceTestFailure::Draw(DrawError::UnboundExternalImage(refused))) if refused == unbound
     ));
     assert_eq!(frame(0.0, None)?, INSTANCE_ORDER_BYTES);
     Ok(())
@@ -173,7 +197,8 @@ fn a_resident_leaf_is_packed_again_when_the_external_image_it_draws_is_bound_at_
             width: extent.width(),
             height: extent.height(),
         },
-    )?;
+    )?
+    .with_image_count(IN_FLIGHT_DEPTH);
     let image = ExternalImageId::unique();
     let crop = PixelExtent::new(4, 4)?;
     let leaf = RetainedLeaf::record(|leaf| {
@@ -192,6 +217,7 @@ fn a_resident_leaf_is_packed_again_when_the_external_image_it_draws_is_bound_at_
             destination: PixelRect::from_extent(extent),
         });
     })?;
+    let first_resident_frame = target.image_count() + 1;
     let mut frame = |side: u32| -> Result<usize, DeviceTestFailure> {
         let texels = vec![[200, 90, 40, 255]; usize::try_from(side * side)?];
         let bound = upload_external_image(
@@ -207,12 +233,10 @@ fn a_resident_leaf_is_packed_again_when_the_external_image_it_draws_is_bound_at_
         let mut draft = session.begin(extent);
         draft.draw(|frame| frame.place_retained(&leaf));
         planner.plan_into(draft.finish_borrowed(), &mut plan)?;
-        let completed = backend.execute_plan(&mut target.on(&mut queue), &plan)?;
-        Ok(completed.metrics.uploaded_bytes)
+        execute_allowing_backpressure(&mut backend, &mut queue, &mut target, &plan)
     };
-    let first_resident_frame = FRAMES_IN_FLIGHT + 1;
-    let written_before_residency = (0..first_resident_frame)
-        .map(|_| frame(4))
+    let written_before_residency = std::iter::repeat_n((), first_resident_frame)
+        .map(|()| frame(4))
         .collect::<Result<Vec<_>, _>>()?;
     let resident = frame(4)?;
     assert!(

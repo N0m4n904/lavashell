@@ -72,11 +72,6 @@ impl<E> ActorEnd<E> {
         }
     }
 
-    #[cfg(unix)]
-    pub(crate) fn has_ended(&self) -> bool {
-        !matches!(*lock_ignoring_poison(&self.state), EndState::Running(_))
-    }
-
     pub(crate) fn is_joined(&self) -> bool {
         matches!(*lock_ignoring_poison(&self.state), EndState::Joined)
     }

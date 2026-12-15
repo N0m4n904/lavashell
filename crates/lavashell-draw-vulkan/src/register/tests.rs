@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{register, start_backend};
-use crate::frame_slots::FrameCompletion;
 use crate::pipelines::{PipelineKey, TargetFormat};
 use crate::test_device::{DeviceTestFailure, create_render_target, open_test_device_and_queue};
 use ash::vk;
@@ -26,6 +25,8 @@ const EXTENT: vk::Extent2D = vk::Extent2D {
 enum RegisterTestError {
     #[error(transparent)]
     Device(#[from] DeviceTestFailure),
+    #[error(transparent)]
+    Vulkan(#[from] lavashell_vulkan::Error),
     #[error(transparent)]
     Backend(#[from] crate::VulkanDrawError),
     #[error(transparent)]
@@ -104,11 +105,12 @@ fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_r
 
     let mut first = start_backend(&registered, &first_offered, &device)?;
     let mut target = create_render_target(&device, &mut queue, EXTENT)?;
-    let first_rect = first.draw_frame(&mut target, &mut queue, &rect, FrameCompletion::Awaited)?;
-    assert!(first_rect.submitted_until_finished.is_some());
-    let first_clipped =
-        first.draw_frame(&mut target, &mut queue, &clipped, FrameCompletion::Awaited)?;
-    assert!(first_clipped.submitted_until_finished.is_some());
+    let first_rect = first.draw_frame(&mut target, &mut queue, &rect)?;
+    assert!(first_rect.submission.is_some());
+    queue.wait_until_idle()?;
+    let first_clipped = first.draw_frame(&mut target, &mut queue, &clipped)?;
+    assert!(first_clipped.submission.is_some());
+    queue.wait_until_idle()?;
     first.retire_surface(target.key());
     let manifest = first_recorded
         .take()
@@ -134,25 +136,17 @@ fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_r
     assert!(!second.pipelines().is_built(clipped_key));
 
     let mut second_target = create_render_target(&device, &mut queue, EXTENT)?;
-    let frame_one = second.draw_frame(
-        &mut second_target,
-        &mut queue,
-        &rect,
-        FrameCompletion::Awaited,
-    )?;
-    assert!(frame_one.submitted_until_finished.is_some());
+    let frame_one = second.draw_frame(&mut second_target, &mut queue, &rect)?;
+    assert!(frame_one.submission.is_some());
+    queue.wait_until_idle()?;
     assert!(second.pipelines().is_built(rects_key));
     assert!(!second.pipelines().is_built(clipped_key));
     let built_after_frame_one = second.pipelines().pipelines_built();
 
     while !second.pipelines().is_built(clipped_key) {
-        let drawn = second.draw_frame(
-            &mut second_target,
-            &mut queue,
-            &rect,
-            FrameCompletion::Awaited,
-        )?;
-        assert!(drawn.submitted_until_finished.is_some());
+        let drawn = second.draw_frame(&mut second_target, &mut queue, &rect)?;
+        assert!(drawn.submission.is_some());
+        queue.wait_until_idle()?;
     }
     assert_eq!(
         second.pipelines().pipelines_built(),
@@ -160,13 +154,9 @@ fn start_backend_persists_drawn_pipelines_and_prebuilds_post_frame_one_keys_on_r
     );
     let built_before_clipped = second.pipelines().pipelines_built();
 
-    let frame_clipped = second.draw_frame(
-        &mut second_target,
-        &mut queue,
-        &clipped,
-        FrameCompletion::Awaited,
-    )?;
-    assert!(frame_clipped.submitted_until_finished.is_some());
+    let frame_clipped = second.draw_frame(&mut second_target, &mut queue, &clipped)?;
+    assert!(frame_clipped.submission.is_some());
+    queue.wait_until_idle()?;
     second.retire_surface(second_target.key());
     assert_eq!(second.pipelines().pipelines_built(), built_before_clipped);
     assert_eq!(second_recorded.take(), None);

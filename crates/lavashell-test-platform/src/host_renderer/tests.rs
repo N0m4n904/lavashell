@@ -107,7 +107,9 @@ fn a_failed_frame_leaves_the_draws_left_out_of_it_to_no_later_frame() -> Result<
         damage: DamageMode::Tracked,
         packet_caching: PacketCaching::Enabled,
         cache_store: None,
+        cache_writers: lavashell_platform::CacheOutlets::default(),
         exported_surfaces: None,
+        gpu_progress: None,
     };
     let mut renderer: HostRenderer<RefusingFirstPixels> =
         backend.start(&setup, RendererStart::Initial)?;

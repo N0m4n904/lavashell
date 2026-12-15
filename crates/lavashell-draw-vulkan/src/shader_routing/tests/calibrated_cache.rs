@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::super::probe_link::ProbeRun;
 use super::super::*;
 use super::smaller_groups_much_faster;
 use crate::pipelines::{PipelineKey, Pipelines};
@@ -8,8 +9,6 @@ use lavashell_actor::mailbox;
 use lavashell_draw::{BlendMode, ProgramLayer};
 use lavashell_draw_shaders::{BlendRoute, Brushing, ShaderGroup};
 use lavashell_vulkan::{MeasuredShaderCalibration, PipelineCache, ShaderProbes};
-use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
 
 #[test]
 fn calibrated_reply_merges_probe_pipelines_into_the_renderer_cache() -> Result<(), DeviceTestFailure>
@@ -17,7 +16,7 @@ fn calibrated_reply_merges_probe_pipelines_into_the_renderer_cache() -> Result<(
     let device = open_test_device()?;
     let renderer_cache = PipelineCache::new(&device, None)?;
     let mut pipelines = Pipelines::new(renderer_cache, &ProgramLayer::default())?;
-    let (sibling_device, sibling_queue) = device.create_sibling()?;
+    let (sibling_device, sibling_queue) = device.create_sibling(None)?;
     let sibling_cache = PipelineCache::new(&sibling_device, None)?;
     let mut probe_pipelines = Pipelines::new(sibling_cache, &ProgramLayer::default())?;
     let key = PipelineKey::Draw(
@@ -41,10 +40,10 @@ fn calibrated_reply_merges_probe_pipelines_into_the_renderer_cache() -> Result<(
     let (requests_tx, requests_rx) = mailbox();
     let (replies_tx, replies_rx) = mailbox();
     let probe_link = ProbeLink {
-        cancelled: Arc::new(AtomicBool::new(false)),
         requests: Some(requests_tx),
         replies: replies_rx,
         handle: None,
+        run: ProbeRun::Active,
     };
     let calibration = (routing.calibration.as_mut())
         .ok_or(DeviceTestFailure::Missing("calibrating shader routing"))?;

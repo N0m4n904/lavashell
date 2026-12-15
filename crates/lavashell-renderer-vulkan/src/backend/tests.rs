@@ -96,7 +96,9 @@ fn start_exported_renderer(
         damage: DamageMode::Tracked,
         packet_caching: PacketCaching::Enabled,
         cache_store: None,
+        cache_writers: lavashell_platform::CacheOutlets::default(),
         exported_surfaces: Some(queue),
+        gpu_progress: None,
     };
     Ok(backend.start(&setup, RendererStart::Initial)?)
 }

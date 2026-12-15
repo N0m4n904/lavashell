@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::{
     Attach, AttachError, CommitOutcome, Drawn, ExportedSurfaceService, PresentFrame, Reattach,
-    RendererBackend, StreamTask, SurfaceContents, SurfaceControl, SurfaceRenderer,
+    RendererBackend, ShutdownProgress, StreamTask, SurfaceContents, SurfaceControl,
+    SurfaceRenderer,
 };
 use lavashell_core::geometry::ScaledViewport;
 use lavashell_core::scene::tree::SceneSnapshot;
@@ -85,6 +86,22 @@ where
     fn retire(&mut self, surface: SurfaceId) -> Option<C> {
         drop(self.surfaces.remove(&surface));
         self.renderer.retire(surface)
+    }
+
+    fn retire_completed(&mut self) -> Vec<SurfaceId> {
+        self.renderer.retire_completed()
+    }
+
+    fn retiring_surfaces(&self) -> Vec<SurfaceId> {
+        self.renderer.retiring_surfaces()
+    }
+
+    fn begin_shutdown(&mut self) -> ShutdownProgress {
+        self.renderer.begin_shutdown()
+    }
+
+    fn poll_shutdown(&mut self) -> ShutdownProgress {
+        self.renderer.poll_shutdown()
     }
 
     fn control_mut(&mut self, surface: SurfaceId) -> Option<&mut C> {

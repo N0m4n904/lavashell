@@ -1,31 +1,37 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::{LoadedCache, load_cache_entry};
+use lavashell_actor::Outlet;
 use lavashell_error_chain::message_chain;
 use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
-use lavashell_platform::{CacheError, CacheSlot, CacheWriter, RendererStart};
+use lavashell_platform::{CacheEntry, CacheError, RendererSetup, RendererStart};
 use lavashell_vulkan::{MeasuredShaderCalibration, OfferedShaderCalibration, ShaderProbes};
 
 pub(super) struct StoredShaderCalibration {
-    slot: CacheSlot,
     bytes: Option<Vec<u8>>,
 }
 
 pub(super) struct PersistedShaderCalibration {
     measured: MeasuredShaderCalibration,
-    writer: CacheWriter,
+    writer: Outlet<Vec<u8>>,
+}
+
+fn log_read_failure(failure: &CacheError) {
+    log::warn!(
+        "the shader calibration cache entry cannot be used, so the renderer measures its \
+         GPU again; the cause: {}. {}",
+        message_chain(failure),
+        failure.next_step()
+    );
 }
 
 impl StoredShaderCalibration {
-    pub(super) fn read(slot: CacheSlot) -> Self {
-        let bytes = slot.read().unwrap_or_else(|failure| {
-            log::warn!(
-                "the shader calibration cache entry cannot be used, so the renderer measures its \
-                 GPU again; the cause: {}. {}",
-                message_chain(&failure),
-                failure.next_step()
-            );
-            None
-        });
-        Self { slot, bytes }
+    pub(super) fn load(setup: &RendererSetup) -> Option<LoadedCache<Self>> {
+        load_cache_entry(
+            setup,
+            CacheEntry::ShaderCalibration,
+            log_read_failure,
+            |bytes| Self { bytes },
+        )
     }
 
     pub(super) fn offer(&self, offered: &mut OfferedShaderCalibration) {
@@ -37,22 +43,13 @@ impl StoredShaderCalibration {
     pub(super) fn open(
         self,
         offered: &OfferedShaderCalibration,
+        writer: Option<Outlet<Vec<u8>>>,
     ) -> Option<PersistedShaderCalibration> {
-        match CacheWriter::start(self.slot, self.bytes, warn_of_failed_write) {
-            Ok(writer) => Some(PersistedShaderCalibration {
-                measured: offered.measured().clone(),
-                writer,
-            }),
-            Err(failure) => {
-                log::warn!(
-                    "the renderer cannot start the thread that writes its shader calibration, so \
-                     it measures its GPU again at the next start; the cause: {}. {}",
-                    message_chain(&failure),
-                    NextStep::FreeSystemResources
-                );
-                None
-            }
-        }
+        drop(self);
+        writer.map(|writer| PersistedShaderCalibration {
+            measured: offered.measured().clone(),
+            writer,
+        })
     }
 }
 
@@ -63,25 +60,16 @@ pub(super) const fn shader_probes(start: RendererStart) -> ShaderProbes {
     }
 }
 
-fn warn_of_failed_write(failure: CacheError) {
-    let next_step = failure.next_step();
-    log::warn!(
-        "the shader calibration cache entry cannot be written, so the app measures its GPU again \
-         at the next start; the cause: {}. {next_step}",
-        message_chain(failure)
-    );
-}
-
 impl PersistedShaderCalibration {
     pub(super) fn flush(&self) {
         let Some(record) = self.measured.take() else {
             return;
         };
-        if let Err(stopped) = self.writer.replace(record) {
+        if let Err(closed) = self.writer.push(record) {
             log::warn!(
                 "the renderer cannot hand its shader calibration to be written, so the app \
                  measures its GPU again at the next start; the cause: {}. {}",
-                message_chain(stopped),
+                message_chain(closed),
                 NextStep::ReportTheFailure
             );
         }
@@ -90,18 +78,7 @@ impl PersistedShaderCalibration {
 
 impl Drop for PersistedShaderCalibration {
     fn drop(&mut self) {
-        let stopped = match self.measured.take() {
-            Some(last) => self.writer.replace_and_stop(last),
-            None => self.writer.stop(),
-        };
-        if let Err(failure) = stopped {
-            log::warn!(
-                "the thread that writes the shader calibration failed, so the app may measure its \
-                 GPU again at the next start; the cause: {}. {}",
-                message_chain(&failure),
-                NextStep::ReportTheFailure
-            );
-        }
+        self.flush();
     }
 }
 
