@@ -42,7 +42,8 @@ mod timings;
 mod unaligned_effects;
 
 use ash::vk;
-use device_target::{DrawnFrame, PairedTarget, TargetReader};
+use device_target::{DrawnFrame, PairedTarget};
+use lavashell_actor::{Closed, Merge, MergeEffect, Receiver, Sender, mailbox};
 use lavashell_draw::{
     CanvasBackend, CornerRadii, DrawError, ExecutionPlan, FrameDraft, FramePlanner, FrameSceneRef,
     FrameSession, OutputColorSpace, PixelExtent, PixelRect, ProgramRegisteredTwice, RoundedRect,
@@ -58,10 +59,14 @@ use lavashell_test_draw_reference::{
 use lavashell_test_vulkan::{
     DebugMessenger, TestDeviceError, open_test_device, open_test_device_reporting_render_area_tiles,
 };
+use lavashell_test_vulkan_readback::Reader;
 use lavashell_vulkan::{Device, DeviceFeature, DeviceQueue, Features, OfferedDevice, QueuedTarget};
+use std::any::Any;
 use std::error::Error;
 use std::iter::successors;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::panic::{self, AssertUnwindSafe};
+use std::sync::{Arc, OnceLock, mpsc};
+use std::thread;
 
 const CODE_STEP_BOUND: u8 = 1;
 const WORKING_STEP_PER_WRITE: f64 = 1.0 / 1024.0;
@@ -127,6 +132,8 @@ enum VulkanTestFailure {
     Image(#[from] lavashell_draw_image::ImageFileError),
     #[error(transparent)]
     WritePng(#[from] lavashell_test_draw_reference::PngWriteError),
+    #[error("the shared test device actor stopped")]
+    SharedDeviceClosed,
 }
 
 enum_with_values! {
@@ -155,13 +162,113 @@ struct TestDevice {
     dual_source: DualSourceBlending,
     render_areas: RenderAreas,
     backend: TestBackend,
-    reader: TargetReader,
+    reader: Reader,
     queue: DeviceQueue,
     device: Arc<Device>,
     messenger: DebugMessenger,
 }
 
-static SHARED: Mutex<Option<TestDevice>> = Mutex::new(None);
+enum AcquireOutcome {
+    Ready(Box<TestDevice>),
+    Failed(Box<VulkanTestFailure>),
+    Panicked(Box<dyn Any + Send>),
+}
+
+enum ReleaseOutcome {
+    Released,
+    Panicked(Box<dyn Any + Send>),
+}
+
+enum DeviceCommand {
+    Acquire {
+        dual_source: DualSourceBlending,
+        render_areas: RenderAreas,
+        reply: mpsc::Sender<AcquireOutcome>,
+        returned: mpsc::Receiver<TestDevice>,
+    },
+    ReleaseAndWait {
+        ready: mpsc::Sender<ReleaseOutcome>,
+        done: mpsc::Receiver<()>,
+    },
+}
+
+impl Merge for DeviceCommand {
+    type Key = ();
+
+    fn effect(&self) -> MergeEffect<()> {
+        MergeEffect::Appends
+    }
+}
+
+static SHARED: OnceLock<Sender<DeviceCommand>> = OnceLock::new();
+
+fn shared_device_actor() -> Result<&'static Sender<DeviceCommand>, VulkanTestFailure> {
+    if let Some(sender) = SHARED.get() {
+        return Ok(sender);
+    }
+    let (sender, commands) = mailbox();
+    drop(
+        thread::Builder::new()
+            .name("draw-vulkan-test-device".to_owned())
+            .spawn(move || serve_shared_device(&commands))?,
+    );
+    Ok(SHARED.get_or_init(|| sender))
+}
+
+fn serve_shared_device(commands: &Receiver<DeviceCommand>) {
+    let mut kept: Option<TestDevice> = None;
+    while let Ok(batch) = commands.take() {
+        for command in batch {
+            match command {
+                DeviceCommand::Acquire {
+                    dual_source,
+                    render_areas,
+                    reply,
+                    returned,
+                } => {
+                    let outcome = match kept.take() {
+                        Some(device)
+                            if device.dual_source == dual_source
+                                && device.render_areas == render_areas =>
+                        {
+                            AcquireOutcome::Ready(Box::new(device))
+                        }
+                        replaced => match panic::catch_unwind(AssertUnwindSafe(move || {
+                            drop(replaced);
+                            TestDevice::new(dual_source, render_areas)
+                        })) {
+                            Ok(Ok(device)) => AcquireOutcome::Ready(Box::new(device)),
+                            Ok(Err(error)) => AcquireOutcome::Failed(Box::new(error)),
+                            Err(payload) => AcquireOutcome::Panicked(payload),
+                        },
+                    };
+                    match outcome {
+                        AcquireOutcome::Ready(device) => {
+                            if reply.send(AcquireOutcome::Ready(device)).is_ok() {
+                                kept = returned.recv().ok();
+                            }
+                        }
+                        other => drop(reply.send(other)),
+                    }
+                }
+                DeviceCommand::ReleaseAndWait { ready, done } => {
+                    match panic::catch_unwind(AssertUnwindSafe(|| {
+                        drop(kept.take());
+                    })) {
+                        Ok(()) => {
+                            if ready.send(ReleaseOutcome::Released).is_ok() {
+                                match done.recv() {
+                                    Ok(()) | Err(mpsc::RecvError) => {}
+                                }
+                            }
+                        }
+                        Err(payload) => drop(ready.send(ReleaseOutcome::Panicked(payload))),
+                    }
+                }
+            }
+        }
+    }
+}
 
 impl TestDevice {
     fn new(
@@ -188,7 +295,7 @@ impl TestDevice {
             dyn for<'queue> SurfaceBackend<QueuedTarget<'queue>, vk::SurfaceFormatKHR>,
         >(&registered, &offered(Arc::clone(&device)))?
         .value;
-        let reader = TargetReader::new(&device)?;
+        let reader = Reader::new(&device)?;
         Ok(Self {
             dual_source,
             render_areas,
@@ -205,7 +312,13 @@ impl TestDevice {
         extent: PixelExtent,
         space: OutputColorSpace,
     ) -> Result<PairedTarget, VulkanTestFailure> {
-        PairedTarget::new(&self.device, &mut self.queue, &self.reader, extent, space)
+        PairedTarget::new(
+            &self.device,
+            &mut self.queue,
+            &mut self.reader,
+            extent,
+            space,
+        )
     }
 
     fn require_no_reported_errors(&self) -> Result<(), VulkanTestFailure> {
@@ -237,19 +350,45 @@ fn on_test_device_with<Tested>(
     render_areas: RenderAreas,
     test: impl FnOnce(&mut TestDevice) -> Result<Tested, VulkanTestFailure>,
 ) -> Result<Tested, VulkanTestFailure> {
-    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
-    let test_device = match shared.take() {
-        Some(kept) if kept.dual_source == dual_source && kept.render_areas == render_areas => {
-            shared.insert(kept)
-        }
-        replaced => {
-            drop(replaced);
-            shared.insert(TestDevice::new(dual_source, render_areas)?)
-        }
+    let (reply, acquired) = mpsc::channel();
+    let (return_sender, returned) = mpsc::channel();
+    shared_device_actor()?
+        .deliver(DeviceCommand::Acquire {
+            dual_source,
+            render_areas,
+            reply,
+            returned,
+        })
+        .map_err(|Closed| VulkanTestFailure::SharedDeviceClosed)?;
+    let mut device = match acquired
+        .recv()
+        .map_err(|mpsc::RecvError| VulkanTestFailure::SharedDeviceClosed)?
+    {
+        AcquireOutcome::Ready(device) => *device,
+        AcquireOutcome::Failed(error) => return Err(*error),
+        AcquireOutcome::Panicked(payload) => panic::resume_unwind(payload),
     };
-    let tested = test(test_device);
-    test_device.require_no_reported_errors()?;
-    tested
+    let outcome = panic::catch_unwind(AssertUnwindSafe(|| {
+        let tested = test(&mut device);
+        let reported = device.require_no_reported_errors();
+        (tested, reported)
+    }));
+    match outcome {
+        Ok((tested, reported)) => {
+            if reported.is_ok() {
+                drop(return_sender.send(device));
+            } else {
+                drop(panic::catch_unwind(AssertUnwindSafe(|| drop(device))));
+            }
+            reported?;
+            tested
+        }
+        Err(payload) => {
+            drop(panic::catch_unwind(AssertUnwindSafe(|| drop(device))));
+            drop(return_sender);
+            panic::resume_unwind(payload);
+        }
+    }
 }
 
 fn with_test_device<Tested>(
@@ -261,9 +400,23 @@ fn with_test_device<Tested>(
 fn without_shared_test_device<Tested>(
     test: impl FnOnce() -> Result<Tested, VulkanTestFailure>,
 ) -> Result<Tested, VulkanTestFailure> {
-    let mut shared = SHARED.lock().unwrap_or_else(PoisonError::into_inner);
-    drop(shared.take());
-    test()
+    let (ready, released) = mpsc::channel();
+    let (done_sender, done) = mpsc::channel();
+    shared_device_actor()?
+        .deliver(DeviceCommand::ReleaseAndWait { ready, done })
+        .map_err(|Closed| VulkanTestFailure::SharedDeviceClosed)?;
+    match released
+        .recv()
+        .map_err(|mpsc::RecvError| VulkanTestFailure::SharedDeviceClosed)?
+    {
+        ReleaseOutcome::Released => {}
+        ReleaseOutcome::Panicked(payload) => panic::resume_unwind(payload),
+    }
+    let tested = test();
+    match done_sender.send(()) {
+        Ok(()) | Err(mpsc::SendError(())) => {}
+    }
+    tested
 }
 
 fn offered(device: Arc<Device>) -> Store {
@@ -333,11 +486,12 @@ impl Parity {
 fn draw_on_target(
     backend: &mut TestBackend,
     queue: &mut DeviceQueue,
+    reader: &mut Reader,
     target: &mut PairedTarget,
     scene: FrameSceneRef<'_>,
 ) -> Result<(ExecutionPlan, DrawnFrame), VulkanTestFailure> {
     let plan = FramePlanner::default().plan(scene)?;
-    let drawn = target.draw(backend, queue, &plan)?;
+    let drawn = target.draw(backend, queue, reader, &plan)?;
     Ok((plan, drawn))
 }
 
@@ -347,8 +501,13 @@ fn draw_planned(
     space: OutputColorSpace,
 ) -> Result<(ExecutionPlan, DrawnFrame), VulkanTestFailure> {
     let mut target = test_device.paired_target(scene.extent(), space)?;
-    let TestDevice { backend, queue, .. } = test_device;
-    let drawn = draw_on_target(backend, queue, &mut target, scene);
+    let TestDevice {
+        backend,
+        queue,
+        reader,
+        ..
+    } = test_device;
+    let drawn = draw_on_target(backend, queue, reader, &mut target, scene);
     target.retire(backend);
     drawn
 }
@@ -377,6 +536,7 @@ fn parity_on_target(
     let (plan, drawn) = draw_on_target(
         &mut test_device.backend,
         &mut test_device.queue,
+        &mut test_device.reader,
         target,
         scene,
     )?;

@@ -82,7 +82,7 @@ fn blurred_scene_target(test_device: &mut TestDevice) -> Result<PairedTarget, Vu
     PairedTarget::new(
         &test_device.device,
         &mut test_device.queue,
-        &test_device.reader,
+        &mut test_device.reader,
         PixelExtent::new(width, height)?,
         OutputColorSpace::SrgbRgba8,
     )
@@ -93,6 +93,7 @@ fn full_repaint(test_device: &mut TestDevice, shade: u8) -> Result<DrawnFrame, V
     let full = target.draw(
         &mut test_device.backend,
         &mut test_device.queue,
+        &mut test_device.reader,
         &blurred_scene_plan(shade, None)?,
     );
     target.retire(&mut test_device.backend);
@@ -109,9 +110,14 @@ fn vulkan_partial_repaint_matches_full_repaint_inside_the_damage() -> Result<(),
     let (full, before, partial) = with_test_device(|test_device| {
         let full = full_repaint(test_device, 90)?;
         let mut target = blurred_scene_target(test_device)?;
-        let TestDevice { backend, queue, .. } = test_device;
-        let before = target.draw(backend, queue, &blurred_scene_plan(200, None)?);
-        let partial = target.draw(backend, queue, &partial_plan);
+        let TestDevice {
+            backend,
+            queue,
+            reader,
+            ..
+        } = test_device;
+        let before = target.draw(backend, queue, reader, &blurred_scene_plan(200, None)?);
+        let partial = target.draw(backend, queue, reader, &partial_plan);
         target.retire(backend);
         Ok((full, before?, partial?))
     })?;
@@ -199,9 +205,9 @@ fn bright_texels_left_in_an_offscreen_target_by_one_frame_do_not_reach_the_next(
              ..
          }| {
             let mut target = PairedTarget::new(device, queue, reader, extent, space)?;
-            let bright_frame = target.draw(backend, queue, &bright);
-            let drawn =
-                bright_frame.and_then(|_bright_frame| target.draw(backend, queue, &blurred));
+            let bright_frame = target.draw(backend, queue, reader, &bright);
+            let drawn = bright_frame
+                .and_then(|_bright_frame| target.draw(backend, queue, reader, &blurred));
             target.retire(backend);
             drawn
         },

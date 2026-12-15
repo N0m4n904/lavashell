@@ -35,6 +35,12 @@ pub enum Error {
         #[source]
         source: toml::de::Error,
     },
+    #[error("{path} is not a valid clippy configuration")]
+    ReadClippyConfig {
+        path: PathBuf,
+        #[source]
+        source: toml::de::Error,
+    },
     #[error("the copy catalog {path} cannot be read")]
     ReadCopy {
         path: PathBuf,

@@ -44,7 +44,7 @@ use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::os::unix::net::UnixStream;
 use std::process::Stdio;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 use vulkan_backend::{
     TriggerDeviceLoss, VulkanTestBackend, vulkan_registered_store,
@@ -867,7 +867,8 @@ fn host_gpu_device_replacement_reports_surface_lost_without_detaching_and_allows
     let (guest, socket) = spawn_guest()?;
     let (host, detaches) = host_app(socket)?;
     let (loss_tx, loss_rx) = lavashell_actor::mailbox();
-    let loss_tx = Mutex::new(Some(loss_tx));
+    let loss_slot = lavashell_actor::Latest::new();
+    loss_slot.publish(loss_tx);
     let pad = 20_u32;
     let sample = (pad + 12, pad + 12);
     let poke = Point::new(PADDING + Dp::new(50.0), PADDING + Dp::new(50.0));
@@ -877,11 +878,7 @@ fn host_gpu_device_replacement_reports_surface_lost_without_detaching_and_allows
         SIXTY_HERTZ,
         move |frame| {
             if is_red(frame, sample.0, sample.1) {
-                if let Some(tx) = loss_tx
-                    .lock()
-                    .unwrap_or_else(PoisonError::into_inner)
-                    .take()
-                {
+                if let Some(tx) = loss_slot.take() {
                     assert_eq!(tx.deliver(TriggerDeviceLoss), Ok(()));
                 }
                 true

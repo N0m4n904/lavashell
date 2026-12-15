@@ -9,6 +9,7 @@ use lavashell_draw::{
     ProgramCall, RoundedBox, RoundedRect, TimingLabel, UnitInterval, VectorPoint, WorkingColor,
 };
 use lavashell_draw_glass::{Optics, RoundedLens};
+use std::num::NonZeroUsize;
 use std::sync::Arc;
 
 const PIXELS_PER_DP: f64 = 0.875;
@@ -203,11 +204,13 @@ fn frames_of_glass_card_and_glow_blurs_drawn_without_waiting_draw_without_report
              ..
          }| {
             let extent = PixelExtent::new(1280, 720)?;
+            let total_frames = 3 * plans.len();
+            let image_count = NonZeroUsize::new(total_frames).ok_or(VulkanTestFailure::NoFrames)?;
             let mut held =
-                HeldTarget::new(device, queue, reader, extent, PRESENTED_OUTPUT, [0.0; 4])?;
-            for plan in plans.iter().cycle().take(3 * plans.len()) {
-                let _frame_in_flight =
-                    held.draw(|target| backend.execute_plan(&mut target.on(queue), plan))??;
+                HeldTarget::new(device, queue, reader, extent, PRESENTED_OUTPUT, [0.0; 4])?
+                    .with_image_count(image_count);
+            for plan in plans.iter().cycle().take(total_frames) {
+                drop(held.draw(|target| backend.execute_plan(&mut target.on(queue), plan))??);
             }
             queue.wait_until_idle()?;
             held.retire(backend);

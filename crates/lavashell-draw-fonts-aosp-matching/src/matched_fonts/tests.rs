@@ -5,7 +5,7 @@ use lavashell_draw_fonts::{AxisSetting, AxisTag, FaceWeight};
 use std::borrow::Cow;
 use std::ffi::CStr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 const SANS: &str = "/system/fonts/Sans";
 const SERIF: &str = "/system/fonts/Serif-Regular.ttc";
@@ -296,19 +296,18 @@ fn a_family_told_apart_from_the_default_only_on_kana_and_han_lists_its_faces()
 #[test]
 fn a_family_answered_with_the_default_faces_on_every_sample_is_not_matched_at_named_styles()
 -> Result<(), QueryFailure> {
-    let styles = Mutex::new(Vec::new());
+    let expected_calls = 2 * SCRIPT_SAMPLES.len();
+    let matched_calls = AtomicUsize::new(0);
     let listed = {
         let fonts = matching_by(|request| {
-            if let Ok(mut styles) = styles.lock() {
-                styles.push(request.style);
-            }
+            assert_eq!(request.style, MatchStyle::NORMAL);
+            assert!(matched_calls.fetch_add(1, Ordering::Relaxed) < expected_calls);
             covering(variable_sans(request.style))
         });
         files_of(&fonts, "Family Listed Nowhere")?
     };
     assert_eq!(listed, []);
-    let styles = styles.into_inner().unwrap_or_default();
-    assert_eq!(styles, [MatchStyle::NORMAL; 2 * SCRIPT_SAMPLES.len()]);
+    assert_eq!(matched_calls.load(Ordering::Relaxed), expected_calls);
     Ok(())
 }
 

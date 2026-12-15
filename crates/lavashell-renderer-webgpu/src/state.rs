@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::{CommitError, DrawError, StateError};
-use lavashell_actor::lock_ignoring_poison;
+use lavashell_actor::{DrainReceiver, drain_queue};
 use lavashell_core::output::{HdrMetadata, OutputInfo, OutputProfile, Precision};
 use lavashell_core::prelude::{OutputRequest, PixelSize, ScaledViewport, SceneSnapshot};
 use lavashell_core::surface::{SurfaceId, SurfaceState};
@@ -22,7 +22,7 @@ use std::collections::BTreeMap;
 use std::convert::Infallible;
 use std::mem;
 use std::num::NonZeroU32;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) type CanvasDrawing = dyn SurfaceBackend<WebGpuRenderTarget, CanvasFormat>;
@@ -125,7 +125,7 @@ pub struct WebGpuRendererState {
     device: Arc<WebGpuDevice>,
     surfaces: BTreeMap<SurfaceId, AttachedCanvas>,
     damage: DamageMode,
-    uncaptured_errors: Arc<Mutex<Vec<UncapturedError>>>,
+    uncaptured_errors: DrainReceiver<UncapturedError>,
 }
 
 impl WebGpuRendererState {
@@ -139,15 +139,14 @@ impl WebGpuRendererState {
             .painter(registered)
             .map_err(StateError::CreatePainter)?;
         painter.time_passes_on(backend.pass_timing());
-        let uncaptured_errors = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&uncaptured_errors);
+        let (sink, uncaptured_errors) = drain_queue();
         device.replace_uncaptured_error_reporter(move |error| {
             log::error!(
                 "uncaptured WebGPU {:?} error: {}",
                 error.kind,
                 error.message
             );
-            lock_ignoring_poison(&sink).push(error);
+            drop(sink.send(error));
         });
         Ok(Self {
             painter,
@@ -160,9 +159,9 @@ impl WebGpuRendererState {
     }
 
     fn take_uncaptured_error(&self) -> Option<UncapturedError> {
-        let mut errors = lock_ignoring_poison(&self.uncaptured_errors);
-        let mut drained = mem::take(&mut *errors).into_iter();
-        drained.next()
+        let mut drained = Vec::new();
+        self.uncaptured_errors.drain(&mut drained);
+        drained.into_iter().next()
     }
 }
 

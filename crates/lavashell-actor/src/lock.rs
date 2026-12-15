@@ -17,7 +17,7 @@ pub fn lock_unpoisoned<T>(mutex: &Mutex<T>) -> Result<MutexGuard<'_, T>, LockPoi
 }
 
 #[cfg(unix)]
-pub fn wait_unpoisoned<'a, T>(
+pub(crate) fn wait_unpoisoned<'a, T>(
     signal: &Condvar,
     guard: MutexGuard<'a, T>,
     condition: impl FnMut(&mut T) -> bool,
@@ -34,7 +34,7 @@ pub fn lock_ignoring_poison<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg(unix)]
-pub fn wait_ignoring_poison<'a, T>(
+pub(crate) fn wait_ignoring_poison<'a, T>(
     signal: &Condvar,
     guard: MutexGuard<'a, T>,
     condition: impl FnMut(&mut T) -> bool,

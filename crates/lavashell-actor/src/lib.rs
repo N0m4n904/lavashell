@@ -44,8 +44,6 @@ pub use event_loop::{EventLoop, TimedEventLoop, TimedFlow};
 pub use frame_batcher::{Frame, FrameBatcher};
 pub use latest::{Latest, Publication};
 pub use lock::{LockPoisoned, lock_ignoring_poison, lock_unpoisoned};
-#[cfg(unix)]
-pub use lock::{wait_ignoring_poison, wait_unpoisoned};
 pub use mailbox::{Closed, Intake, Offered, Receiver, Sender, Waker, mailbox};
 pub use merge::{Merge, MergeEffect};
 #[cfg(unix)]

@@ -5,7 +5,7 @@ use crate::frame_report::FrameReport;
 use crate::renderer_actor::{Rendered, RendererOutput};
 use crate::scheduler::{FrameSequence, SchedulerOutput};
 use crate::test_host::{host, runtime_setup, window};
-use lavashell_actor::{Clock, SteppedClock};
+use lavashell_actor::{Clock, DrainReceiver, DrainSender, SteppedClock, drain_queue};
 use lavashell_core::frame::{FrameStage, FrameTime};
 use lavashell_core::geometry::Size;
 use lavashell_core::units::DpExt;
@@ -13,10 +13,14 @@ use lavashell_platform::{
     Drawn, FrameOutcome, FrameWorkHintError, FrameWorkHintSession, FrameWorkHintSessionOpen,
     FrameWorkHints, FrameWorkThread, SurfaceContents,
 };
-use std::io;
-use std::sync::atomic::{AtomicI32, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicI32, AtomicUsize, Ordering};
 use std::time::Duration;
+
+enum RecordedEvent {
+    Opened(Vec<FrameWorkThread>, Duration),
+    Reported(usize, Duration),
+}
 
 #[derive(Default)]
 struct RecordedSessions {
@@ -24,14 +28,30 @@ struct RecordedSessions {
     reported: Vec<(usize, Duration)>,
 }
 
+impl RecordedSessions {
+    fn collect(receiver: &DrainReceiver<RecordedEvent>) -> Self {
+        let mut events = Vec::new();
+        receiver.drain(&mut events);
+        let mut recorded = Self::default();
+        for event in events {
+            match event {
+                RecordedEvent::Opened(threads, target) => recorded.opened.push((threads, target)),
+                RecordedEvent::Reported(index, actual) => recorded.reported.push((index, actual)),
+            }
+        }
+        recorded
+    }
+}
+
 struct StubHints {
     next_thread: AtomicI32,
-    recorded: Arc<Mutex<RecordedSessions>>,
+    next_session: AtomicUsize,
+    events: DrainSender<RecordedEvent>,
 }
 
 struct StubSession {
     index: usize,
-    recorded: Arc<Mutex<RecordedSessions>>,
+    events: DrainSender<RecordedEvent>,
 }
 
 impl FrameWorkHintSession for StubSession {
@@ -40,10 +60,10 @@ impl FrameWorkHintSession for StubSession {
     }
 
     fn report_actual_work_duration(&mut self, actual: Duration) -> Result<(), FrameWorkHintError> {
-        let Ok(mut recorded) = self.recorded.lock() else {
-            return Err(FrameWorkHintError::System(io::Error::other("poisoned")));
-        };
-        recorded.reported.push((self.index, actual));
+        drop(
+            self.events
+                .send(RecordedEvent::Reported(self.index, actual)),
+        );
         Ok(())
     }
 }
@@ -59,14 +79,14 @@ impl FrameWorkHints for StubHints {
         threads: &[FrameWorkThread],
         target: Duration,
     ) -> Result<FrameWorkHintSessionOpen, FrameWorkHintError> {
-        let Ok(mut recorded) = self.recorded.lock() else {
-            return Err(FrameWorkHintError::System(io::Error::other("poisoned")));
-        };
-        let index = recorded.opened.len();
-        recorded.opened.push((threads.to_vec(), target));
+        let index = self.next_session.fetch_add(1, Ordering::Relaxed);
+        drop(
+            self.events
+                .send(RecordedEvent::Opened(threads.to_vec(), target)),
+        );
         Ok(FrameWorkHintSessionOpen::Opened(Box::new(StubSession {
             index,
-            recorded: Arc::clone(&self.recorded),
+            events: self.events.clone(),
         })))
     }
 }
@@ -110,10 +130,11 @@ fn start_views_with_hints(
 #[test]
 fn view_actor_reports_compose_and_render_work_to_separate_sessions_without_mailbox_wait()
 -> TestResult {
-    let recorded = Arc::new(Mutex::new(RecordedSessions::default()));
+    let (events, received) = drain_queue();
     let hints: Arc<dyn FrameWorkHints> = Arc::new(StubHints {
         next_thread: AtomicI32::new(10),
-        recorded: Arc::clone(&recorded),
+        next_session: AtomicUsize::new(0),
+        events,
     });
     let clock = Arc::new(SteppedClock::starting_at(Duration::from_millis(100)));
     let refresh = Duration::from_nanos(11_111_111);
@@ -176,9 +197,7 @@ fn view_actor_reports_compose_and_render_work_to_separate_sessions_without_mailb
             rendered,
         ))))?;
 
-    let recorded = recorded
-        .lock()
-        .map_err(|_poisoned| TestError::Missing("recorded sessions lock"))?;
+    let recorded = RecordedSessions::collect(&received);
     assert_eq!(recorded.opened.len(), 2);
     assert_eq!(recorded.opened[0].1, refresh);
     assert_eq!(recorded.opened[1].1, refresh);

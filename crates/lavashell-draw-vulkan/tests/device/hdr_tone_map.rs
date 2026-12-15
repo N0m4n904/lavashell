@@ -151,7 +151,7 @@ fn draw_both_outputs(
                 backend.execute_plan(&mut target.on(queue), &plan)
             })??;
             assert!(frame.metrics.draw_calls > 0);
-            let pixels = held.pixels(queue);
+            let pixels = held.pixels(reader, queue);
             held.retire(backend);
             pixels
         },

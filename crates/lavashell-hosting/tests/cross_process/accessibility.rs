@@ -35,7 +35,7 @@ use rustix::event::{PollFd, PollFlags, poll};
 use std::io;
 use std::os::fd::AsFd;
 use std::os::unix::net::UnixStream;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, OnceLock};
 
 const BLUE: Color = Color::rgb(0x0020_40E0);
 const GREEN: Color = Color::rgb(0x0020_C020);
@@ -460,7 +460,7 @@ fn serve_malformed_accessibility_guest(root: NodeId, nodes: Vec<AccessibleNode>)
 fn verify_malformed_guest_detaches(expected: MalformedAccessibility) -> TestResult {
     let (guest, socket) = spawn_guest()?;
     let (waking, wakes) = app_wakes();
-    let observed = Arc::new(Mutex::new(None));
+    let observed = Arc::new(OnceLock::new());
     let observed_detach = Arc::clone(&observed);
     let mut app = App::new().facts(lavashell_test_fixtures::facts());
     let process =
@@ -471,12 +471,11 @@ fn verify_malformed_guest_detaches(expected: MalformedAccessibility) -> TestResu
                 waking.wake();
             }
             HostedProcessReport::Detached(reason) => {
-                if let Ok(mut guard) = observed_detach.lock() {
-                    *guard = match reason {
-                        GuestDetached::InvalidAccessibility(cause) => Some(*cause),
-                        _ => None,
-                    };
-                }
+                let cause = match reason {
+                    GuestDetached::InvalidAccessibility(cause) => Some(*cause),
+                    _ => None,
+                };
+                assert!(observed_detach.set(cause).is_ok());
                 waking.end();
             }
         })?;
@@ -503,7 +502,7 @@ fn verify_malformed_guest_detaches(expected: MalformedAccessibility) -> TestResu
             }),
     )?;
     assert!(!recorded.frames().is_empty());
-    let actual = observed.lock().ok().and_then(|guard| *guard);
+    let actual = observed.get().copied().flatten();
     assert_eq!(actual, Some(expected));
     finish_guest(guest)
 }

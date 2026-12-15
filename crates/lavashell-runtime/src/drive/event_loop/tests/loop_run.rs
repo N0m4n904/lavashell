@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::loop_stand_in::{Command, LoopScenario, LoopStandIn, Prepared};
+use super::loop_stand_in::{Command, LoopScenario, LoopStandIn};
 use crate::app::App;
 use crate::drive::event_loop::drive;
 use crate::run::{RunError, RuntimeSetup, run_on_event_loop};
@@ -7,17 +7,15 @@ use crate::test_event_loop::{SteppedEventLoop, WakeOrder};
 use crate::test_log::{TestLogError, install_recorder};
 use crate::test_renderer::TestBackend;
 use lavashell_actor::{
-    Closed, Sender, SteppedClock, TimedEventLoop, lock_ignoring_poison, mailbox,
+    Closed, DrainReceiver, Sender, SteppedClock, TimedEventLoop, drain_queue, mailbox,
 };
 use lavashell_core::frame::FrameTime;
 use lavashell_platform::{Capability, HostFacts, PlatformRequest};
 use lavashell_renderer::SystemFonts;
 use lavashell_store::Store;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeSet;
-use std::mem;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 use std::time::Duration;
 
@@ -47,8 +45,9 @@ impl Default for LoopPlatform {
 pub(super) struct LoopRun {
     pub(super) event_loop: Rc<SteppedEventLoop>,
     commands: Sender<Command>,
-    requests: Arc<Mutex<Vec<PlatformRequest>>>,
-    prepared: Prepared,
+    requests: DrainReceiver<PlatformRequest>,
+    prepared: DrainReceiver<(ThreadId, FrameTime)>,
+    recorded_prepared: RefCell<Vec<(ThreadId, FrameTime)>>,
     outcome: Rc<Cell<Option<Outcome>>>,
     turns_at_end: Rc<Cell<Option<usize>>>,
 }
@@ -95,16 +94,16 @@ impl LoopRun {
         let clock = SteppedClock::starting_at(uptime);
         let event_loop = Rc::new(SteppedEventLoop::new(clock.clone(), platform.order));
         let (commands, received) = mailbox();
-        let requests = Arc::default();
-        let prepared = Prepared::default();
+        let (requests_sender, requests) = drain_queue();
+        let (prepared_sender, prepared) = drain_queue();
         let scenario = LoopScenario {
             backend: platform.backend,
             offered: platform.offered,
             clock,
             host: platform.host,
             commands: received,
-            requests: Arc::clone(&requests),
-            prepared: Arc::clone(&prepared),
+            requests: requests_sender,
+            prepared: prepared_sender,
         };
         let outcome = Rc::new(Cell::new(None));
         let turns_at_end = Rc::new(Cell::new(None));
@@ -124,6 +123,7 @@ impl LoopRun {
             commands,
             requests,
             prepared,
+            recorded_prepared: RefCell::default(),
             outcome,
             turns_at_end,
         }
@@ -142,11 +142,15 @@ impl LoopRun {
     }
 
     pub(super) fn take_requests(&self) -> Vec<PlatformRequest> {
-        mem::take(&mut *lock_ignoring_poison(&self.requests))
+        let mut arrived = Vec::new();
+        self.requests.drain(&mut arrived);
+        arrived
     }
 
     pub(super) fn prepared(&self) -> Vec<(ThreadId, FrameTime)> {
-        lock_ignoring_poison(&self.prepared).clone()
+        let mut recorded = self.recorded_prepared.borrow_mut();
+        self.prepared.drain(&mut recorded);
+        recorded.clone()
     }
 
     pub(super) fn take_outcome(&self) -> Option<Outcome> {

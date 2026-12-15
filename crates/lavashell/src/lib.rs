@@ -25,7 +25,6 @@ pub use run_error::RunError;
 pub use selected::*;
 
 pub mod errors {
-    pub use lavashell_actor::LockPoisoned;
     pub use lavashell_error_chain::message_chain;
     pub use lavashell_error_chain::next_step::{NamesNextStep, NextStep};
 }

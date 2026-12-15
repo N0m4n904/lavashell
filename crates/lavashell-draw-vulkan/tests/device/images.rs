@@ -170,10 +170,10 @@ fn two_surfaces_of_one_device_draw_a_shared_image_like_the_reference_and_keep_it
             let space = OutputColorSpace::SrgbRgba8;
             let mut first = PairedTarget::new(device, queue, reader, scene.extent(), space)?;
             let mut second = PairedTarget::new(device, queue, reader, scene.extent(), space)?;
-            let uploading = first.draw(backend, queue, &plan);
-            let sharing = second.draw(backend, queue, &plan);
+            let uploading = first.draw(backend, queue, reader, &plan);
+            let sharing = second.draw(backend, queue, reader, &plan);
             first.retire(backend);
-            let remaining = second.draw(backend, queue, &plan);
+            let remaining = second.draw(backend, queue, reader, &plan);
             second.retire(backend);
             let (uploading, sharing, remaining) = (uploading?, sharing?, remaining?);
             assert!(

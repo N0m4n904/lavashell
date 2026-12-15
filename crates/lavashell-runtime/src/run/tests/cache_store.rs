@@ -5,28 +5,130 @@ use crate::test_error::{TestError, TestResult};
 use crate::test_host::{Scenario, StandIn, closed, host};
 use crate::test_renderer::TestBackend;
 use crate::window::Window;
-use lavashell_actor::{LockPoisoned, lock_unpoisoned};
+use lavashell_actor::{
+    Actor, Closed, Flow, JoinAttempt, JoinError, Merge, MergeEffect, Sender, SpawnError, Spawned,
+    mailbox, spawn_background,
+};
 use lavashell_platform::{CacheEntry, CacheStorage, CacheStore};
 use lavashell_store::Store;
 use lavashell_test_fixtures::issued_surface_id;
 use std::collections::{BTreeSet, HashMap};
-use std::sync::{Arc, Mutex, mpsc};
+use std::convert::Infallible;
+use std::sync::{Arc, mpsc};
+
+#[derive(Debug, thiserror::Error)]
+enum MemoryStoreError {
+    #[error("the memory cache store actor stopped")]
+    Closed,
+}
+
+enum CacheCommand {
+    Read {
+        entry: CacheEntry,
+        reply: mpsc::Sender<Option<Vec<u8>>>,
+    },
+    Write {
+        entry: CacheEntry,
+        bytes: Vec<u8>,
+        reply: mpsc::Sender<()>,
+    },
+}
+
+impl Merge for CacheCommand {
+    type Key = ();
+
+    fn effect(&self) -> MergeEffect<()> {
+        MergeEffect::Appends
+    }
+}
 
 #[derive(Default)]
+struct CacheActor {
+    entries: HashMap<CacheEntry, Vec<u8>>,
+}
+
+impl Actor for CacheActor {
+    type Input = CacheCommand;
+    type Error = Infallible;
+
+    fn handle(&mut self, command: CacheCommand) -> Result<Flow, Infallible> {
+        match command {
+            CacheCommand::Read { entry, reply } => {
+                drop(reply.send(self.entries.get(&entry).cloned()));
+            }
+            CacheCommand::Write {
+                entry,
+                bytes,
+                reply,
+            } => {
+                drop(self.entries.insert(entry, bytes));
+                match reply.send(()) {
+                    Ok(()) | Err(mpsc::SendError(())) => {}
+                }
+            }
+        }
+        Ok(Flow::Continue)
+    }
+}
+
 struct MemoryCacheStore {
-    entries: Mutex<HashMap<CacheEntry, Vec<u8>>>,
+    commands: Option<Sender<CacheCommand>>,
+    spawned: Spawned<CacheActor>,
+}
+
+impl MemoryCacheStore {
+    fn start() -> Result<Self, SpawnError<Infallible>> {
+        let (commands, inbox) = mailbox();
+        let spawned = spawn_background("test-memory-cache", inbox, || Ok(CacheActor::default()))?;
+        Ok(Self {
+            commands: Some(commands),
+            spawned,
+        })
+    }
+
+    fn send(&self, command: CacheCommand) -> Result<(), MemoryStoreError> {
+        self.commands
+            .as_ref()
+            .ok_or(MemoryStoreError::Closed)?
+            .deliver(command)
+            .map_err(|Closed| MemoryStoreError::Closed)
+    }
+}
+
+impl Drop for MemoryCacheStore {
+    fn drop(&mut self) {
+        drop(self.commands.take());
+        self.spawned.wait_until_joinable();
+        match self.spawned.try_join() {
+            JoinAttempt::Ended(Ok(()) | Err(JoinError::Panicked))
+            | JoinAttempt::Running
+            | JoinAttempt::AlreadyJoined => {}
+            JoinAttempt::Ended(Err(JoinError::Failed(never))) => match never {},
+        }
+    }
 }
 
 impl CacheStore for MemoryCacheStore {
-    type Error = LockPoisoned;
+    type Error = MemoryStoreError;
 
     fn read(&self, entry: CacheEntry) -> Result<Option<Vec<u8>>, Self::Error> {
-        Ok(lock_unpoisoned(&self.entries)?.get(&entry).cloned())
+        let (reply, received) = mpsc::channel();
+        self.send(CacheCommand::Read { entry, reply })?;
+        received
+            .recv()
+            .map_err(|mpsc::RecvError| MemoryStoreError::Closed)
     }
 
     fn write(&self, entry: CacheEntry, bytes: &[u8]) -> Result<(), Self::Error> {
-        drop(lock_unpoisoned(&self.entries)?.insert(entry, bytes.to_vec()));
-        Ok(())
+        let (reply, received) = mpsc::channel();
+        self.send(CacheCommand::Write {
+            entry,
+            bytes: bytes.to_vec(),
+            reply,
+        })?;
+        received
+            .recv()
+            .map_err(|mpsc::RecvError| MemoryStoreError::Closed)
     }
 }
 
@@ -55,7 +157,7 @@ fn run_noticing_cache_store(app: App) -> TestResult<Option<CacheStorage>> {
 
 #[test]
 fn an_app_cache_store_reaches_the_renderer_setup_and_reads_and_writes_entries() -> TestResult {
-    let store = Arc::new(MemoryCacheStore::default());
+    let store = Arc::new(MemoryCacheStore::start()?);
     let initial = CacheStorage::new(Arc::clone(&store));
     initial
         .slot(CacheEntry::PipelineCache)

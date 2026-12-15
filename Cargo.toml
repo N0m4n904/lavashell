@@ -116,6 +116,7 @@ todo = "deny"
 unimplemented = "deny"
 allow_attributes = "deny"
 disallowed_methods = "deny"
+disallowed_types = "deny"
 missing_errors_doc = "allow"
 missing_panics_doc = "allow"
 

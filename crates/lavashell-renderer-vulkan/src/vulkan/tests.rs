@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use crate::test_error::TestError;
+use lavashell_actor::ConsistentCell;
 use lavashell_vulkan::{
     Commands, DeviceFeatureRequests, ExportableImage, ExternalRelease, ImageDescription,
     PhysicalDevice, Presentation, Recording, ReleaseLender, RequestableFeature,
 };
-use std::sync::{Mutex, PoisonError};
 use std::time::Duration;
 
 const SURFACE: PixelSize = PixelSize {
@@ -30,21 +30,27 @@ pub(super) fn description(format: vk::Format) -> ImageDescription {
 }
 
 #[derive(Default)]
-pub(super) struct TestLease(Mutex<Vec<ExternalRelease>>);
+pub(super) struct TestLease {
+    releases: ConsistentCell<Vec<ExternalRelease>>,
+}
 
 impl ReleaseLender for TestLease {
     fn take_back(&self, release: ExternalRelease) {
-        (self.0.lock().unwrap_or_else(PoisonError::into_inner)).push(release);
+        self.releases.update(|releases| releases.push(release));
     }
 }
 
 impl TestLease {
     pub fn handed_back(&self) -> Option<ExternalRelease> {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).pop()
+        let mut release = None;
+        self.releases.update(|releases| release = releases.pop());
+        release
     }
 
     pub fn handed_back_count(&self) -> usize {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).len()
+        let mut count = 0;
+        self.releases.update(|releases| count = releases.len());
+        count
     }
 
     pub fn returned(&self, producer: &mut VulkanRenderer) -> Result<ExportableImage, TestError> {

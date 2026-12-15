@@ -109,7 +109,7 @@ fn frames_on_one_target(
         .map(|plan| {
             let _drawn_frame =
                 held.draw(|target| backend.execute_plan(&mut target.on(queue), plan))??;
-            held.working(queue)
+            held.working(reader, queue)
         })
         .collect();
     held.retire(backend);

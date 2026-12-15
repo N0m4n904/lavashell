@@ -2,6 +2,7 @@
 use super::*;
 use crate::test_error::TestError;
 use crate::{Error, ForeignImport, HeadlessPresentation};
+use lavashell_actor::{DrainReceiver, DrainSender, drain_queue};
 use lavashell_core::color::Gamut;
 use lavashell_core::output::{HdrMetadata, OutputProfile, Precision};
 use lavashell_core::prelude::{
@@ -24,8 +25,7 @@ use lavashell_test_fixtures::{issued_surface_id, tree_with_leaf};
 use lavashell_test_platform_stand_ins::NoControl;
 use lavashell_test_vulkan::HeadlessWindow;
 use std::convert::Infallible;
-use std::mem;
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 
 mod captured_frames;
 mod draw_failures;
@@ -66,21 +66,41 @@ enum Event {
     CommitState(SurfaceState),
 }
 
-#[derive(Clone, Default)]
-pub(super) struct RecordedEvents(Arc<Mutex<Vec<Event>>>);
+#[derive(Clone)]
+struct EventRecorder(DrainSender<Event>);
+
+impl EventRecorder {
+    fn push(&self, event: Event) {
+        drop(self.0.send(event));
+    }
+}
+
+pub(super) struct RecordedEvents {
+    sender: DrainSender<Event>,
+    receiver: DrainReceiver<Event>,
+}
+
+impl Default for RecordedEvents {
+    fn default() -> Self {
+        let (sender, receiver) = drain_queue();
+        Self { sender, receiver }
+    }
+}
 
 impl RecordedEvents {
-    fn push(&self, event: Event) {
-        (self.0.lock().unwrap_or_else(PoisonError::into_inner)).push(event);
+    fn recorder(&self) -> EventRecorder {
+        EventRecorder(self.sender.clone())
     }
 
     fn take(&self) -> Vec<Event> {
-        mem::take(&mut self.0.lock().unwrap_or_else(PoisonError::into_inner))
+        let mut drained = Vec::new();
+        self.receiver.drain(&mut drained);
+        drained
     }
 }
 
 pub(super) struct RecordingControl {
-    events: RecordedEvents,
+    events: EventRecorder,
 }
 
 impl SurfaceControl for RecordingControl {
@@ -113,7 +133,7 @@ impl SurfaceControl for RecordingControl {
 }
 
 struct FailingStreams {
-    events: RecordedEvents,
+    events: EventRecorder,
 }
 
 impl StreamBackend for FailingStreams {
@@ -186,7 +206,7 @@ fn attach(events: &RecordedEvents) -> Result<Attach<RecordingControl, VulkanWind
         output: OutputRequest::default(),
         hdr_metadata: None,
         control: RecordingControl {
-            events: events.clone(),
+            events: events.recorder(),
         },
     })
 }
@@ -378,7 +398,7 @@ fn a_surface_attaches_once_and_draws_no_more_once_retired() -> Result<(), TestEr
 fn streams_surround_the_present_and_fail_with_the_drawn_frame() -> Result<(), TestError> {
     let events = RecordedEvents::default();
     let streams = FailingStreams {
-        events: events.clone(),
+        events: events.recorder(),
     };
     let presentation = HeadlessPresentation::with_surfaces();
     let mut state = RendererState::with_streams(

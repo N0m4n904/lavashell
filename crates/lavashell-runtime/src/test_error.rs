@@ -117,6 +117,8 @@ pub(crate) enum TestError {
     UnexpectedReport(BuilderReport),
     #[error(transparent)]
     Cache(#[from] lavashell_platform::CacheError),
+    #[error("the memory cache store actor could not start")]
+    CacheStoreStart(#[from] SpawnError<std::convert::Infallible>),
     #[error("{0} is missing")]
     Missing(&'static str),
 }

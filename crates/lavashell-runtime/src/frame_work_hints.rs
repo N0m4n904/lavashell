@@ -162,9 +162,17 @@ impl FrameWorkHintTracker {
 mod tests {
     use super::*;
     use crate::test_error::TestError;
+    use lavashell_actor::{DrainReceiver, DrainSender, drain_queue};
     use lavashell_platform::{FrameWorkHintError, FrameWorkHintUnavailable};
     use std::io;
-    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    enum RecordedEvent {
+        Opened(Vec<FrameWorkThread>, Duration),
+        Target(usize, Duration),
+        Reported(usize, Duration),
+        Closed,
+    }
 
     #[derive(Default)]
     struct Recorded {
@@ -174,15 +182,37 @@ mod tests {
         closed: usize,
     }
 
+    impl Recorded {
+        fn collect(receiver: &DrainReceiver<RecordedEvent>) -> Self {
+            let mut events = Vec::new();
+            receiver.drain(&mut events);
+            let mut recorded = Self::default();
+            for event in events {
+                match event {
+                    RecordedEvent::Opened(threads, target) => {
+                        recorded.opened.push((threads, target));
+                    }
+                    RecordedEvent::Target(index, target) => recorded.targets.push((index, target)),
+                    RecordedEvent::Reported(index, actual) => {
+                        recorded.reported.push((index, actual));
+                    }
+                    RecordedEvent::Closed => recorded.closed += 1,
+                }
+            }
+            recorded
+        }
+    }
+
     struct StubHints {
-        recorded: Arc<Mutex<Recorded>>,
+        next_session: Arc<AtomicUsize>,
+        events: DrainSender<RecordedEvent>,
         unavailable: Option<FrameWorkHintUnavailable>,
         fail_report: bool,
     }
 
     struct StubSession {
         index: usize,
-        recorded: Arc<Mutex<Recorded>>,
+        events: DrainSender<RecordedEvent>,
         fail_report: bool,
     }
 
@@ -191,10 +221,10 @@ mod tests {
             &mut self,
             target_work_duration: Duration,
         ) -> Result<(), FrameWorkHintError> {
-            let Ok(mut recorded) = self.recorded.lock() else {
-                return Err(FrameWorkHintError::System(io::Error::other("poisoned")));
-            };
-            recorded.targets.push((self.index, target_work_duration));
+            drop(
+                self.events
+                    .send(RecordedEvent::Target(self.index, target_work_duration)),
+            );
             Ok(())
         }
 
@@ -207,19 +237,17 @@ mod tests {
                     io::ErrorKind::BrokenPipe,
                 )));
             }
-            let Ok(mut recorded) = self.recorded.lock() else {
-                return Err(FrameWorkHintError::System(io::Error::other("poisoned")));
-            };
-            recorded.reported.push((self.index, actual_work_duration));
+            drop(
+                self.events
+                    .send(RecordedEvent::Reported(self.index, actual_work_duration)),
+            );
             Ok(())
         }
     }
 
     impl Drop for StubSession {
         fn drop(&mut self) {
-            if let Ok(mut recorded) = self.recorded.lock() {
-                recorded.closed += 1;
-            }
+            drop(self.events.send(RecordedEvent::Closed));
         }
     }
 
@@ -236,16 +264,14 @@ mod tests {
             if let Some(reason) = self.unavailable {
                 return Ok(FrameWorkHintSessionOpen::Unavailable(reason));
             }
-            let Ok(mut recorded) = self.recorded.lock() else {
-                return Err(FrameWorkHintError::System(io::Error::other("poisoned")));
-            };
-            let index = recorded.opened.len();
-            recorded
-                .opened
-                .push((threads.to_vec(), target_work_duration));
+            let index = self.next_session.fetch_add(1, Ordering::Relaxed);
+            drop(self.events.send(RecordedEvent::Opened(
+                threads.to_vec(),
+                target_work_duration,
+            )));
             Ok(FrameWorkHintSessionOpen::Opened(Box::new(StubSession {
                 index,
-                recorded: Arc::clone(&self.recorded),
+                events: self.events.clone(),
                 fail_report: self.fail_report,
             })))
         }
@@ -258,9 +284,10 @@ mod tests {
     #[test]
     fn tracker_opens_deduplicated_session_updates_target_and_reports_work() -> Result<(), TestError>
     {
-        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let (events, received) = drain_queue();
         let hints = Arc::new(StubHints {
-            recorded: Arc::clone(&recorded),
+            next_session: Arc::new(AtomicUsize::new(0)),
+            events,
             unavailable: None,
             fail_report: false,
         });
@@ -280,9 +307,7 @@ mod tests {
         tracker.report_work(Duration::from_millis(3));
         drop(tracker);
 
-        let recorded = recorded
-            .lock()
-            .map_err(|_poisoned| TestError::Missing("recorded lock"))?;
+        let recorded = Recorded::collect(&received);
         assert_eq!(recorded.opened, vec![(vec![renderer, builder, view], hz60)]);
         assert_eq!(recorded.targets, vec![(0, hz120)]);
         assert_eq!(
@@ -295,9 +320,10 @@ mod tests {
 
     #[test]
     fn sessions_track_compose_and_render_stages_independently() -> Result<(), TestError> {
-        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let (events, received) = drain_queue();
         let hints = Arc::new(StubHints {
-            recorded: Arc::clone(&recorded),
+            next_session: Arc::new(AtomicUsize::new(0)),
+            events,
             unavailable: None,
             fail_report: false,
         });
@@ -315,9 +341,7 @@ mod tests {
         sessions.report_render_work(Duration::from_millis(4));
         drop(sessions);
 
-        let recorded = recorded
-            .lock()
-            .map_err(|_poisoned| TestError::Missing("recorded lock"))?;
+        let recorded = Recorded::collect(&received);
         assert_eq!(
             recorded.opened,
             vec![(vec![builder, view], hz90), (vec![renderer], hz90)]
@@ -337,9 +361,11 @@ mod tests {
 
     #[test]
     fn tracker_disables_cleanly_when_unavailable_or_broken() -> Result<(), TestError> {
-        let recorded = Arc::new(Mutex::new(Recorded::default()));
+        let (events, received) = drain_queue();
+        let next_session = Arc::new(AtomicUsize::new(0));
         let unavailable_hints = Arc::new(StubHints {
-            recorded: Arc::clone(&recorded),
+            next_session: Arc::clone(&next_session),
+            events: events.clone(),
             unavailable: Some(FrameWorkHintUnavailable::UnsupportedApi),
             fail_report: false,
         });
@@ -349,7 +375,8 @@ mod tests {
         tracker.report_work(Duration::from_millis(4));
 
         let failing_hints = Arc::new(StubHints {
-            recorded: Arc::clone(&recorded),
+            next_session,
+            events,
             unavailable: None,
             fail_report: true,
         });
@@ -360,9 +387,7 @@ mod tests {
         tracker.set_target(Duration::from_millis(8));
         tracker.report_work(Duration::from_millis(3));
 
-        let recorded = recorded
-            .lock()
-            .map_err(|_poisoned| TestError::Missing("recorded lock"))?;
+        let recorded = Recorded::collect(&received);
         assert_eq!(recorded.opened.len(), 1);
         assert_eq!(recorded.targets, [(0, Duration::ZERO); 0]);
         assert_eq!(recorded.reported, [(0, Duration::ZERO); 0]);

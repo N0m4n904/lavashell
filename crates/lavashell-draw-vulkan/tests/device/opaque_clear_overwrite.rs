@@ -75,7 +75,7 @@ fn draw_on_prefilled_target(
             let completed =
                 target.draw(|frame| backend.execute_plan(&mut frame.on(queue), plan))??;
             assert!(completed.metrics.pass_count > 0);
-            let pixels = target.pixels(queue)?;
+            let pixels = target.pixels(reader, queue)?;
             target.retire(backend);
             Ok(pixels)
         },

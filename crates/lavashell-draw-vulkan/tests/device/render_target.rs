@@ -1,7 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use super::device_target::{
-    HeldTarget, TARGET_USAGE, TargetReader, WORKING_OUTPUT, target_request, working_of,
-};
+use super::device_target::{HeldTarget, TARGET_USAGE, WORKING_OUTPUT, target_request, working_of};
 use super::{
     TestBackend, TestDevice, VulkanTestFailure, WORKING_STEP_PER_WRITE, max_scaled_working_error,
     rect, rounded, with_test_device,
@@ -13,7 +11,7 @@ use lavashell_draw::{
 };
 use lavashell_test_draw_reference::{HostTarget, ReferenceBackend, ReferencePrecision};
 use lavashell_test_vulkan_readback::{
-    ImageContents, ReadableImageRequest, ReadableTarget, TargetRest,
+    ImageContents, ReadableImageRequest, ReadableTarget, Reader, TargetRest,
 };
 use lavashell_vulkan::{Device, DeviceQueue, ImageState, QueueFamily};
 use std::sync::Arc;
@@ -24,6 +22,7 @@ pub(super) fn draw_into_held_target<Drawn>(
     draw: impl FnOnce(
         &mut TestBackend,
         &mut DeviceQueue,
+        &mut Reader,
         &mut HeldTarget,
     ) -> Result<Drawn, VulkanTestFailure>,
 ) -> Result<Drawn, VulkanTestFailure> {
@@ -36,7 +35,7 @@ pub(super) fn draw_into_held_target<Drawn>(
              ..
          }| {
             let mut target = HeldTarget::new(device, queue, reader, extent, WORKING_OUTPUT, held)?;
-            let drawn = draw(backend, queue, &mut target);
+            let drawn = draw(backend, queue, reader, &mut target);
             target.retire(backend);
             drawn
         },
@@ -101,14 +100,13 @@ fn vulkan_draws_two_frames_into_one_render_target() -> Result<(), VulkanTestFail
     let filled = held_frame(&mut session, held, extent)?;
     let first = card_frame(&mut session, &mut planner, extent, [2.0, 2.0, 9.5, 9.5])?;
     let second = card_frame(&mut session, &mut planner, extent, [6.0, 6.0, 14.5, 13.5])?;
-    let presented = draw_into_held_target(extent, [0.0; 4], |backend, queue, held| {
-        let _held_frame =
-            held.draw(|target| backend.execute_plan(&mut target.on(queue), &filled))??;
-        let _first_frame =
-            held.draw(|target| backend.execute_plan(&mut target.on(queue), &first))??;
-        let _second_frame =
-            held.draw(|target| backend.execute_plan(&mut target.on(queue), &second))??;
-        held.working(queue)
+    let presented = draw_into_held_target(extent, [0.0; 4], |backend, queue, reader, held| {
+        drop(held.draw(|target| backend.execute_plan(&mut target.on(queue), &filled))??);
+        queue.wait_until_idle()?;
+        drop(held.draw(|target| backend.execute_plan(&mut target.on(queue), &first))??);
+        queue.wait_until_idle()?;
+        drop(held.draw(|target| backend.execute_plan(&mut target.on(queue), &second))??);
+        held.working(reader, queue)
     })?;
     assert_like_reference(
         &presented,
@@ -136,19 +134,16 @@ fn vulkan_draws_into_a_render_target_that_rests_in_the_external_queue_family()
              ..
          }| {
             let request = target_request(extent, WORKING_OUTPUT.format, ImageContents::Discarded);
-            let mut target = reader.with_reader(|reader| {
-                reader.target(
-                    device,
-                    queue,
-                    &request,
-                    WORKING_OUTPUT.color_space,
-                    TargetRest::Held,
-                )
-            })?;
-            let _held_frame =
-                target.draw(|frame| backend.execute_plan(&mut frame.on(queue), &filled))??;
-            let _card_frame =
-                target.draw(|frame| backend.execute_plan(&mut frame.on(queue), &card))??;
+            let mut target = reader.target(
+                device,
+                queue,
+                &request,
+                WORKING_OUTPUT.color_space,
+                TargetRest::Held,
+            )?;
+            drop(target.draw(|frame| backend.execute_plan(&mut frame.on(queue), &filled))??);
+            queue.wait_until_idle()?;
+            drop(target.draw(|frame| backend.execute_plan(&mut frame.on(queue), &card))??);
             let working = working_of(reader, queue, &target, extent);
             backend.retire(target.key());
             working
@@ -192,10 +187,10 @@ fn vulkan_keeps_the_pixels_of_a_render_target_outside_the_damage_and_repaints_th
     let filled = held_frame(&mut session, held, extent)?;
     let partial = translucent_cards_and_a_far_backdrop(&mut session, extent, damage)?;
     let premultiplied = held.to_premultiplied().to_f32_array()?;
-    let drawn = draw_into_held_target(extent, premultiplied, |backend, queue, held| {
+    let drawn = draw_into_held_target(extent, premultiplied, |backend, queue, reader, held| {
         let _partial_frame =
             held.draw(|target| backend.execute_plan(&mut target.on(queue), &partial))??;
-        held.working(queue)
+        held.working(reader, queue)
     })?;
     assert_like_reference(&drawn, &reference_of(&[&filled, &partial], extent)?, 2);
     let untouched = drawn.pixel(0, 0);
@@ -240,7 +235,7 @@ const HOST_EXIT: ImageState =
 fn hosted_render_target(
     device: &Arc<Device>,
     queue: &mut DeviceQueue,
-    reader: &TargetReader,
+    reader: &mut Reader,
     extent: PixelExtent,
     hosted: [f32; 4],
 ) -> Result<ReadableTarget, VulkanTestFailure> {
@@ -253,15 +248,13 @@ fn hosted_render_target(
         )
     };
     let color_space = WORKING_OUTPUT.color_space;
-    let mut target = reader.with_reader(|reader| {
-        reader.target(
-            device,
-            queue,
-            &decodable,
-            color_space,
-            TargetRest::Hosted(HOST_EXIT),
-        )
-    })?;
+    let mut target = reader.target(
+        device,
+        queue,
+        &decodable,
+        color_space,
+        TargetRest::Hosted(HOST_EXIT),
+    )?;
     assert!(target.draw(|frame| frame.starts_from_its_pixels())?);
     Ok(target)
 }

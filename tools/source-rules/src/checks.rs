@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::calloop_errors::find_stored_calloop_errors;
+use crate::clippy_config::clippy_config_report;
 use crate::comments::comment_report;
 use crate::copy_catalogs::copy_report;
 use crate::crate_manifests::crate_report;
@@ -42,6 +43,7 @@ enum_with_values! {
         Comment,
         Document,
         Crate,
+        ClippyConfig,
         DocTest,
         Copy,
         TestHook,
@@ -78,6 +80,7 @@ impl RuleSet {
             Self::Comment => comment_report(files),
             Self::Document => Ok(document_report(files, root)),
             Self::Crate => crate_report(root, nested_directories),
+            Self::ClippyConfig => clippy_config_report(files, root),
             Self::DocTest => Ok(doc_test_report(workspaces)),
             Self::Copy => copy_report(files, root),
             Self::TestHook => test_hook_report(workspaces, sources),
@@ -94,6 +97,7 @@ impl fmt::Display for RuleSet {
             Self::Comment => "comment rules",
             Self::Document => "document rules",
             Self::Crate => "crate rules",
+            Self::ClippyConfig => "clippy configuration rules",
             Self::DocTest => "doc test rules",
             Self::Copy => "copy rules",
             Self::TestHook => "test hook rules",

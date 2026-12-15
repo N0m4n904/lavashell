@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use lavashell_actor::{
-    Clock, EventLoop, Flow, SteppedClock, TimedEventLoop, TimedFlow, Timeout, lock_ignoring_poison,
+    Clock, DrainReceiver, DrainSender, EventLoop, Flow, SteppedClock, TimedEventLoop, TimedFlow,
+    Timeout, drain_queue,
 };
 use lavashell_enum_values::enum_with_values;
 use std::cell::RefCell;
 use std::collections::{BTreeSet, VecDeque};
 use std::iter;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 enum Turns {
@@ -28,19 +29,30 @@ pub(crate) struct SteppedEventLoop {
     clock: SteppedClock,
     order: WakeOrder,
     slots: RefCell<Vec<Option<Turns>>>,
-    woken: Arc<Mutex<VecDeque<usize>>>,
+    woken_sender: DrainSender<usize>,
+    woken_receiver: DrainReceiver<usize>,
+    woken: RefCell<VecDeque<usize>>,
     alarms: RefCell<BTreeSet<(Duration, usize)>>,
 }
 
 impl SteppedEventLoop {
     pub(crate) fn new(clock: SteppedClock, order: WakeOrder) -> Self {
+        let (woken_sender, woken_receiver) = drain_queue();
         Self {
             clock,
             order,
             slots: RefCell::default(),
-            woken: Arc::default(),
+            woken_sender,
+            woken_receiver,
+            woken: RefCell::default(),
             alarms: RefCell::default(),
         }
+    }
+
+    fn drain_woken(&self) {
+        let mut arrived = Vec::new();
+        self.woken_receiver.drain(&mut arrived);
+        self.woken.borrow_mut().extend(arrived);
     }
 
     pub(crate) fn run_until_idle(&self) {
@@ -60,7 +72,8 @@ impl SteppedEventLoop {
     }
 
     pub(crate) fn woken_turns(&self) -> usize {
-        lock_ignoring_poison(&self.woken).len()
+        self.drain_woken();
+        self.woken.borrow().len()
     }
 
     pub(crate) fn turns_left(&self) -> usize {
@@ -71,17 +84,18 @@ impl SteppedEventLoop {
         let mut slots = self.slots.borrow_mut();
         let position = slots.len();
         slots.push(Some(turns));
-        let woken = Arc::clone(&self.woken);
-        Arc::new(move || lock_ignoring_poison(&woken).push_back(position))
+        let woken = self.woken_sender.clone();
+        Arc::new(move || assert!(woken.send(position).is_ok()))
     }
 
     fn wake(&self, position: usize) {
-        lock_ignoring_poison(&self.woken).push_back(position);
+        assert!(self.woken_sender.send(position).is_ok());
     }
 
     pub(crate) fn take_woken_turn(&self) -> Option<()> {
         let mut woken = || {
-            let mut woken = lock_ignoring_poison(&self.woken);
+            self.drain_woken();
+            let mut woken = self.woken.borrow_mut();
             match self.order {
                 WakeOrder::FirstWokenFirst => woken.pop_front(),
                 WakeOrder::LastWokenFirst => woken.pop_back(),

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 #[cfg(unix)]
-use crate::wait_ignoring_poison;
+use crate::lock::wait_ignoring_poison;
 use crate::{JoinError, lock_ignoring_poison};
 use std::mem;
 #[cfg(unix)]

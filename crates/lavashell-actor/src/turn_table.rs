@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use crate::{Flow, lock_ignoring_poison, wait_ignoring_poison};
+use crate::lock::wait_ignoring_poison;
+use crate::{Flow, lock_ignoring_poison};
 use std::cell::RefCell;
 use std::collections::VecDeque;
 use std::iter;

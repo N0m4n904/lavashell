@@ -93,7 +93,7 @@ fn pipeline_cache_of(cache: &CacheStorage) -> CacheSlot {
 #[test]
 fn a_frame_that_builds_pipelines_writes_the_cache_entry_while_the_renderer_runs()
 -> Result<(), TestError> {
-    let store = MemoryCacheStore::shared();
+    let store = MemoryCacheStore::shared()?;
     let cache = store.storage();
     let slot = pipeline_cache_of(&cache);
     let (renderer_setup, mut writer) = setup_with(&cache)?;
@@ -117,7 +117,7 @@ fn a_frame_that_builds_pipelines_writes_the_cache_entry_while_the_renderer_runs(
 
 #[test]
 fn a_renderer_that_builds_no_pipeline_writes_no_cache_entry() -> Result<(), TestError> {
-    let store = MemoryCacheStore::shared();
+    let store = MemoryCacheStore::shared()?;
     let cache = store.storage();
     let slot = pipeline_cache_of(&cache);
     let (renderer_setup, mut writer) = setup_with(&cache)?;
@@ -141,7 +141,7 @@ fn a_renderer_without_a_cache_store_opens_no_pipeline_cache_writer() -> Result<(
 #[test]
 fn a_renderer_started_over_the_cache_entry_of_an_earlier_renderer_keeps_a_cache_of_its_device()
 -> Result<(), TestError> {
-    let store = MemoryCacheStore::shared();
+    let store = MemoryCacheStore::shared()?;
     let cache = store.storage();
     let slot = pipeline_cache_of(&cache);
     let (first_setup, mut first_writer) = setup_with(&cache)?;
@@ -189,7 +189,7 @@ fn assert_started_over(
 
 #[test]
 fn a_renderer_starts_over_a_pipeline_cache_entry_that_holds_no_cache() -> Result<(), TestError> {
-    let store = MemoryCacheStore::shared();
+    let store = MemoryCacheStore::shared()?;
     let cache = store.storage();
     let slot = pipeline_cache_of(&cache);
     slot.replace(b"no pipeline cache")?;
@@ -198,7 +198,7 @@ fn a_renderer_starts_over_a_pipeline_cache_entry_that_holds_no_cache() -> Result
 
 #[test]
 fn a_renderer_starts_over_a_corrupted_pipeline_cache_entry() -> Result<(), TestError> {
-    let store = MemoryCacheStore::shared();
+    let store = MemoryCacheStore::shared()?;
     let cache = store.storage();
     let slot = pipeline_cache_of(&cache);
     store.set_raw(CacheEntry::PipelineCache, b"no pipeline cache".to_vec())?;
@@ -209,7 +209,7 @@ fn a_renderer_starts_over_a_corrupted_pipeline_cache_entry() -> Result<(), TestE
 #[test]
 fn after_a_failed_cache_write_only_a_frame_that_builds_a_pipeline_writes_the_cache_entry()
 -> Result<(), TestError> {
-    let baseline_store = MemoryCacheStore::shared();
+    let baseline_store = MemoryCacheStore::shared()?;
     let baseline_cache = baseline_store.storage();
     let baseline_slot = pipeline_cache_of(&baseline_cache);
     let (baseline_setup, mut baseline_cache_writer) = setup_with(&baseline_cache)?;
@@ -223,7 +223,7 @@ fn after_a_failed_cache_write_only_a_frame_that_builds_a_pipeline_writes_the_cac
     let (first_scene_written, baseline_writes) = written_cache(&baseline_store, &baseline_slot)?;
     assert_eq!(baseline_writes, 1);
 
-    let same_frame_store = MemoryCacheStore::shared();
+    let same_frame_store = MemoryCacheStore::shared()?;
     same_frame_store.fail_next_writes(CacheEntry::PipelineCache, 2)?;
     let same_frame_cache = same_frame_store.storage();
     let same_frame_slot = pipeline_cache_of(&same_frame_cache);
@@ -246,7 +246,7 @@ fn after_a_failed_cache_write_only_a_frame_that_builds_a_pipeline_writes_the_cac
     );
     assert_eq!(same_frame_slot.read()?, None);
 
-    let store = MemoryCacheStore::shared();
+    let store = MemoryCacheStore::shared()?;
     store.fail_next_writes(CacheEntry::PipelineCache, 1)?;
     let cache = store.storage();
     let slot = pipeline_cache_of(&cache);
@@ -272,7 +272,7 @@ fn after_a_failed_cache_write_only_a_frame_that_builds_a_pipeline_writes_the_cac
 
 #[test]
 fn a_renderer_that_failed_to_write_the_cache_writes_it_when_it_stops() -> Result<(), TestError> {
-    let store = MemoryCacheStore::shared();
+    let store = MemoryCacheStore::shared()?;
     store.fail_next_writes(CacheEntry::PipelineCache, 1)?;
     let cache = store.storage();
     let slot = pipeline_cache_of(&cache);

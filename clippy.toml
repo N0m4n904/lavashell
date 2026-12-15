@@ -18,3 +18,13 @@ disallowed-methods = [
     { path = "std::os::unix::net::UnixStream::set_write_timeout", reason = "block on the event that ends the write", allow-invalid = true },
     { path = "std::mem::transmute", reason = "convert with a checked mapping that rejects unknown values" },
 ]
+disallowed-types = [
+    { path = "std::sync::Mutex", reason = "communicate through lavashell-actor mailboxes, queues or cells instead of locking" },
+    { path = "std::sync::RwLock", reason = "communicate through lavashell-actor mailboxes, queues or cells instead of locking" },
+    { path = "std::sync::Condvar", reason = "wait on a lavashell-actor mailbox or actor handle instead of a condition variable" },
+    { path = "parking_lot::Mutex", reason = "communicate through lavashell-actor mailboxes, queues or cells instead of locking", allow-invalid = true },
+    { path = "parking_lot::RwLock", reason = "communicate through lavashell-actor mailboxes, queues or cells instead of locking", allow-invalid = true },
+    { path = "parking_lot::Condvar", reason = "wait on a lavashell-actor mailbox or actor handle instead of a condition variable", allow-invalid = true },
+    { path = "parking_lot::FairMutex", reason = "communicate through lavashell-actor mailboxes, queues or cells instead of locking", allow-invalid = true },
+    { path = "parking_lot::ReentrantMutex", reason = "communicate through lavashell-actor mailboxes, queues or cells instead of locking", allow-invalid = true },
+]

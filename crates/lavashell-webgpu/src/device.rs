@@ -5,10 +5,10 @@ use crate::{
     CanvasFormat, CommandBuffer, DeviceFeature, DeviceFeatures, DeviceLimits, DeviceLost,
     UncapturedError,
 };
-use lavashell_actor::{Latest, lock_ignoring_poison};
+use lavashell_actor::Latest;
 use lavashell_enum_values::FlagSet;
 use send_wrapper::SendWrapper;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use wasm_bindgen::JsCast;
 use web_sys::{GpuCommandBuffer, GpuDevice, GpuQueue};
 
@@ -19,7 +19,7 @@ pub struct WebGpuDevice {
     features: DeviceFeatures,
     preferred_canvas_format: CanvasFormat,
     loss: Arc<Latest<DeviceLost>>,
-    uncaptured_error_handler: Mutex<Option<SendWrapper<UncapturedErrorHandler>>>,
+    uncaptured_error_handler: Latest<SendWrapper<UncapturedErrorHandler>>,
 }
 
 #[derive(Clone, Copy)]
@@ -40,7 +40,7 @@ impl WebGpuDevice {
             features: capabilities.features,
             preferred_canvas_format: capabilities.preferred_canvas_format,
             loss,
-            uncaptured_error_handler: Mutex::new(None),
+            uncaptured_error_handler: Latest::new(),
         }
     }
 
@@ -73,7 +73,8 @@ impl WebGpuDevice {
         let handler = uncaptured_error_handler(report);
         self.device
             .set_onuncapturederror(Some(handler.as_ref().unchecked_ref()));
-        *lock_ignoring_poison(&self.uncaptured_error_handler) = Some(SendWrapper::new(handler));
+        self.uncaptured_error_handler
+            .publish(SendWrapper::new(handler));
     }
 
     pub fn submit(&self, commands: impl IntoIterator<Item = CommandBuffer>) {

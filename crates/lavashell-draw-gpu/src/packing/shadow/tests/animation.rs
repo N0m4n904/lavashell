@@ -18,11 +18,14 @@ use lavashell_draw::{
 use lavashell_draw_shaders::{DualSource, MenuGroup, Partition, ShaderGroup};
 use lavashell_error_chain::erased_failure::ErasedFailure;
 use lavashell_test_draw_gpu::StandInSampling;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const GLYPH_COUNT: u8 = 8;
 
 struct CountingGlyphMasks {
     face: GlyphFaceId,
-    rasterized: Arc<Mutex<Vec<GlyphMaskKey>>>,
+    rasterized: Arc<AtomicUsize>,
 }
 
 impl GlyphMasks for CountingGlyphMasks {
@@ -37,10 +40,7 @@ impl GlyphMasks for CountingGlyphMasks {
         if key.face != self.face {
             return Err(ErasedFailure::of(DrawError::GeometryOverflow));
         }
-        let Ok(mut recorded) = self.rasterized.lock() else {
-            return Err(ErasedFailure::of(DrawError::GeometryOverflow));
-        };
-        recorded.push(*key);
+        assert!(self.rasterized.fetch_add(1, Ordering::Relaxed) < usize::from(GLYPH_COUNT));
         let extent = PixelExtent::new(16, 16).map_err(ErasedFailure::of)?;
         GlyphMask::new(
             0,
@@ -53,14 +53,8 @@ impl GlyphMasks for CountingGlyphMasks {
     }
 }
 
-fn rasterized_count(rasterized: &Arc<Mutex<Vec<GlyphMaskKey>>>) -> Result<usize, DrawError> {
-    rasterized
-        .lock()
-        .map(|keys| keys.len())
-        .map_err(|poisoned| {
-            assert!(poisoned.into_inner().is_empty());
-            DrawError::GeometryOverflow
-        })
+fn rasterized_count(rasterized: &AtomicUsize) -> usize {
+    rasterized.load(Ordering::Relaxed)
 }
 
 fn groups_in(frame: &FrameData<StandInSampling>) -> Vec<ShaderGroup> {
@@ -83,16 +77,16 @@ fn groups_in(frame: &FrameData<StandInSampling>) -> Vec<ShaderGroup> {
         .collect()
 }
 
-fn text_run(rasterized: Arc<Mutex<Vec<GlyphMaskKey>>>) -> Result<Arc<GlyphRun>, DrawError> {
+fn text_run(rasterized: Arc<AtomicUsize>) -> Result<Arc<GlyphRun>, DrawError> {
     let face = GlyphFaceId::next().ok_or(DrawError::GeometryOverflow)?;
     let size = PositiveScalar::new(16.0)?;
-    let glyphs = (0..8_u32)
+    let glyphs = (0..GLYPH_COUNT)
         .map(|index| {
             let x = 20.0 + f64::from(index) * 18.0;
             Ok(PositionedGlyph {
                 glyph: RunGlyph {
                     face,
-                    glyph: index + 1,
+                    glyph: u32::from(index) + 1,
                     size,
                 },
                 origin: VectorPoint::new(x, 20.0)?,
@@ -217,7 +211,7 @@ impl SurfaceState {
 #[test]
 fn animated_hover_shadow_schedules_gpu_mask_without_cpu_uploads_and_reuses_once_settled()
 -> Result<(), GpuDrawError> {
-    let glyph_rasterizations = Arc::new(Mutex::new(Vec::new()));
+    let glyph_rasterizations = Arc::new(AtomicUsize::new(0));
     let glyphs = text_run(Arc::clone(&glyph_rasterizations))?;
     let text_paint = Paint::solid(WorkingColor::from_srgb_u8(230, 230, 230, 255));
     let extent = PixelExtent::new(512, 512)?;
@@ -231,7 +225,10 @@ fn animated_hover_shadow_schedules_gpu_mask_without_cpu_uploads_and_reuses_once_
     });
     let text_only = planner.plan(draft.finish_borrowed())?;
     pack_srgb_frame(&mut packer, &text_only)?;
-    assert_eq!(rasterized_count(&glyph_rasterizations)?, 8);
+    assert_eq!(
+        rasterized_count(&glyph_rasterizations),
+        usize::from(GLYPH_COUNT)
+    );
     assert_eq!(packer.atlas.page_count(AtlasFormat::R8), 1);
 
     for step in 0..30_u32 {
@@ -250,7 +247,10 @@ fn animated_hover_shadow_schedules_gpu_mask_without_cpu_uploads_and_reuses_once_
             AtlasFormat::R8
         );
         assert!(packer.atlas.page_count(AtlasFormat::R8) <= 2);
-        assert_eq!(rasterized_count(&glyph_rasterizations)?, 8);
+        assert_eq!(
+            rasterized_count(&glyph_rasterizations),
+            usize::from(GLYPH_COUNT)
+        );
         let groups = groups_in(&packer.frame);
         assert!(groups.contains(&MenuGroup::Rects.group()));
         assert!(groups.contains(&MenuGroup::AxisRounded.group()));
@@ -285,7 +285,10 @@ fn animated_hover_shadow_schedules_gpu_mask_without_cpu_uploads_and_reuses_once_
     pack_srgb_frame(&mut packer, &settled_plan)?;
     assert_eq!(packer.frame.mask_uploads.len(), 0);
     assert_eq!(packer.frame.shadow_mask_renders.len(), 0);
-    assert_eq!(rasterized_count(&glyph_rasterizations)?, 8);
+    assert_eq!(
+        rasterized_count(&glyph_rasterizations),
+        usize::from(GLYPH_COUNT)
+    );
     assert_eq!(groups_in(&packer.frame), settled_groups);
     Ok(())
 }

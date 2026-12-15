@@ -7,7 +7,8 @@ use lavashell_test_vulkan_readback::{
     ImageContents, ReadableImageRequest, ReadableTarget, Reader, TargetRest,
 };
 use lavashell_vulkan::{ColorFormat, Device, DeviceQueue, RenderTarget};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::num::NonZeroUsize;
+use std::sync::Arc;
 
 #[derive(Clone, Copy, Debug)]
 pub(super) struct TargetOutput {
@@ -32,20 +33,6 @@ pub(super) const TARGET_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_r
 );
 
 const RESTING: TargetRest = TargetRest::Kept(vk::ImageLayout::COLOR_ATTACHMENT_OPTIMAL);
-
-#[derive(Clone)]
-pub(super) struct TargetReader(Arc<Mutex<Reader>>);
-
-impl TargetReader {
-    pub(super) fn new(device: &Arc<Device>) -> Result<Self, VulkanTestFailure> {
-        Ok(Self(Arc::new(Mutex::new(Reader::new(device)?))))
-    }
-
-    pub(super) fn with_reader<Read>(&self, read: impl FnOnce(&mut Reader) -> Read) -> Read {
-        let mut reader = self.0.lock().unwrap_or_else(PoisonError::into_inner);
-        read(&mut reader)
-    }
-}
 
 pub(super) const fn target_output_of(space: OutputColorSpace) -> TargetOutput {
     let (format, color_space) = match space {
@@ -97,7 +84,6 @@ pub(super) fn target_request(
 
 pub(super) struct HeldTarget {
     target: ReadableTarget,
-    reader: TargetReader,
     output: TargetOutput,
     extent: PixelExtent,
 }
@@ -106,21 +92,23 @@ impl HeldTarget {
     pub(super) fn new(
         device: &Arc<Device>,
         queue: &mut DeviceQueue,
-        reader: &TargetReader,
+        reader: &mut Reader,
         extent: PixelExtent,
         output: TargetOutput,
         held: [f32; 4],
     ) -> Result<Self, VulkanTestFailure> {
         let request = target_request(extent, output.format, ImageContents::Cleared(held));
-        let target = reader.with_reader(|reader| {
-            reader.target(device, queue, &request, output.color_space, RESTING)
-        })?;
+        let target = reader.target(device, queue, &request, output.color_space, RESTING)?;
         Ok(Self {
             target,
-            reader: reader.clone(),
             output,
             extent,
         })
+    }
+
+    pub(super) fn with_image_count(mut self, count: NonZeroUsize) -> Self {
+        self.target = self.target.with_image_count(count);
+        self
     }
 
     pub(super) fn draw<T>(
@@ -130,18 +118,21 @@ impl HeldTarget {
         Ok(self.target.draw(frame)?)
     }
 
-    pub(super) fn pixels(&self, queue: &mut DeviceQueue) -> Result<PixelBuffer, VulkanTestFailure> {
-        let bytes = self
-            .reader
-            .with_reader(|reader| reader.read(&self.target, queue))?;
+    pub(super) fn pixels(
+        &self,
+        reader: &mut Reader,
+        queue: &mut DeviceQueue,
+    ) -> Result<PixelBuffer, VulkanTestFailure> {
+        let bytes = reader.read(&self.target, queue)?;
         pixels_of(self.output.format, self.extent, &bytes)
     }
 
     pub(super) fn working(
         &self,
+        reader: &mut Reader,
         queue: &mut DeviceQueue,
     ) -> Result<WorkingImage, VulkanTestFailure> {
-        working_image_of(&self.pixels(queue)?)
+        working_image_of(&self.pixels(reader, queue)?)
     }
 
     pub(super) fn retire(self, backend: &mut TestBackend) {
@@ -205,12 +196,12 @@ pub(super) fn working_image_of(pixels: &PixelBuffer) -> Result<WorkingImage, Vul
 }
 
 pub(super) fn working_of(
-    reader: &TargetReader,
+    reader: &mut Reader,
     queue: &mut DeviceQueue,
     target: &ReadableTarget,
     extent: PixelExtent,
 ) -> Result<WorkingImage, VulkanTestFailure> {
-    let bytes = reader.with_reader(|reader| reader.read(target, queue))?;
+    let bytes = reader.read(target, queue)?;
     working_image_of(&pixels_of(target.format(), extent, &bytes)?)
 }
 
@@ -229,7 +220,7 @@ impl PairedTarget {
     pub(super) fn new(
         device: &Arc<Device>,
         queue: &mut DeviceQueue,
-        reader: &TargetReader,
+        reader: &mut Reader,
         extent: PixelExtent,
         space: OutputColorSpace,
     ) -> Result<Self, VulkanTestFailure> {
@@ -239,7 +230,7 @@ impl PairedTarget {
     pub(super) fn with_output(
         device: &Arc<Device>,
         queue: &mut DeviceQueue,
-        reader: &TargetReader,
+        reader: &mut Reader,
         extent: PixelExtent,
         output: TargetOutput,
     ) -> Result<Self, VulkanTestFailure> {
@@ -257,6 +248,7 @@ impl PairedTarget {
         &mut self,
         backend: &mut TestBackend,
         queue: &mut DeviceQueue,
+        reader: &mut Reader,
         plan: &ExecutionPlan,
     ) -> Result<DrawnFrame, VulkanTestFailure> {
         let completed = self
@@ -267,8 +259,8 @@ impl PairedTarget {
             .draw(|target| backend.execute_plan(&mut target.on(queue), plan))??;
         Ok(DrawnFrame {
             completed,
-            output: self.output.pixels(queue)?,
-            working: self.working.working(queue)?,
+            output: self.output.pixels(reader, queue)?,
+            working: self.working.working(reader, queue)?,
         })
     }
 

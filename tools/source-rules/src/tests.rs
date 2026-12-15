@@ -8,6 +8,7 @@ use crate::repository_files::{RepositoryFile, read_repository_files};
 use std::path::{Path, PathBuf, StripPrefixError};
 
 mod calloop_errors;
+mod clippy_config;
 mod copy_catalogs;
 mod crate_manifests;
 mod device_words;

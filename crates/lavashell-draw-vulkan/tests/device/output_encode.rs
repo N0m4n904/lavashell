@@ -97,7 +97,7 @@ fn draw_on_render_target(
          }| {
             let mut target =
                 PairedTarget::with_output(device, queue, reader, plan.extent(), output)?;
-            let drawn = target.draw(backend, queue, plan);
+            let drawn = target.draw(backend, queue, reader, plan);
             target.retire(backend);
             drawn
         },
@@ -210,7 +210,7 @@ fn vulkan_encodes_nothing_outside_the_damage_of_a_kept_render_target()
                 HeldTarget::new(device, queue, reader, extent, WORKING_OUTPUT, [f32::NAN; 4])?;
             let drawn = (held.draw(|target| backend.execute_plan(&mut target.on(queue), &plan))?)
                 .map_err(VulkanTestFailure::from)
-                .and_then(|_damaged_frame| held.pixels(queue));
+                .and_then(|_damaged_frame| held.pixels(reader, queue));
             held.retire(backend);
             drawn
         },

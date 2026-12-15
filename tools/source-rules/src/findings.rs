@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::calloop_errors::StoredCalloopError;
+use crate::clippy_config::ClippyConfigRule;
 use crate::crate_manifests::CrateRule;
 use crate::device_words::DeviceWord;
 use crate::test_hooks::TestHook;
@@ -26,6 +27,7 @@ pub enum Rule {
     UnknownFileKind,
     PythonOutsidePlace { directory: &'static str },
     Crate(CrateRule),
+    ClippyConfig(ClippyConfigRule),
     NoCopyCatalogs,
     CopyColumns,
     DuplicateCopyKey { key: String },
@@ -96,6 +98,7 @@ impl fmt::Display for Rule {
                 "the source rules allow Python files only directly in {directory}. Move the file there or rewrite it in Rust",
             ),
             Self::Crate(rule) => fmt::Display::fmt(rule, formatter),
+            Self::ClippyConfig(rule) => fmt::Display::fmt(rule, formatter),
             Self::NoCopyCatalogs => formatter.write_str(
                 "the copy rules found no catalog at examples/<example>/copy/<area>.en.tsv",
             ),
@@ -130,6 +133,12 @@ impl From<TestHook> for Rule {
 impl From<CrateRule> for Rule {
     fn from(rule: CrateRule) -> Self {
         Self::Crate(rule)
+    }
+}
+
+impl From<ClippyConfigRule> for Rule {
+    fn from(rule: ClippyConfigRule) -> Self {
+        Self::ClippyConfig(rule)
     }
 }
 

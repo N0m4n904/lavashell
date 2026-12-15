@@ -4,6 +4,7 @@
 mod attributes;
 mod calloop_errors;
 mod checks;
+mod clippy_config;
 mod comments;
 mod copy_catalogs;
 mod crate_manifests;

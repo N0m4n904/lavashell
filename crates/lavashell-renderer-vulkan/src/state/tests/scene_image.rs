@@ -264,6 +264,7 @@ enum ScriptedMode {
 
 const NO_ERROR_LOGS: [&str; 0] = [];
 
+#[derive(Clone, Copy)]
 struct EmbeddedSceneControl {
     mode: ScriptedMode,
     deadline: Duration,
@@ -272,34 +273,30 @@ struct EmbeddedSceneControl {
 }
 
 #[derive(Clone)]
-struct SceneControlHandle(Arc<Mutex<EmbeddedSceneControl>>);
+struct SceneControlHandle(Arc<lavashell_actor::ConsistentCell<EmbeddedSceneControl>>);
 
 impl SceneControlHandle {
     fn new(mode: ScriptedMode) -> Self {
-        Self(Arc::new(Mutex::new(EmbeddedSceneControl {
-            mode,
-            deadline: Duration::ZERO,
-            generation: 0,
-            produce_calls: 0,
-        })))
+        Self(Arc::new(lavashell_actor::ConsistentCell::new(
+            EmbeddedSceneControl {
+                mode,
+                deadline: Duration::ZERO,
+                generation: 0,
+                produce_calls: 0,
+            },
+        )))
     }
 
     fn set_mode(&self, mode: ScriptedMode) {
-        self.0.lock().unwrap_or_else(PoisonError::into_inner).mode = mode;
+        self.0.update(|control| control.mode = mode);
     }
 
     fn set_deadline(&self, deadline: Duration) {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .deadline = deadline;
+        self.0.update(|control| control.deadline = deadline);
     }
 
     fn produce_calls(&self) -> usize {
-        self.0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .produce_calls
+        self.0.read().produce_calls
     }
 }
 
@@ -309,11 +306,7 @@ struct ScriptedEmbeddedScene {
 
 impl SceneSource for ScriptedEmbeddedScene {
     fn next_deadline(&self) -> Duration {
-        self.control
-            .0
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner)
-            .deadline
+        self.control.0.read().deadline
     }
 
     fn produce(
@@ -322,22 +315,15 @@ impl SceneSource for ScriptedEmbeddedScene {
         now: Duration,
         _scaled_viewport: ScaledViewport,
     ) -> Result<Option<PendingScene>, Error> {
-        let (mode, generation) = {
-            let mut control = self
-                .control
-                .0
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner);
+        let mut produced = (ScriptedMode::ProduceRed, 0);
+        self.control.0.update(|control| {
             control.produce_calls += 1;
-            let mode = control.mode;
-            let generation = if mode == ScriptedMode::ProduceRed {
+            if control.mode == ScriptedMode::ProduceRed {
                 control.generation += 1;
-                control.generation
-            } else {
-                control.generation
-            };
-            (mode, generation)
-        };
+            }
+            produced = (control.mode, control.generation);
+        });
+        let (mode, generation) = produced;
         match mode {
             ScriptedMode::ProduceRed => gpu
                 .import_scene(red_scene(1.0, SURFACE_BUFFER)?, generation, now)

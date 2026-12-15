@@ -1,18 +1,28 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::state::{CanvasDrawing, select_canvas_drawing};
 use crate::{StateError, WebGpuRendererState};
-use lavashell_actor::lock_ignoring_poison;
+use lavashell_actor::{Closed, Merge, MergeEffect, Receiver, mailbox};
 use lavashell_platform::{Backend, RendererBackend, RendererSetup, RendererStart};
 use lavashell_store::Store;
 use lavashell_web::{WebCanvas, WebControl};
 use lavashell_webgpu::WebGpuDevice;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
+
+struct InitialDrawing(Box<CanvasDrawing>);
+
+impl Merge for InitialDrawing {
+    type Key = ();
+
+    fn effect(&self) -> MergeEffect<()> {
+        MergeEffect::Appends
+    }
+}
 
 pub struct WebGpuBackend {
     device: Arc<WebGpuDevice>,
     registered: Arc<Store>,
     offered: Arc<Store>,
-    initial_drawing: Mutex<Option<Box<CanvasDrawing>>>,
+    initial_drawing: Receiver<InitialDrawing>,
 }
 
 impl WebGpuBackend {
@@ -23,11 +33,14 @@ impl WebGpuBackend {
         offered: Arc<Store>,
         drawing: Box<CanvasDrawing>,
     ) -> Self {
+        let (sender, initial_drawing) = mailbox();
+        if let Err(Closed) = sender.deliver(InitialDrawing(drawing)) {}
+        drop(sender);
         Self {
             device,
             registered,
             offered,
-            initial_drawing: Mutex::new(Some(drawing)),
+            initial_drawing,
         }
     }
 }
@@ -63,7 +76,13 @@ impl RendererBackend<WebControl> for WebGpuBackend {
                 }
             }
         }
-        let drawing = match lock_ignoring_poison(&self.initial_drawing).take() {
+        let drawing = match self
+            .initial_drawing
+            .take_arrived()
+            .ok()
+            .and_then(|mut drawings| drawings.pop())
+            .map(|InitialDrawing(drawing)| drawing)
+        {
             Some(drawing) => drawing,
             None => select_canvas_drawing(&self.device, &self.registered, &self.offered)?,
         };

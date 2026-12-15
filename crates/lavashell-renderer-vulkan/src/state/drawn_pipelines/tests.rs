@@ -22,8 +22,8 @@ use lavashell_platform::{
 use lavashell_test_fixtures::tree_of_leaves;
 use lavashell_vulkan::OfferedDrawnPipelines;
 
-fn drawn_pipelines_store() -> CacheStorage {
-    MemoryCacheStore::shared().storage()
+fn drawn_pipelines_store() -> Result<CacheStorage, TestError> {
+    Ok(MemoryCacheStore::shared()?.storage())
 }
 
 fn offered_from(
@@ -105,7 +105,7 @@ fn draw_snapshot(
 
 #[test]
 fn a_stored_manifest_is_offered_to_the_draw_backend() -> Result<(), TestError> {
-    let cache = drawn_pipelines_store();
+    let cache = drawn_pipelines_store()?;
     let slot = cache.slot(CacheEntry::DrawnPipelines);
     slot.replace(b"an earlier manifest")?;
     let (stored, offered) = offered_from(&cache)?;
@@ -119,7 +119,7 @@ fn a_stored_manifest_is_offered_to_the_draw_backend() -> Result<(), TestError> {
 
 #[test]
 fn a_missing_manifest_entry_offers_no_manifest() -> Result<(), TestError> {
-    let cache = drawn_pipelines_store();
+    let cache = drawn_pipelines_store()?;
     let (stored, offered) = offered_from(&cache)?;
     assert_eq!(stored.bytes, None);
     assert_eq!(offered.stored(), None);
@@ -128,7 +128,7 @@ fn a_missing_manifest_entry_offers_no_manifest() -> Result<(), TestError> {
 
 #[test]
 fn a_manifest_recorded_before_a_frame_replaces_the_stored_one() -> Result<(), TestError> {
-    let cache = drawn_pipelines_store();
+    let cache = drawn_pipelines_store()?;
     let slot = cache.slot(CacheEntry::DrawnPipelines);
     slot.replace(b"an earlier manifest")?;
     let mut writer = start_writer(&slot)?;
@@ -151,7 +151,7 @@ fn a_manifest_recorded_before_a_frame_replaces_the_stored_one() -> Result<(), Te
 #[test]
 fn a_manifest_recorded_after_the_last_frame_is_written_when_the_renderer_stops()
 -> Result<(), TestError> {
-    let cache = drawn_pipelines_store();
+    let cache = drawn_pipelines_store()?;
     let slot = cache.slot(CacheEntry::DrawnPipelines);
     let mut writer = start_writer(&slot)?;
     let (stored, offered) = offered_from(&cache)?;
@@ -170,7 +170,7 @@ fn a_manifest_recorded_after_the_last_frame_is_written_when_the_renderer_stops()
 
 #[test]
 fn a_renderer_that_recorded_nothing_keeps_the_stored_manifest() -> Result<(), TestError> {
-    let cache = drawn_pipelines_store();
+    let cache = drawn_pipelines_store()?;
     let slot = cache.slot(CacheEntry::DrawnPipelines);
     slot.replace(b"an earlier manifest")?;
     let mut writer = start_writer(&slot)?;
@@ -198,7 +198,7 @@ fn renderer_without_cache_store_does_not_wire_drawn_pipelines_persistence() -> R
 
 #[test]
 fn renderer_persists_drawn_pipelines_and_reuses_manifest_across_restart() -> Result<(), TestError> {
-    let store = MemoryCacheStore::shared();
+    let store = MemoryCacheStore::shared()?;
     let cache = store.storage();
     let slot = cache.slot(CacheEntry::DrawnPipelines);
     let first_scene = scene()?;

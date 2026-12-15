@@ -2,8 +2,8 @@
 use crate::test_host::attachment;
 use crate::test_renderer::TestBackend;
 use lavashell_actor::{
-    Closed, EventLoop, Flow, Merge, MergeEffect, Receiver, SteppedClock, TimedEventLoop,
-    lock_ignoring_poison,
+    Closed, DrainSender, EventLoop, Flow, Merge, MergeEffect, Receiver, SteppedClock,
+    TimedEventLoop,
 };
 use lavashell_core::frame::FrameTime;
 use lavashell_core::surface::SurfaceId;
@@ -16,7 +16,7 @@ use std::collections::BTreeSet;
 use std::convert::Infallible;
 use std::mem;
 use std::rc::Rc;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::thread::{self, ThreadId};
 
 pub(super) enum Command {
@@ -48,9 +48,9 @@ impl NamesNextStep for LoopStandInError {
     }
 }
 
-pub(super) type Prepared = Arc<Mutex<Vec<(ThreadId, FrameTime)>>>;
+pub(super) type PreparedSender = DrainSender<(ThreadId, FrameTime)>;
 
-pub(super) struct PreparingFrames(Prepared);
+pub(super) struct PreparingFrames(PreparedSender);
 
 impl SurfaceControl for PreparingFrames {
     type Error = Infallible;
@@ -59,7 +59,7 @@ impl SurfaceControl for PreparingFrames {
     fn receive(&mut self, (): ()) {}
 
     fn prepare(&mut self, frame: &PresentFrame) -> Result<(), Infallible> {
-        lock_ignoring_poison(&self.0).push((thread::current().id(), frame.time));
+        assert!(self.0.send((thread::current().id(), frame.time)).is_ok());
         Ok(())
     }
 }
@@ -70,15 +70,15 @@ pub(super) struct LoopScenario {
     pub(super) clock: SteppedClock,
     pub(super) host: HostFacts,
     pub(super) commands: Receiver<Command>,
-    pub(super) requests: Arc<Mutex<Vec<PlatformRequest>>>,
-    pub(super) prepared: Prepared,
+    pub(super) requests: DrainSender<PlatformRequest>,
+    pub(super) prepared: PreparedSender,
 }
 
 pub(super) struct LoopStandIn {
     offered: BTreeSet<Capability>,
     commands: Receiver<Command>,
-    requests: Arc<Mutex<Vec<PlatformRequest>>>,
-    prepared: Prepared,
+    requests: DrainSender<PlatformRequest>,
+    prepared: PreparedSender,
 }
 
 impl Platform for LoopStandIn {
@@ -153,8 +153,8 @@ struct Serving {
     commands: Rc<Receiver<Command>>,
     reports: lavashell_platform::Reports<PreparingFrames, TestBackend>,
     requests: Rc<Receiver<PlatformRequest>>,
-    log: Arc<Mutex<Vec<PlatformRequest>>>,
-    prepared: Prepared,
+    log: DrainSender<PlatformRequest>,
+    prepared: PreparedSender,
     served: ServedOnEventLoop<LoopStandInError>,
 }
 
@@ -183,10 +183,8 @@ impl Serving {
             let carried = match command {
                 Command::Event(event) => self.reports.view.push(event),
                 Command::Timing(event) => self.reports.scheduler.push(event),
-                Command::Attach(surface) => (self.reports.renderer).push(attachment(
-                    surface,
-                    PreparingFrames(Arc::clone(&self.prepared)),
-                )),
+                Command::Attach(surface) => (self.reports.renderer)
+                    .push(attachment(surface, PreparingFrames(self.prepared.clone()))),
                 Command::Close => return Some(Ok(())),
             };
             if let Err(closed) = carried {
@@ -195,7 +193,9 @@ impl Serving {
         }
         match self.requests.take_arrived() {
             Ok(requests) => {
-                lock_ignoring_poison(&self.log).extend(requests);
+                for request in requests {
+                    drop(self.log.send(request));
+                }
                 None
             }
             Err(Closed) => Some(Ok(())),

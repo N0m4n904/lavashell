@@ -597,7 +597,7 @@ fn vulkan_keeps_the_pixels_of_a_full_frame_outside_the_damage_of_the_next_and_re
         let mut held = HeldTarget::new(device, queue, reader, extent, WORKING_OUTPUT, [0.0; 4])?;
         let _filled_frame = held.draw(|t| backend.execute_plan(&mut t.on(queue), &filled))??;
         let _damaged_frame = held.draw(|t| backend.execute_plan(&mut t.on(queue), &drawn))??;
-        let working = held.working(queue);
+        let working = held.working(reader, queue);
         held.retire(backend);
         working
     })?;

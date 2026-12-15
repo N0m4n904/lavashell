@@ -7,8 +7,8 @@ use lavashell_actor::{ActorHome, JoinAttempt};
 use lavashell_platform::{CacheEntry, CacheSlot, CacheStorage, CacheWriter, RendererSetup};
 use lavashell_vulkan::OfferedShaderCalibration;
 
-fn calibration_store() -> CacheStorage {
-    MemoryCacheStore::shared().storage()
+fn calibration_store() -> Result<CacheStorage, TestError> {
+    Ok(MemoryCacheStore::shared()?.storage())
 }
 
 fn offered_from(
@@ -38,7 +38,7 @@ fn start_writer(slot: &CacheSlot) -> Result<CacheWriter, TestError> {
 
 #[test]
 fn a_stored_calibration_is_offered_to_the_draw_backend() -> Result<(), TestError> {
-    let cache = calibration_store();
+    let cache = calibration_store()?;
     let slot = cache.slot(CacheEntry::ShaderCalibration);
     slot.replace(b"an earlier calibration")?;
     let (stored, offered) = offered_from(&cache)?;
@@ -49,7 +49,7 @@ fn a_stored_calibration_is_offered_to_the_draw_backend() -> Result<(), TestError
 
 #[test]
 fn a_missing_calibration_entry_offers_no_calibration() -> Result<(), TestError> {
-    let cache = calibration_store();
+    let cache = calibration_store()?;
     let (stored, offered) = offered_from(&cache)?;
     drop(stored);
     assert_eq!(offered.stored(), None);
@@ -58,7 +58,7 @@ fn a_missing_calibration_entry_offers_no_calibration() -> Result<(), TestError> 
 
 #[test]
 fn a_calibration_measured_before_a_frame_replaces_the_stored_one() -> Result<(), TestError> {
-    let cache = calibration_store();
+    let cache = calibration_store()?;
     let slot = cache.slot(CacheEntry::ShaderCalibration);
     slot.replace(b"an earlier calibration")?;
     let mut writer = start_writer(&slot)?;
@@ -81,7 +81,7 @@ fn a_calibration_measured_before_a_frame_replaces_the_stored_one() -> Result<(),
 #[test]
 fn a_calibration_measured_after_the_last_frame_is_written_when_the_renderer_stops()
 -> Result<(), TestError> {
-    let cache = calibration_store();
+    let cache = calibration_store()?;
     let slot = cache.slot(CacheEntry::ShaderCalibration);
     let mut writer = start_writer(&slot)?;
     let (stored, offered) = offered_from(&cache)?;
@@ -100,7 +100,7 @@ fn a_calibration_measured_after_the_last_frame_is_written_when_the_renderer_stop
 
 #[test]
 fn a_renderer_that_measured_nothing_keeps_the_stored_calibration() -> Result<(), TestError> {
-    let cache = calibration_store();
+    let cache = calibration_store()?;
     let slot = cache.slot(CacheEntry::ShaderCalibration);
     slot.replace(b"an earlier calibration")?;
     let mut writer = start_writer(&slot)?;

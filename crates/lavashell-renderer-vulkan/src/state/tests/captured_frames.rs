@@ -27,17 +27,15 @@ const TWIN_USAGE: vk::ImageUsageFlags = vk::ImageUsageFlags::from_raw(
         | vk::ImageUsageFlags::TRANSFER_DST.as_raw(),
 );
 
-type LastFrame = Arc<Mutex<Option<Result<WorkingImage, TestError>>>>;
-
-#[derive(Default)]
 pub(super) struct CapturedFrames {
-    last: LastFrame,
+    last: DrainReceiver<Result<WorkingImage, TestError>>,
 }
 
 impl CapturedFrames {
     pub(super) fn last(&self) -> Result<WorkingImage, TestError> {
-        let mut last = self.last.lock().unwrap_or_else(PoisonError::into_inner);
-        (last.take()).unwrap_or(Err(TestError::Missing(
+        let mut captured = Vec::new();
+        self.last.drain(&mut captured);
+        (captured.pop()).unwrap_or(Err(TestError::Missing(
             "a frame drawn since the last capture",
         )))
     }
@@ -47,7 +45,7 @@ struct CapturingBackend {
     presenting: Box<PresentingBackend>,
     reader: Reader,
     twin: Option<ReadableTarget>,
-    last: LastFrame,
+    last: DrainSender<Result<WorkingImage, TestError>>,
 }
 
 pub(super) fn capturing<C: SurfaceControl, S>(
@@ -57,14 +55,14 @@ pub(super) fn capturing<C: SurfaceControl, S>(
     let device = state.gpu.device();
     let mut offered = Store::default();
     offered.layer(|layer: &mut OfferedDevice| layer.offer(Arc::clone(device)));
-    let captured = CapturedFrames::default();
+    let (sender, receiver) = drain_queue();
     state.backend = Box::new(CapturingBackend {
         presenting: select_backend::<PresentingBackend>(registered, &offered)?.value,
         reader: Reader::new(device)?,
         twin: None,
-        last: Arc::clone(&captured.last),
+        last: sender,
     });
-    Ok(captured)
+    Ok(CapturedFrames { last: receiver })
 }
 
 impl CapturingBackend {
@@ -153,7 +151,7 @@ impl CanvasBackend<QueuedTarget<'_>> for CapturingBackend {
         let (target, queue) = queued.parts_mut();
         let external = target.take_external_bindings();
         let twin = self.drawn_twin(target.device(), queue, target.extent(), &external, plan);
-        *self.last.lock().unwrap_or_else(PoisonError::into_inner) = Some(twin);
+        drop(self.last.send(twin));
         for (id, image) in external {
             target.bind_external(id, image);
         }

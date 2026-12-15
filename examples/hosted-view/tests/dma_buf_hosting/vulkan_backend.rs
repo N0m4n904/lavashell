@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use ash::vk;
-use lavashell_actor::{Merge, MergeEffect, Receiver};
+use lavashell_actor::{Closed, Merge, MergeEffect, Receiver, Sender, mailbox};
 use lavashell_core::frame::{FrameTime, ThreadCpuClockError};
 use lavashell_core::geometry::ScaledViewport;
 use lavashell_core::prelude::OutputProfile;
@@ -34,7 +34,7 @@ use lavashell_vulkan::{
     ColorFormat, Device, DeviceFeatureRequests, DeviceQueue, ExternalBindings, OfferedDevice,
     QueuedTarget, RequestableFeature,
 };
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::Arc;
 use std::time::Duration;
 
 const WORKING_FORMAT: ColorFormat = ColorFormat::R16G16B16A16Sfloat;
@@ -56,10 +56,20 @@ pub enum CaptureError {
     InvalidByteCount(usize),
 }
 
-type CapturedSlot = Arc<Mutex<Option<Result<WorkingImage, CaptureError>>>>;
+struct CapturedFrame(Result<WorkingImage, CaptureError>);
+
+impl Merge for CapturedFrame {
+    type Key = ();
+
+    fn effect(&self) -> MergeEffect<()> {
+        MergeEffect::Overwrites(())
+    }
+}
 
 #[derive(Clone, Default)]
-struct CapturedLayer(CapturedSlot);
+struct CapturedLayer {
+    captured: Option<Arc<Receiver<CapturedFrame>>>,
+}
 
 pub struct TriggerDeviceLoss;
 
@@ -92,10 +102,10 @@ pub fn vulkan_registered_store() -> Store {
 
 pub fn vulkan_registered_store_with_loss(trigger: Option<Receiver<TriggerDeviceLoss>>) -> Store {
     let mut store = registered_store();
-    let captured = CapturedSlot::default();
-    let slot_for_backend = Arc::clone(&captured);
+    let (captured_sender, captured_receiver) = mailbox();
+    let captured_receiver = Arc::new(captured_receiver);
     store.layer::<CapturedLayer>(|layer| {
-        layer.0 = Arc::clone(&captured);
+        layer.captured = Some(Arc::clone(&captured_receiver));
     });
     if let Some(trigger) = trigger {
         let shared = Arc::new(trigger);
@@ -112,7 +122,7 @@ pub fn vulkan_registered_store_with_loss(trigger: Option<Receiver<TriggerDeviceL
         "vulkan-capturing",
         ContenderRank::Preferred,
         Arc::new(move |registered, offered| {
-            probe_capturing(registered, offered, Arc::clone(&slot_for_backend))
+            probe_capturing(registered, offered, captured_sender.clone())
         }),
     );
     store
@@ -121,7 +131,7 @@ pub fn vulkan_registered_store_with_loss(trigger: Option<Receiver<TriggerDeviceL
 fn probe_capturing(
     _: &Store,
     offered: &Store,
-    slot: CapturedSlot,
+    slot: Sender<CapturedFrame>,
 ) -> ProbeOutcome<Box<PresentingBackend>, DrawError> {
     let Some(device) = offered
         .get::<OfferedDevice>()
@@ -150,7 +160,7 @@ struct CapturingDrawBackend {
     presenting: Box<PresentingBackend>,
     reader: Reader,
     twin: Option<ReadableTarget>,
-    slot: CapturedSlot,
+    slot: Sender<CapturedFrame>,
 }
 
 impl CapturingDrawBackend {
@@ -227,7 +237,7 @@ impl CanvasBackend<QueuedTarget<'_>> for CapturingDrawBackend {
         let (target, queue) = queued.parts_mut();
         let external = target.take_external_bindings();
         let captured = self.capture_twin(target.device(), queue, target.extent(), &external, plan);
-        *self.slot.lock().unwrap_or_else(PoisonError::into_inner) = Some(captured);
+        if let Err(Closed) = self.slot.deliver(CapturedFrame(captured)) {}
         for (id, image) in external {
             target.bind_external(id, image);
         }
@@ -251,7 +261,7 @@ impl SurfaceBackend<QueuedTarget<'_>, vk::SurfaceFormatKHR> for CapturingDrawBac
 
 pub struct VulkanTestBackend {
     inner: VulkanBackend<HeadlessPresentation, DmaBufStreams>,
-    captured: CapturedSlot,
+    captured: Option<Arc<Receiver<CapturedFrame>>>,
     loss_trigger: Option<Arc<Receiver<TriggerDeviceLoss>>>,
 }
 
@@ -268,8 +278,7 @@ impl HeadlessRendererBackend for VulkanTestBackend {
     fn create(registered: Store) -> Option<Self> {
         let captured = registered
             .get::<CapturedLayer>()
-            .map(|layer| Arc::clone(&layer.0))
-            .unwrap_or_default();
+            .and_then(|layer| layer.captured.as_ref().map(Arc::clone));
         let loss_trigger = registered
             .get::<LossTriggerLayer>()
             .and_then(|layer| layer.trigger.as_ref().map(Arc::clone));
@@ -367,7 +376,7 @@ impl<C: HostFrameControl> RendererBackend<C> for VulkanTestBackend {
         let state = self.inner.start(setup, start)?;
         Ok(VulkanTestRenderer {
             state,
-            captured: Arc::clone(&self.captured),
+            captured: self.captured.as_ref().map(Arc::clone),
             loss_trigger: self.loss_trigger.as_ref().map(Arc::clone),
             simulated_loss: false,
             shown_a_frame: false,
@@ -377,7 +386,7 @@ impl<C: HostFrameControl> RendererBackend<C> for VulkanTestBackend {
 
 pub struct VulkanTestRenderer<C: SurfaceControl> {
     state: RendererState<CapturingControl<C>, DmaBufStreams>,
-    captured: CapturedSlot,
+    captured: Option<Arc<Receiver<CapturedFrame>>>,
     loss_trigger: Option<Arc<Receiver<TriggerDeviceLoss>>>,
     simulated_loss: bool,
     shown_a_frame: bool,
@@ -504,9 +513,10 @@ impl<C: HostFrameControl> SurfaceRenderer<C, VulkanWindow, DmaBufStreams>
             self.shown_a_frame = true;
             let working = self
                 .captured
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take()
+                .as_ref()
+                .and_then(|slot| slot.take_arrived().ok())
+                .and_then(|mut frames| frames.pop())
+                .map(|CapturedFrame(frame)| frame)
                 .ok_or(VulkanTestDrawError::MissingCapture)??;
             if let Some(control) = self.state.control_mut(surface) {
                 let extent = working.extent();

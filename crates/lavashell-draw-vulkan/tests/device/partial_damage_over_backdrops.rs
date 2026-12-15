@@ -274,7 +274,7 @@ impl LockscreenPainter for TestDevice {
         target: &mut PairedTarget,
         plan: &ExecutionPlan,
     ) -> Result<DrawnFrame, VulkanTestFailure> {
-        target.draw(&mut self.backend, &mut self.queue, plan)
+        target.draw(&mut self.backend, &mut self.queue, &mut self.reader, plan)
     }
 
     fn retire(&mut self, target: PairedTarget) {

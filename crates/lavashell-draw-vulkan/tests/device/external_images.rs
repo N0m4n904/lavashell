@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
+use super::device_target::{HeldTarget, WORKING_OUTPUT};
 use super::render_target::{assert_like_reference, draw_into_held_target};
-use super::{VulkanTestFailure, WORKING_STEP_PER_WRITE, record};
+use super::{TestDevice, VulkanTestFailure, WORKING_STEP_PER_WRITE, record, with_test_device};
 use ash::vk;
 use lavashell_draw::{
     CanvasBackend, ColorPrimaries, DrawError, ExecutionPlan, ExternalAlpha, ExternalColor,
@@ -305,7 +306,7 @@ pub(super) fn drawn_on_vulkan(
 ) -> Result<WorkingImage, VulkanTestFailure> {
     let image = ExternalImageId::unique();
     let plan = external_plan(&image, draw)?;
-    draw_into_held_target(draw.target, [0.0; 4], |backend, queue, held| {
+    draw_into_held_target(draw.target, [0.0; 4], |backend, queue, reader, held| {
         held.draw(|target| {
             encoded
                 .bound(target.device())
@@ -313,7 +314,7 @@ pub(super) fn drawn_on_vulkan(
         })??;
         let _drawn_frame =
             held.draw(|target| backend.execute_plan(&mut target.on(queue), &plan))??;
-        held.working(queue)
+        held.working(reader, queue)
     })
 }
 
@@ -453,17 +454,31 @@ fn an_external_image_bound_for_one_frame_of_a_kept_render_target_is_unbound_in_t
     )?;
     let image = ExternalImageId::unique();
     let plan = external_plan(&image, &draw)?;
-    let refusal = draw_into_held_target(draw.target, [0.0; 4], |backend, queue, held| {
-        held.draw(|target| {
-            (rgba.encoded().bound(target.device()))
-                .map(|bound| target.bind_external(image.clone(), bound))
-        })??;
-        let _bound_frame =
-            held.draw(|target| backend.execute_plan(&mut target.on(queue), &plan))??;
-        Ok(held
-            .draw(|target| backend.execute_plan(&mut target.on(queue), &plan))?
-            .err())
-    })?;
+    let refusal = with_test_device(
+        |TestDevice {
+             device,
+             queue,
+             backend,
+             reader,
+             ..
+         }| {
+            let mut held =
+                HeldTarget::new(device, queue, reader, draw.target, WORKING_OUTPUT, [0.0; 4])?;
+            let refusal = (|| {
+                held.draw(|target| {
+                    (rgba.encoded().bound(target.device()))
+                        .map(|bound| target.bind_external(image.clone(), bound))
+                })??;
+                drop(held.draw(|target| backend.execute_plan(&mut target.on(queue), &plan))??);
+                queue.wait_until_idle()?;
+                Ok(held
+                    .draw(|target| backend.execute_plan(&mut target.on(queue), &plan))?
+                    .err())
+            })();
+            held.retire(backend);
+            refusal
+        },
+    )?;
     assert!(matches!(
         refusal,
         Some(DrawError::UnboundExternalImage(unbound)) if unbound == image
