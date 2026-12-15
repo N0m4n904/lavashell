@@ -35,29 +35,6 @@ const fn lower_current_thread_priority() -> Result<(), io::Error> {
     Ok(())
 }
 
-pub fn spawn<A, F>(
-    name: &str,
-    inbox: Receiver<A::Input>,
-    start: F,
-) -> Result<Handle<A>, SpawnError<A::Error>>
-where
-    A: Actor + 'static,
-    <A::Input as Merge>::Key: Send,
-    F: FnOnce() -> Result<A, A::Error> + Send + 'static,
-{
-    let (reported, end) = mpsc::sync_channel(1);
-    let (thread, ()) = spawn_reporting(
-        name,
-        inbox,
-        ThreadPriority::Inherited,
-        move || start().map(|actor| (actor, ())),
-        move |ended| {
-            send_unless_abandoned(&reported, ended);
-        },
-    )?;
-    Ok(Handle { thread, end })
-}
-
 pub fn spawn_background<A, F>(
     name: &'static str,
     inbox: Receiver<A::Input>,
@@ -131,21 +108,6 @@ fn run_on_this_thread<A: Actor + 'static>(
         reported.set(Some(ended));
     });
     thread_loop.run_until(&end)
-}
-
-pub struct Handle<A: Actor> {
-    thread: JoinHandle<()>,
-    end: mpsc::Receiver<Result<(), JoinError<A::Error>>>,
-}
-
-impl<A: Actor> Handle<A> {
-    pub fn join(self) -> Result<(), JoinError<A::Error>> {
-        let ended = self.end.recv();
-        match (self.thread.join(), ended) {
-            (Ok(()), Ok(ended)) => ended,
-            (Err(_), _) | (Ok(()), Err(mpsc::RecvError)) => Err(JoinError::Panicked),
-        }
-    }
 }
 
 #[cfg(test)]

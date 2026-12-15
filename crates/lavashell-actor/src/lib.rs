@@ -52,7 +52,7 @@ pub use merge::{Merge, MergeEffect};
 pub use monotonic_clock::MonotonicClock;
 pub use outlet::Outlet;
 #[cfg(unix)]
-pub use spawn::{Handle, spawn, spawn_background};
+pub use spawn::spawn_background;
 pub use spawn_errors::{JoinError, SpawnError};
 pub use stepped_clock::SteppedClock;
 #[cfg(unix)]

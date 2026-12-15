@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
-use crate::{Closed, Flow, MergeEffect, mailbox};
+use crate::{Closed, Flow, JoinAttempt, MergeEffect, mailbox};
 use std::panic::resume_unwind;
 
 #[derive(Debug, thiserror::Error)]
@@ -9,11 +9,21 @@ enum TestError {
     Spawn(#[from] SpawnError<Failed>),
     #[error("the test actor stopped with a failure")]
     Join(#[from] JoinError<Failed>),
+    #[error("the test actor was not ready to join after waiting")]
+    NotEnded,
     #[error("the test actor is gone")]
     Push(#[from] Closed),
 }
 
 type TestResult = Result<(), TestError>;
+
+fn join_spawned(actor: &mut Spawned<Echo>) -> Result<Result<(), JoinError<Failed>>, TestError> {
+    actor.wait_until_joinable();
+    match actor.try_join() {
+        JoinAttempt::Ended(ended) => Ok(ended),
+        JoinAttempt::Running | JoinAttempt::AlreadyJoined => Err(TestError::NotEnded),
+    }
+}
 
 #[derive(Debug, thiserror::Error)]
 #[error("the test actor failed")]
@@ -59,11 +69,11 @@ impl Actor for Echo {
 fn an_actor_takes_its_inputs_in_order_until_it_stops() -> TestResult {
     let (sender, inbox) = mailbox();
     let (seen, values) = mpsc::channel();
-    let actor = spawn("echo", inbox, move || Ok(Echo { seen }))?;
+    let mut actor = spawn_background("echo", inbox, move || Ok(Echo { seen }))?;
     for input in [Input::Value(1), Input::Value(2), Input::Stop] {
         sender.deliver(input)?;
     }
-    actor.join()?;
+    join_spawned(&mut actor)??;
     assert_eq!(values.iter().collect::<Vec<_>>(), [1, 2]);
     Ok(())
 }
@@ -71,36 +81,43 @@ fn an_actor_takes_its_inputs_in_order_until_it_stops() -> TestResult {
 #[test]
 fn an_actor_stops_once_every_sender_is_gone() -> TestResult {
     let (sender, inbox) = mailbox();
-    let (seen, _values) = mpsc::channel();
-    let actor = spawn("echo", inbox, move || Ok(Echo { seen }))?;
+    let (seen, values) = mpsc::channel();
+    let mut actor = spawn_background("echo", inbox, move || Ok(Echo { seen }))?;
     drop(sender);
-    actor.join()?;
+    join_spawned(&mut actor)??;
+    assert_eq!(values.iter().collect::<Vec<_>>(), []);
     Ok(())
 }
 
 #[test]
 fn a_start_that_fails_returns_its_failure() {
-    let (_sender, inbox) = mailbox();
-    let started = spawn::<Echo, _>("echo", inbox, || Err(Failed));
+    let (sender, inbox) = mailbox();
+    let started = spawn_background::<Echo, _>("echo", inbox, || Err(Failed));
     assert!(matches!(started, Err(SpawnError::Start(Failed))));
+    drop(sender);
 }
 
 #[test]
 fn a_start_that_panics_returns_the_panic() {
-    let (_sender, inbox) = mailbox();
-    let started = spawn::<Echo, _>("echo", inbox, || {
+    let (sender, inbox) = mailbox();
+    let started = spawn_background::<Echo, _>("echo", inbox, || {
         resume_unwind(Box::new("the actor panics while it starts"))
     });
     assert!(matches!(started, Err(SpawnError::Panicked)));
+    drop(sender);
 }
 
 #[test]
 fn join_returns_the_failure_of_the_actor() -> TestResult {
     let (sender, inbox) = mailbox();
-    let (seen, _values) = mpsc::channel();
-    let actor = spawn("echo", inbox, move || Ok(Echo { seen }))?;
+    let (seen, values) = mpsc::channel();
+    let mut actor = spawn_background("echo", inbox, move || Ok(Echo { seen }))?;
     sender.deliver(Input::Fail)?;
-    assert!(matches!(actor.join(), Err(JoinError::Failed(Failed))));
+    assert!(matches!(
+        join_spawned(&mut actor)?,
+        Err(JoinError::Failed(Failed))
+    ));
+    assert_eq!(values.iter().collect::<Vec<_>>(), []);
     Ok(())
 }
 
@@ -108,10 +125,13 @@ fn join_returns_the_failure_of_the_actor() -> TestResult {
 fn join_returns_the_panic_of_an_actor_that_panics_while_it_handles() -> TestResult {
     let (sender, inbox) = mailbox();
     let (seen, values) = mpsc::channel();
-    let actor = spawn("echo", inbox, move || Ok(Echo { seen }))?;
+    let mut actor = spawn_background("echo", inbox, move || Ok(Echo { seen }))?;
     sender.deliver(Input::Panic)?;
     sender.deliver(Input::Value(1))?;
-    assert!(matches!(actor.join(), Err(JoinError::Panicked)));
+    assert!(matches!(
+        join_spawned(&mut actor)?,
+        Err(JoinError::Panicked)
+    ));
     assert_eq!(values.iter().collect::<Vec<_>>(), []);
     assert_eq!(sender.deliver(Input::Value(2)), Err(Closed));
     Ok(())
