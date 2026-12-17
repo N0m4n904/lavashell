@@ -123,6 +123,7 @@ fn near(edge: ResizeEdge, size: Size) -> Point {
 fn grab_pressed_at(view: &mut View, at: Point) -> Option<WindowGrab> {
     match press_window_region(view, at, PointerButton::Primary, InputTime(Duration::ZERO)) {
         Some(WindowRegionPress::Grab(grab)) => Some(grab),
+        Some(WindowRegionPress::HeldForMove) => Some(WindowGrab::Move),
         Some(WindowRegionPress::Requested | WindowRegionPress::Intercepted) | None => None,
     }
 }

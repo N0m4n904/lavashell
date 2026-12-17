@@ -156,8 +156,27 @@ impl RunningTitleBar {
         at: Point,
     ) -> Result<Vec<WindowControlRequest>, TestError> {
         let first = self.click_after(LONG_AFTER, PointerButton::Primary)?;
-        assert_eq!(first, [self.begin_move()]);
+        assert_eq!(first, []);
         self.click_at_after(APART, PointerButton::Primary, at)
+    }
+
+    fn press_after(&mut self, millis: u64) -> Result<Vec<WindowControlRequest>, TestError> {
+        self.millis += millis;
+        self.serial += 1;
+        let pressed = PlatformEvent::Device(DeviceEvent::Button {
+            pointer: MOUSE,
+            button: PointerButton::Primary,
+            state: PressState::Pressed,
+            at: IN_BAR,
+            time: input_time_at_millis(self.millis),
+            serial: InputSerial(self.serial),
+        });
+        Ok(window_controls(self.views.step([pressed])?))
+    }
+
+    fn drag_to(&mut self, at: Point) -> Result<Vec<WindowControlRequest>, TestError> {
+        let dragged = PlatformEvent::Device(DeviceEvent::PointerMotion { pointer: MOUSE, at });
+        Ok(window_controls(self.views.step([dragged])?))
     }
 
     fn context_requests(&self) -> Vec<Point> {
@@ -193,7 +212,7 @@ impl RunningTitleBar {
 }
 
 #[test]
-fn a_double_click_on_a_drag_region_moves_the_window_and_then_toggles_maximize() -> TestResult {
+fn a_double_click_on_a_drag_region_toggles_maximize() -> TestResult {
     let mut bar = RunningTitleBar::start(offering(WindowCapabilities::all()))?;
     let second = bar.second_click_of_a_double_click()?;
     assert_eq!(second, [bar.set_maximized(true)]);
@@ -217,7 +236,7 @@ fn without_a_reported_slop_clicks_a_few_dp_apart_pair_and_clicks_farther_apart_d
     );
     let far = Point::new(IN_BAR.x + Dp::new(6.0), IN_BAR.y);
     let second = bar.second_click_of_a_double_click_at(far)?;
-    assert_eq!(second, [bar.begin_move()]);
+    assert_eq!(second, []);
     Ok(())
 }
 
@@ -271,7 +290,7 @@ fn the_double_press_time_and_the_controls_the_host_reports_change_clicks_on_a_ru
     let shorter_than_apart = Duration::from_millis(APART / 2);
     bar.report(LocalReport::value(&DOUBLE_PRESS, shorter_than_apart))?;
     let second = bar.second_click_of_a_double_click()?;
-    assert_eq!(second, [bar.begin_move()]);
+    assert_eq!(second, []);
     bar.report(LocalReport::value(&DOUBLE_PRESS, REPORTED_DOUBLE_PRESS))?;
     let double = DragRegionPress::DoublePress.control();
     bar.report(LocalReport::value(double, Some(WindowControl::Minimize)))?;
@@ -282,16 +301,16 @@ fn the_double_press_time_and_the_controls_the_host_reports_change_clicks_on_a_ru
     assert_eq!(clicked, [bar.set_maximized(true)]);
     bar.report(LocalReport::value(double, None))?;
     let second = bar.second_click_of_a_double_click()?;
-    assert_eq!(second, [bar.begin_move()]);
+    assert_eq!(second, []);
     Ok(())
 }
 
 #[test]
-fn clicks_on_a_drag_region_whose_controls_the_window_does_not_offer_only_move_it() -> TestResult {
+fn clicks_on_a_drag_region_whose_controls_the_window_does_not_offer_do_nothing() -> TestResult {
     let only_move = offering(WindowCapabilities::new([WindowControl::Move]));
     let mut bar = RunningTitleBar::start(only_move)?;
     let second = bar.second_click_of_a_double_click()?;
-    assert_eq!(second, [bar.begin_move()]);
+    assert_eq!(second, []);
     assert_eq!(bar.click_after(LONG_AFTER, PointerButton::Secondary)?, []);
     assert_eq!(bar.context_requests(), [IN_BAR]);
     let reported = Some(WindowControl::Minimize);
@@ -300,5 +319,19 @@ fn clicks_on_a_drag_region_whose_controls_the_window_does_not_offer_only_move_it
         reported,
     ))?;
     assert_eq!(bar.click_after(LONG_AFTER, PointerButton::Tertiary)?, []);
+    Ok(())
+}
+
+#[test]
+fn a_press_on_a_drag_region_moves_the_window_once_the_pointer_is_dragged_out_of_double_press_reach()
+-> TestResult {
+    let mut bar = RunningTitleBar::start(offering(WindowCapabilities::all()))?;
+    assert_eq!(bar.press_after(LONG_AFTER)?, []);
+    assert_eq!(
+        bar.drag_to(Point::new(IN_BAR.x + Dp::new(3.0), IN_BAR.y))?,
+        []
+    );
+    let out_of_reach = Point::new(IN_BAR.x + Dp::new(6.0), IN_BAR.y);
+    assert_eq!(bar.drag_to(out_of_reach)?, [bar.begin_move()]);
     Ok(())
 }

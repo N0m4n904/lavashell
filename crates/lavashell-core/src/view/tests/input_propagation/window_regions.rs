@@ -13,7 +13,7 @@ use lavashell_enum_values::FlagSet;
 use std::time::Duration;
 
 const PAIRED_WITHIN: Duration = Duration::from_millis(400);
-const MOVES: Option<WindowRegionPress> = Some(WindowRegionPress::Grab(WindowGrab::Move));
+const HELD: Option<WindowRegionPress> = Some(WindowRegionPress::HeldForMove);
 const RESIZES_LEFT: Option<WindowRegionPress> = Some(WindowRegionPress::Grab(WindowGrab::Resize(
     ResizeEdge::Left,
 )));
@@ -95,13 +95,13 @@ impl Framed {
 fn window_regions_beneath_a_node_stopping_or_blocking_the_pointer_neither_move_nor_resize()
 -> TestResult {
     let mut framed = Framed::composed(passing)?;
-    assert_eq!(framed.press_bar_and_margin()?, [MOVES, RESIZES_LEFT]);
+    assert_eq!(framed.press_bar_and_margin()?, [HELD, RESIZES_LEFT]);
     for shield in [Shield::Stopped, Shield::Blocking(InputKind::Pointer)] {
         framed.shield(shield)?;
         assert_eq!(framed.press_bar_and_margin()?, [None, None], "{shield:?}");
     }
     framed.shield(Shield::Blocking(InputKind::Touch))?;
-    assert_eq!(framed.press_bar_and_margin()?, [MOVES, RESIZES_LEFT]);
+    assert_eq!(framed.press_bar_and_margin()?, [HELD, RESIZES_LEFT]);
     assert_eq!(framed.requests.take(), []);
     Ok(())
 }
@@ -123,7 +123,7 @@ fn a_root_intercept_sees_a_press_on_a_window_region_and_may_claim_it() -> TestRe
     assert_eq!(framed.heard.get(), intercepted);
     claiming.set(false);
     framed.heard.set(Vec::new());
-    assert_eq!(framed.press_after(PAIRED_WITHIN / 4, bar), MOVES);
+    assert_eq!(framed.press_after(PAIRED_WITHIN / 4, bar), HELD);
     assert_eq!(framed.heard.get(), intercepted);
     assert_eq!(framed.requests.take(), []);
     let paired = framed.press_after(PAIRED_WITHIN / 4, bar);

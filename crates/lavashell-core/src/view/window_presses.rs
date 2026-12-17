@@ -5,7 +5,10 @@ use crate::geometry::Point;
 use crate::platform::{DOUBLE_PRESS, SLOP};
 use crate::ui::{InputKind, PointerButton};
 use crate::units::Dp;
-use crate::window::{DragRegionAction, DragRegionPress, WINDOW, WindowRegion, WindowRegionPress};
+use crate::window::{
+    DragRegionAction, DragRegionPress, WINDOW, WindowGrab, WindowRegion, WindowRegionPress,
+    WindowRequest,
+};
 use std::time::Duration;
 
 const CONVENTIONAL_DOUBLE_PRESS_DISTANCE: Dp = Dp::new(5.0);
@@ -35,6 +38,7 @@ impl DoublePressReach {
 #[derive(Default)]
 pub(super) struct DragRegionPresses {
     unpaired: Option<PressedAt>,
+    held_for_move: Option<Point>,
 }
 
 impl DragRegionPresses {
@@ -62,6 +66,28 @@ impl DragRegionPresses {
     fn forget(&mut self) {
         self.unpaired = None;
     }
+
+    fn grab(&mut self, grab: WindowGrab, at: Point) -> WindowRegionPress {
+        match grab {
+            WindowGrab::Move => {
+                self.held_for_move = Some(at);
+                WindowRegionPress::HeldForMove
+            }
+            WindowGrab::Resize(_) => WindowRegionPress::Grab(grab),
+        }
+    }
+
+    fn moved_out_of_reach(&mut self, at: Point, reach: &DoublePressReach) -> bool {
+        let moved_out = (self.held_for_move).is_some_and(|held| !reach.reaches(held, at));
+        if moved_out {
+            self.held_for_move = None;
+        }
+        moved_out
+    }
+
+    pub(super) fn release(&mut self) {
+        self.held_for_move = None;
+    }
 }
 
 pub fn press_window_region(
@@ -70,6 +96,7 @@ pub fn press_window_region(
     button: PointerButton,
     time: InputTime,
 ) -> Option<WindowRegionPress> {
+    view.routing.drag_region_presses.release();
     let handle = view.root_values.value(&WINDOW).get()?;
     let window = handle.state();
     let counted = if view.drag_region_is_topmost_at(at) {
@@ -97,15 +124,30 @@ pub fn press_window_region(
         }
         None => None,
     };
-    pressed.or_else(|| grab.map(WindowRegionPress::Grab))
+    pressed.or_else(|| grab.map(|grab| view.routing.drag_region_presses.grab(grab, at)))
 }
 
 impl View {
-    pub(super) fn move_from_drag_region_press(&mut self, at: Point) {
-        let unpaired = self.routing.drag_region_presses.unpaired;
-        if unpaired.is_some_and(|first| !self.double_press_reach().reaches(first.at, at)) {
-            self.routing.drag_region_presses.forget();
+    #[must_use]
+    pub fn holds_window_for_move(&self) -> bool {
+        self.routing.drag_region_presses.held_for_move.is_some()
+    }
+
+    pub(super) fn moved_window_from_drag_region_press(&mut self, at: Point) -> bool {
+        let reach = self.double_press_reach();
+        let presses = &mut self.routing.drag_region_presses;
+        if presses
+            .unpaired
+            .is_some_and(|first| !reach.reaches(first.at, at))
+        {
+            presses.forget();
         }
+        presses.moved_out_of_reach(at, &reach) && self.begin_window_move()
+    }
+
+    fn begin_window_move(&self) -> bool {
+        (self.root_values.value(&WINDOW).get())
+            .is_some_and(|handle| handle.request(WindowRequest::BeginMove).is_ok())
     }
 
     fn intercepts_window_region_press(&mut self, at: Point, button: PointerButton) -> bool {

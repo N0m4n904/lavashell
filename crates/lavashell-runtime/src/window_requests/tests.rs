@@ -70,3 +70,23 @@ fn the_menu_opens_from_a_key_press_with_its_keyboard_and_serial() -> TestResult 
     );
     Ok(())
 }
+
+#[test]
+fn a_move_begins_from_the_last_pointer_press_on_the_window() -> TestResult {
+    let window = issued_surface_id(0)?;
+    let key_press = InputPress::Key(KeyPress {
+        keyboard: KeyboardDevice(3),
+        serial: InputSerial(52),
+    });
+    let routes = [Some(PRESS.into()), Some(key_press), None]
+        .map(|press| route_window_request(window, WindowRequest::BeginMove, press));
+    let moves = WindowControlRequest::BeginMove {
+        surface: window,
+        press: PRESS,
+    };
+    assert_eq!(
+        routes,
+        [Some(WindowRequestRoute::Platform(moves)), None, None]
+    );
+    Ok(())
+}

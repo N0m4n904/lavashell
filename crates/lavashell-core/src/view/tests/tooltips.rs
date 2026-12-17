@@ -9,8 +9,8 @@ use crate::units::NonNegativeDp;
 use crate::view::fixture::input_time_at_millis;
 use crate::view::press_window_region;
 use crate::window::{
-    WindowCapabilities, WindowControl, WindowGrab, WindowRegion, WindowRegionPress,
-    WindowRequestQueue, WindowState,
+    WindowCapabilities, WindowControl, WindowRegion, WindowRegionPress, WindowRequestQueue,
+    WindowState,
 };
 use lavashell_enum_values::FlagSet;
 use std::cell::RefCell;
@@ -349,7 +349,8 @@ fn a_display_only_node_behind_a_modal_shows_no_tooltip() -> TestResult {
 }
 
 #[test]
-fn a_press_on_a_display_only_node_with_a_tooltip_on_a_drag_region_moves_the_window() -> TestResult {
+fn a_press_on_a_display_only_node_with_a_tooltip_on_a_drag_region_holds_the_window_for_moving()
+-> TestResult {
     let mut view = styled_view(|ui| {
         let bar = (Modifier::new().fill_max_width()).window_region(WindowRegion::Drag);
         ui.layout(Axis::Horizontal, bar, |ui| {
@@ -370,7 +371,7 @@ fn a_press_on_a_display_only_node_with_a_tooltip_on_a_drag_region_moves_the_wind
         PointerButton::Primary,
         input_time_at_millis(0),
     );
-    assert_eq!(press, Some(WindowRegionPress::Grab(WindowGrab::Move)));
+    assert_eq!(press, Some(WindowRegionPress::HeldForMove));
     Ok(())
 }
 

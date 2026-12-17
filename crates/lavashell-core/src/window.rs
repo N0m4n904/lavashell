@@ -178,12 +178,14 @@ impl WindowGrab {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WindowRegionPress {
     Grab(WindowGrab),
+    HeldForMove,
     Requested,
     Intercepted,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum WindowRequest {
+    BeginMove,
     SetMaximized(bool),
     Minimize,
     SetFullscreen(bool),
@@ -195,6 +197,7 @@ impl WindowRequest {
     #[must_use]
     pub const fn required_control(self) -> Option<WindowControl> {
         match self {
+            Self::BeginMove => Some(WindowControl::Move),
             Self::SetMaximized(_) => Some(WindowControl::Maximize),
             Self::Minimize => Some(WindowControl::Minimize),
             Self::SetFullscreen(_) => Some(WindowControl::Fullscreen),

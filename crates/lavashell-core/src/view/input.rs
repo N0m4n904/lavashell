@@ -359,6 +359,7 @@ impl View {
                 self.redraw = true;
             }
             InputEvent::Leave => {
+                self.routing.drag_region_presses.release();
                 self.cancel_text_drag();
                 if let Some(primary) = self.routing.pointers.get_mut(&PointerId::Primary) {
                     primary.hover = None;
@@ -366,13 +367,17 @@ impl View {
                 self.redraw = true;
             }
             InputEvent::Move(p) => {
-                self.move_from_drag_region_press(p);
-                self.move_pointer(PointerSample::Primary(p));
+                if !self.moved_window_from_drag_region_press(p) {
+                    self.move_pointer(PointerSample::Primary(p));
+                }
             }
             InputEvent::TouchMove(sample) => self.move_pointer(PointerSample::Touch(sample)),
             InputEvent::Press(p) => self.press(PointerSample::Primary(p), input),
             InputEvent::TouchDown(sample) => self.press(PointerSample::Touch(sample), input),
-            InputEvent::Release(p) => self.release(PointerSample::Primary(p)),
+            InputEvent::Release(p) => {
+                self.routing.drag_region_presses.release();
+                self.release(PointerSample::Primary(p));
+            }
             InputEvent::TouchUp(sample) => self.release(PointerSample::Touch(sample)),
             InputEvent::Scroll { at, delta } => self.wheel(at, delta, input, reply),
             InputEvent::CancelPointer

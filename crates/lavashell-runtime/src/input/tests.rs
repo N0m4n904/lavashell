@@ -14,7 +14,7 @@ use lavashell_core::units::{Density, DpExt};
 use lavashell_core::view::frame_into;
 use lavashell_core::view::{Cursor, View};
 use lavashell_core::window::{WindowCapabilities, WindowControl, WindowRegion, WindowState};
-use lavashell_platform::{KeyAction, SurfaceEvent, WindowControlRequest};
+use lavashell_platform::{KeyAction, SurfaceEvent};
 use lavashell_test_fixtures::{
     NoText, RecordedScene, WithoutFailures, input_time_at_millis, issued_surface_id,
 };
@@ -617,7 +617,7 @@ fn a_press_outside_any_window_region_reaches_the_view_as_a_press_a_context_reque
 }
 
 #[test]
-fn a_primary_press_in_a_drag_region_starts_a_move_once_the_window_offers_the_move() -> TestResult {
+fn a_primary_press_in_a_drag_region_holds_the_window_once_it_offers_the_move() -> TestResult {
     let phases = Rc::new(RefCell::new(Vec::new()));
     let recorded = phases.clone();
     let size = Size::new(10.dp(), 10.dp());
@@ -666,17 +666,9 @@ fn a_primary_press_in_a_drag_region_starts_a_move_once_the_window_offers_the_mov
         }),
     };
     assert!(records.handle(surface, &movable).is_none());
-    let begin_move = WindowControlRequest::BeginMove {
-        surface,
-        press: PointerPress {
-            pointer: MOUSE,
-            serial: SERIAL,
-        },
-    };
-    assert!(matches!(
-        in_region().deliver(&mut records, &mut cursors),
-        Some(PlatformRequest::WindowControl(request)) if request == begin_move
-    ));
+    assert!(in_region().deliver(&mut records, &mut cursors).is_none());
+    let held = (records.open_view(surface)).is_some_and(View::holds_window_for_move);
+    assert!(held);
     assert_eq!(presses(), 1);
     let outside = primary_press(MOUSE, surface, at(5, 8));
     assert!(sets_pointer_cursor(

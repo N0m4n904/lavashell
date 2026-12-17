@@ -16,6 +16,7 @@ use std::time::Duration;
 const REPORTED_DOUBLE_PRESS: Duration = Duration::from_millis(400);
 const REPORTED_SLOP: Dp = Dp::new(6.0);
 const MOVES: Option<WindowRegionPress> = Some(WindowRegionPress::Grab(WindowGrab::Move));
+const HELD: Option<WindowRegionPress> = Some(WindowRegionPress::HeldForMove);
 const REQUESTED: Option<WindowRegionPress> = Some(WindowRegionPress::Requested);
 
 fn at(x: i32, y: i32) -> Point {
@@ -125,17 +126,52 @@ fn just_before(time: Duration) -> Duration {
 }
 
 #[test]
-fn a_primary_press_on_a_drag_region_moves_the_window() -> TestResult {
+fn a_primary_press_on_a_drag_region_holds_the_window_without_moving_it() -> TestResult {
     let mut bar = TitleBar::new(offering_all())?;
-    assert_eq!(bar.press_once(PointerButton::Primary), MOVES);
+    assert_eq!(bar.press_once(PointerButton::Primary), HELD);
     assert_eq!(bar.requests.take(), []);
+    Ok(())
+}
+
+#[test]
+fn a_held_press_moves_the_window_once_the_pointer_leaves_the_double_press_reach() -> TestResult {
+    let mut bar = TitleBar::new(offering_all())?;
+    let held = in_bar();
+    assert_eq!(bar.press_once(PointerButton::Primary), HELD);
+    bar.view
+        .input(InputEvent::Move(Point::new(held.x + REPORTED_SLOP, held.y)));
+    assert_eq!(bar.requests.take(), []);
+    bar.view.input(InputEvent::Move(Point::new(
+        held.x + REPORTED_SLOP + 0.5.dp(),
+        held.y,
+    )));
+    assert_eq!(bar.requests.take(), [WindowRequest::BeginMove]);
+    bar.view.input(InputEvent::Move(Point::new(
+        held.x + REPORTED_SLOP * 2.0,
+        held.y,
+    )));
+    assert_eq!(bar.requests.take(), []);
+    Ok(())
+}
+
+#[test]
+fn a_held_press_that_ends_before_the_pointer_leaves_the_double_press_reach_moves_nothing()
+-> TestResult {
+    let beyond_reach = Point::new(in_bar().x + REPORTED_SLOP * 2.0, in_bar().y);
+    let mut bar = TitleBar::new(offering_all())?;
+    for end in [InputEvent::Release(in_bar()), InputEvent::Leave] {
+        assert_eq!(bar.press_once(PointerButton::Primary), HELD);
+        bar.view.input(end);
+        bar.view.input(InputEvent::Move(beyond_reach));
+        assert_eq!(bar.requests.take(), []);
+    }
     Ok(())
 }
 
 #[test]
 fn a_second_primary_press_sooner_than_the_double_press_time_toggles_maximize() -> TestResult {
     let mut bar = TitleBar::new(offering_all())?;
-    assert_eq!(bar.primary_after(Duration::ZERO, in_bar()), MOVES);
+    assert_eq!(bar.primary_after(Duration::ZERO, in_bar()), HELD);
     let second = bar.primary_after(just_before(REPORTED_DOUBLE_PRESS), in_bar());
     assert_eq!(second, REQUESTED);
     assert_eq!(bar.requests.take(), [WindowRequest::SetMaximized(true)]);
@@ -143,42 +179,42 @@ fn a_second_primary_press_sooner_than_the_double_press_time_toggles_maximize() -
         maximized: true,
         ..offering_all()
     });
-    assert_eq!(bar.double_press(), [MOVES, REQUESTED]);
+    assert_eq!(bar.double_press(), [HELD, REQUESTED]);
     assert_eq!(bar.requests.take(), [WindowRequest::SetMaximized(false)]);
     Ok(())
 }
 
 #[test]
-fn a_second_press_once_the_double_press_time_has_passed_moves_the_window_again() -> TestResult {
+fn a_second_press_once_the_double_press_time_has_passed_holds_the_window_again() -> TestResult {
     let mut bar = TitleBar::new(offering_all())?;
-    assert_eq!(bar.primary_after(Duration::ZERO, in_bar()), MOVES);
-    assert_eq!(bar.primary_after(REPORTED_DOUBLE_PRESS, in_bar()), MOVES);
+    assert_eq!(bar.primary_after(Duration::ZERO, in_bar()), HELD);
+    assert_eq!(bar.primary_after(REPORTED_DOUBLE_PRESS, in_bar()), HELD);
     assert_eq!(bar.requests.take(), []);
     Ok(())
 }
 
 #[test]
-fn a_second_press_farther_than_the_slop_from_the_first_moves_the_window_again() -> TestResult {
+fn a_second_press_farther_than_the_slop_from_the_first_holds_the_window_again() -> TestResult {
     let mut bar = TitleBar::new(offering_all())?;
     let first = in_bar();
     let within_slop = Point::new(first.x + REPORTED_SLOP, first.y);
     let beyond_slop = Point::new(within_slop.x + 0.5.dp(), first.y);
-    assert_eq!(bar.primary_after(Duration::ZERO, first), MOVES);
-    assert_eq!(bar.primary_after(soon(), beyond_slop), MOVES);
+    assert_eq!(bar.primary_after(Duration::ZERO, first), HELD);
+    assert_eq!(bar.primary_after(soon(), beyond_slop), HELD);
     assert_eq!(bar.requests.take(), []);
-    assert_eq!(bar.primary_after(REPORTED_DOUBLE_PRESS, first), MOVES);
+    assert_eq!(bar.primary_after(REPORTED_DOUBLE_PRESS, first), HELD);
     assert_eq!(bar.primary_after(soon(), within_slop), REQUESTED);
     assert_eq!(bar.requests.take(), [WindowRequest::SetMaximized(true)]);
     Ok(())
 }
 
 #[test]
-fn a_second_press_stamped_before_the_first_moves_the_window_again() -> TestResult {
+fn a_second_press_stamped_before_the_first_holds_the_window_again() -> TestResult {
     let mut bar = TitleBar::new(offering_all())?;
     let earlier = InputTime(bar.time);
-    assert_eq!(bar.primary_after(soon(), in_bar()), MOVES);
+    assert_eq!(bar.primary_after(soon(), in_bar()), HELD);
     let second = press_window_region(&mut bar.view, in_bar(), PointerButton::Primary, earlier);
-    assert_eq!(second, MOVES);
+    assert_eq!(second, HELD);
     assert_eq!(bar.requests.take(), []);
     Ok(())
 }
@@ -189,14 +225,15 @@ fn a_pointer_moving_farther_than_the_slop_from_the_first_press_breaks_the_pair()
     let first = in_bar();
     let within_slop = Point::new(first.x, first.y + REPORTED_SLOP);
     let beyond_slop = Point::new(first.x, within_slop.y + 0.5.dp());
-    assert_eq!(bar.primary_after(Duration::ZERO, first), MOVES);
+    assert_eq!(bar.primary_after(Duration::ZERO, first), HELD);
     bar.view.input(InputEvent::Move(within_slop));
     assert_eq!(bar.primary_after(soon(), first), REQUESTED);
     assert_eq!(bar.requests.take(), [WindowRequest::SetMaximized(true)]);
-    assert_eq!(bar.primary_after(REPORTED_DOUBLE_PRESS, first), MOVES);
+    assert_eq!(bar.primary_after(REPORTED_DOUBLE_PRESS, first), HELD);
+    bar.view.input(InputEvent::Release(first));
     bar.view.input(InputEvent::Move(beyond_slop));
     bar.view.input(InputEvent::Move(first));
-    assert_eq!(bar.primary_after(soon(), first), MOVES);
+    assert_eq!(bar.primary_after(soon(), first), HELD);
     assert_eq!(bar.requests.take(), []);
     Ok(())
 }
@@ -206,7 +243,7 @@ fn a_third_quick_press_starts_a_new_pair_instead_of_a_second_double_press() -> T
     let mut bar = TitleBar::new(offering_all())?;
     let presses =
         [Duration::ZERO, soon(), soon(), soon()].map(|wait| bar.primary_after(wait, in_bar()));
-    assert_eq!(presses, [MOVES, REQUESTED, MOVES, REQUESTED]);
+    assert_eq!(presses, [HELD, REQUESTED, HELD, REQUESTED]);
     let maximize = WindowRequest::SetMaximized(true);
     assert_eq!(bar.requests.take(), [maximize, maximize]);
     Ok(())
@@ -217,10 +254,10 @@ fn the_host_reported_double_press_time_decides_which_presses_pair() -> TestResul
     let mut bar = TitleBar::new(offering_all())?;
     let shorter = soon() / 2;
     LocalReport::value(&DOUBLE_PRESS, shorter).provide_to(&bar.view);
-    assert_eq!(bar.double_press(), [MOVES, MOVES]);
+    assert_eq!(bar.double_press(), [HELD, HELD]);
     LocalReport::withdrawn(&DOUBLE_PRESS).provide_to(&bar.view);
     LocalReport::value(&DOUBLE_PRESS, REPORTED_DOUBLE_PRESS).provide_to(&bar.view);
-    assert_eq!(bar.double_press(), [MOVES, REQUESTED]);
+    assert_eq!(bar.double_press(), [HELD, REQUESTED]);
     Ok(())
 }
 
@@ -244,19 +281,24 @@ fn a_double_press_does_the_control_the_host_reports_for_it() -> TestResult {
     for (control, requested) in cases {
         let mut bar = TitleBar::new(window)?;
         bar.report(DragRegionPress::DoublePress, Some(control));
-        assert_eq!(bar.double_press(), [MOVES, REQUESTED], "{control:?}");
+        assert_eq!(bar.double_press(), [HELD, REQUESTED], "{control:?}");
         assert_eq!(bar.requests.take(), requested, "{control:?}");
     }
     Ok(())
 }
 
 #[test]
-fn a_double_press_without_a_control_or_with_one_that_needs_an_edge_moves_the_window_again()
+fn a_double_press_without_a_control_or_with_one_that_needs_an_edge_holds_the_window_again()
 -> TestResult {
-    for control in [None, Some(WindowControl::Move), Some(WindowControl::Resize)] {
+    let cases = [
+        (None, HELD),
+        (Some(WindowControl::Move), MOVES),
+        (Some(WindowControl::Resize), HELD),
+    ];
+    for (control, second) in cases {
         let mut bar = TitleBar::new(offering_all())?;
         bar.report(DragRegionPress::DoublePress, control);
-        assert_eq!(bar.double_press(), [MOVES, MOVES], "{control:?}");
+        assert_eq!(bar.double_press(), [HELD, second], "{control:?}");
         assert_eq!(bar.requests.take(), [], "{control:?}");
     }
     Ok(())
@@ -316,7 +358,7 @@ fn a_press_whose_control_the_window_does_not_offer_does_nothing() -> TestResult 
     let only_move = window_offering(WindowCapabilities::new([WindowControl::Move]));
     let mut bar = TitleBar::new(only_move)?;
     bar.report(DragRegionPress::Tertiary, Some(WindowControl::Minimize));
-    assert_eq!(bar.double_press(), [MOVES, MOVES]);
+    assert_eq!(bar.double_press(), [HELD, HELD]);
     assert_eq!(bar.press_once(PointerButton::Secondary), None);
     assert_eq!(bar.press_once(PointerButton::Tertiary), None);
     assert_eq!(bar.requests.take(), []);
@@ -340,11 +382,11 @@ fn a_press_on_a_node_over_the_drag_region_is_left_to_the_node_and_breaks_a_pair(
     }
     assert_eq!(bar.primary_after(soon(), on_button()), None);
     assert_eq!(bar.requests.take(), []);
-    assert_eq!(bar.primary_after(REPORTED_DOUBLE_PRESS, in_bar()), MOVES);
+    assert_eq!(bar.primary_after(REPORTED_DOUBLE_PRESS, in_bar()), HELD);
     assert_eq!(bar.primary_after(Duration::ZERO, on_button()), None);
-    assert_eq!(bar.primary_after(Duration::ZERO, in_bar()), MOVES);
+    assert_eq!(bar.primary_after(Duration::ZERO, in_bar()), HELD);
     assert_eq!(bar.primary_after(Duration::ZERO, below_bar()), None);
-    assert_eq!(bar.primary_after(Duration::ZERO, in_bar()), MOVES);
+    assert_eq!(bar.primary_after(Duration::ZERO, in_bar()), HELD);
     assert_eq!(bar.requests.take(), []);
     Ok(())
 }
@@ -353,10 +395,10 @@ fn a_press_on_a_node_over_the_drag_region_is_left_to_the_node_and_breaks_a_pair(
 fn a_press_of_another_button_between_two_primary_presses_breaks_the_pair() -> TestResult {
     let mut bar = TitleBar::new(offering_all())?;
     bar.report(DragRegionPress::Secondary, None);
-    assert_eq!(bar.primary_after(Duration::ZERO, in_bar()), MOVES);
+    assert_eq!(bar.primary_after(Duration::ZERO, in_bar()), HELD);
     let between = bar.press_after(Duration::ZERO, PointerButton::Secondary, in_bar());
     assert_eq!(between, None);
-    assert_eq!(bar.primary_after(Duration::ZERO, in_bar()), MOVES);
+    assert_eq!(bar.primary_after(Duration::ZERO, in_bar()), HELD);
     assert_eq!(bar.requests.take(), []);
     Ok(())
 }
@@ -374,7 +416,7 @@ fn while_a_modal_is_open_presses_on_a_drag_region_below_it_do_nothing() -> TestR
         });
     })?;
     bar.report(DragRegionPress::Tertiary, Some(WindowControl::Minimize));
-    assert_eq!(bar.double_press(), [MOVES, REQUESTED]);
+    assert_eq!(bar.double_press(), [HELD, REQUESTED]);
     assert_eq!(bar.requests.take(), [WindowRequest::SetMaximized(true)]);
     open.set(true);
     advance(&mut Scene::default(), &mut bar.view, WINDOW_SIZE, 16)?;

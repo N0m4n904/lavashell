@@ -5,6 +5,7 @@ use crate::input::RoutedInput;
 use crate::observers::{HostKey, KeyboardFocus};
 use crate::view_actor::ViewError;
 use lavashell_core::surface::SurfaceId;
+use lavashell_core::view::View;
 use lavashell_platform::{
     DeviceEvent, KeyAction, KeyboardDevice, PlatformRequest, PressState, RenderedPlatform,
 };
@@ -89,8 +90,11 @@ impl<P: RenderedPlatform> ViewActor<P> {
                 interactive_control = InteractiveWindowControl::Begins;
             }
         }
+        let held_for_move =
+            (self.surfaces.records().open_view(surface)).is_some_and(View::holds_window_for_move);
         if let Some(press) = press
             && interactive_control == InteractiveWindowControl::NotBegun
+            && !held_for_move
         {
             let _a_press_starts_no_drag =
                 (self.transfers.drags).track_gesture(surface, &press, self.surfaces.records_mut());

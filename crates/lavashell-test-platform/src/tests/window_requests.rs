@@ -144,12 +144,18 @@ fn a_right_click_opens_the_window_menu_with_the_serial_of_its_press() -> TestRes
 }
 
 #[test]
-fn the_test_platform_records_the_move_started_by_a_press_in_a_drag_region() -> TestResult {
+fn the_test_platform_records_the_move_started_by_a_press_dragged_across_a_drag_region() -> TestResult
+{
     let app = app(|ui| {
         let whole_window = Modifier::new().window_region(WindowRegion::Drag);
         ui.spacer(100.dp(), 100.dp(), whole_window);
     })?;
-    let script = pressing(PointerButton::Primary, Point::new(21.dp(), 23.dp()))?;
+    let script = pressing(PointerButton::Primary, Point::new(21.dp(), 23.dp()))?.report(
+        DeviceEvent::PointerMotion {
+            pointer: PRESS.pointer,
+            at: Point::new(61.dp(), 23.dp()),
+        },
+    );
     let (ran, frames) = script.serve(|host| {
         run::<TestPlatform<HostBackend>>(app, crate::registered_store(), |registered| {
             ScriptedSetup { host, registered }

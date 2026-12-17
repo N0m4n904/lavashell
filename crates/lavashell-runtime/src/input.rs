@@ -64,7 +64,11 @@ impl RoutedInput {
                     let request = begin_window_grab(surface, press, grab);
                     Some(PlatformRequest::WindowControl(request))
                 }
-                Some(WindowRegionPress::Requested | WindowRegionPress::Intercepted) => None,
+                Some(
+                    WindowRegionPress::HeldForMove
+                    | WindowRegionPress::Requested
+                    | WindowRegionPress::Intercepted,
+                ) => None,
                 None => (InputEvent::pressed_by(button, at)).and_then(|input| {
                     deliver_input(records, cursors, surface, input, Some(press.pointer))
                 }),

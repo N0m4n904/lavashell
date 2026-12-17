@@ -16,6 +16,15 @@ pub(crate) fn route_window_request(
 ) -> Option<WindowRequestRoute> {
     use WindowRequestRoute::{CloseSurface, Platform};
     match request {
+        WindowRequest::BeginMove => match last_press {
+            Some(InputPress::Pointer(press)) => {
+                Some(Platform(WindowControlRequest::BeginMove { surface, press }))
+            }
+            Some(InputPress::Key(_)) | None => {
+                log::warn!("{surface:?} does not move: no pointer press on it is known");
+                None
+            }
+        },
         WindowRequest::SetMaximized(maximized) => {
             Some(Platform(WindowControlRequest::SetMaximized {
                 surface,
