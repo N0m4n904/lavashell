@@ -428,6 +428,7 @@ fn updated(side: i32) -> [Sent; 2] {
 fn updated_on(output: OutputId, size: Size, refresh: Duration) -> [Sent; 2] {
     let monitor = MonitorInfo {
         name: None,
+        description: None,
         size,
         physical_size: None,
     };

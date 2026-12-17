@@ -32,6 +32,7 @@ fn standalone(layer: Layer) -> Layers {
 fn info(width: i32) -> MonitorInfo {
     MonitorInfo {
         name: Some("left".to_owned()),
+        description: None,
         size: Size::new(width.dp(), 1080.dp()),
         physical_size: None,
     }

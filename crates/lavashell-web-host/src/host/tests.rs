@@ -86,6 +86,7 @@ fn monitor(width: f64, height: f64) -> Seen {
         OUTPUT,
         MonitorInfo {
             name: None,
+            description: None,
             size: Size::new(Dp::new(width), Dp::new(height)),
             physical_size: None,
         },

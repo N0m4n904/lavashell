@@ -14,6 +14,7 @@ const THIRD: OutputId = OutputId(3);
 fn monitor(width: i32) -> MonitorInfo {
     MonitorInfo {
         name: Some("left".to_owned()),
+        description: None,
         size: Size::new(width.dp(), 1080.dp()),
         physical_size: None,
     }

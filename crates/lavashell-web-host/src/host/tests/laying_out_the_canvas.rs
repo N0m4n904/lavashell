@@ -61,6 +61,7 @@ fn a_new_device_pixel_ratio_changes_the_density_and_forgets_the_refresh() -> Tes
                 OUTPUT,
                 MonitorInfo {
                     name: None,
+                    description: None,
                     size: Size::new(Dp::new(400.0), Dp::new(300.0)),
                     physical_size: None,
                 }

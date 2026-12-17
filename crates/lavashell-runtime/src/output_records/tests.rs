@@ -14,6 +14,7 @@ const SLOW: Duration = Duration::from_millis(17);
 fn info(name: &str, width: i32) -> MonitorInfo {
     MonitorInfo {
         name: Some(name.to_owned()),
+        description: None,
         size: Size::new(width.dp(), 1080.dp()),
         physical_size: Some(PhysicalSize {
             width: Millimetres(600.0),

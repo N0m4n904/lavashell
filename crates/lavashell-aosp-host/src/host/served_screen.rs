@@ -434,6 +434,7 @@ impl<P: NativeApi> ServedScreen<P> {
         } = self.display;
         let monitor = MonitorInfo {
             name: None,
+            description: None,
             size: Size::from_px(width, height, density),
             physical_size: None,
         };

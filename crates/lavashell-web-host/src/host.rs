@@ -102,6 +102,7 @@ impl WebHost {
         if earlier.map(|earlier| earlier.viewport()) != Some(viewport) {
             let monitor = MonitorInfo {
                 name: None,
+                description: None,
                 size: viewport.size,
                 physical_size: None,
             };

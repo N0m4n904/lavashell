@@ -53,6 +53,7 @@ pub(crate) fn monitor_info(info: &OutputInfo) -> Option<MonitorInfo> {
     let (width, height) = logical_size(info.logical_size, &info.modes, info.scale_factor)?;
     Some(MonitorInfo {
         name: info.name.clone(),
+        description: info.description.clone(),
         size: Size::new(Dp::new(width.into()), Dp::new(height.into())),
         physical_size: physical_size(info.physical_size),
     })

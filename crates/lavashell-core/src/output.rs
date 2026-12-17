@@ -118,6 +118,7 @@ pub struct PhysicalSize {
 #[derive(Clone, Debug, PartialEq)]
 pub struct MonitorInfo {
     pub name: Option<String>,
+    pub description: Option<String>,
     pub size: Size,
     pub physical_size: Option<PhysicalSize>,
 }

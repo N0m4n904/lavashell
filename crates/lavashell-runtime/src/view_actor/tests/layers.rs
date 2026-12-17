@@ -21,6 +21,7 @@ fn views_showing(shown: &State<bool>) -> Result<Views, TestError> {
 fn monitor(name: &str) -> MonitorInfo {
     MonitorInfo {
         name: Some(name.to_owned()),
+        description: None,
         size: Size::new(1920.dp(), 1080.dp()),
         physical_size: None,
     }
