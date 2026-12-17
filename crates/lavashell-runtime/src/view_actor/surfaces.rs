@@ -19,7 +19,11 @@ use lavashell_platform::{
 };
 
 impl<P: RenderedPlatform> ViewActor<P> {
-    pub(super) fn open_window(&mut self, window: Window, mut view: View) -> Result<(), ViewError> {
+    pub(super) fn open_window(
+        &mut self,
+        window: Window,
+        mut view: View,
+    ) -> Result<SurfaceId, ViewError> {
         self.provide_locals_and_clock(&view);
         let spec = window.spec(&mut view, &mut self.shaper.opening())?;
         let opening = Opening {
@@ -28,8 +32,7 @@ impl<P: RenderedPlatform> ViewActor<P> {
             accessible_name: Some(window.title),
             composition_order: 0,
         };
-        let _opened_surface_is_not_needed = self.open_surface(spec, view, opening)?;
-        Ok(())
+        self.open_surface(spec, view, opening)
     }
 
     pub(super) fn open_layer(
@@ -118,6 +121,13 @@ impl<P: RenderedPlatform> ViewActor<P> {
         Ok(id)
     }
 
+    pub(super) fn close_surface(&mut self, surface: SurfaceId) -> Result<(), ViewError> {
+        match self.surfaces.close(surface) {
+            Some(destroy) => self.execute_surface_request(destroy),
+            None => Ok(()),
+        }
+    }
+
     pub(super) fn execute_surface_requests(&mut self) -> Result<(), ViewError> {
         (self.surfaces.take_requests())
             .into_iter()
@@ -147,6 +157,7 @@ impl<P: RenderedPlatform> ViewActor<P> {
         }
         self.outputs.forget_lock_surface(id);
         self.layers.forget_surface(id);
+        self.keyed_windows.forget_surface(id);
         self.action_queue.forget_surface(id);
         self.shaper.forget_surface(id);
         Ok(())

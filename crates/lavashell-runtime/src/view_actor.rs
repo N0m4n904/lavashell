@@ -9,6 +9,7 @@ mod facts;
 mod frames;
 mod hosted;
 mod input;
+mod keyed_windows;
 mod layers;
 mod open_surfaces;
 mod outputs;
@@ -27,6 +28,7 @@ pub(crate) use stop::{StopInputs, Stopping, ViewEnd, ViewStop};
 use crate::controls_actor::ControlsOutput;
 use crate::frame_work_hints::FrameWorkHintSessions;
 use crate::input::InputRouter;
+use crate::keyed_windows::KeyedWindows;
 use crate::layers::Layers;
 use crate::observers::Observers;
 use crate::platform_facts::FactsInbox;
@@ -168,6 +170,7 @@ pub(crate) struct ViewActor<P: RenderedPlatform> {
     platform: PlatformFacts,
     surfaces: OpenSurfaces,
     built: BTreeMap<SurfaceId, Arc<BuiltSurface>>,
+    keyed_windows: KeyedWindows,
     layers: Layers,
     outputs: Outputs,
     actors: Actors<P>,
@@ -232,6 +235,7 @@ impl<P: RenderedPlatform> ViewActor<P> {
         let RuntimeSetup {
             platform,
             surfaces,
+            keyed_windows,
             layers_per_output,
             session_lock,
             renderer: renderer_choices,
@@ -283,6 +287,7 @@ impl<P: RenderedPlatform> ViewActor<P> {
             platform,
             surfaces: OpenSurfaces::new(&preference_overrides, offered, hosted),
             built: BTreeMap::new(),
+            keyed_windows,
             layers: Layers::new(layers_per_output),
             outputs: Outputs::new(host),
             actors,
@@ -339,12 +344,13 @@ impl<P: RenderedPlatform> ViewActor<P> {
             match surface {
                 SurfaceSetup::Window(window, view) => {
                     self.update_layers()?;
-                    self.open_window(window, *view)?;
+                    self.open_window(window, *view).map(drop)?;
                 }
                 SurfaceSetup::Panel(layer) => self.layers.add(layer),
             }
         }
         self.update_layers()?;
+        self.update_keyed_windows()?;
         if let Some(configuration) = session_lock {
             self.start_lock(configuration)?;
         }
@@ -353,6 +359,7 @@ impl<P: RenderedPlatform> ViewActor<P> {
 
     fn turn(&mut self) -> Result<(), ViewError> {
         self.update_layers()?;
+        self.update_keyed_windows()?;
         self.update_panels()?;
         self.update_lock()?;
         self.render()?;
@@ -441,6 +448,7 @@ impl<P: RenderedPlatform> ViewActor<P> {
 
     fn finished(&mut self) -> bool {
         let anything_open = self.layers.keeps_run_going()
+            || !self.keyed_windows.is_empty()
             || self.outputs.keeps_run_going()
             || self.surfaces.records().any_open();
         (self.run_end).finished(self.clock.now(), anything_open)

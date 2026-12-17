@@ -1,6 +1,5 @@
 // SPDX-License-Identifier: GPL-3.0-only
-use lavashell_core::geometry::Size;
-use lavashell_core::units::NumberError;
+use crate::window::WindowSizeRefusal;
 
 #[derive(Debug, thiserror::Error)]
 pub enum SetupError {
@@ -8,16 +7,6 @@ pub enum SetupError {
     SessionLockConfigured,
     #[error("the app has a per-output layer factory already")]
     OutputLayersConfigured,
-    #[error("the window size {size:?} is not finite or is not above zero")]
-    WindowSize {
-        size: Size,
-        #[source]
-        source: NumberError,
-    },
-    #[error("the minimum window size {size:?} is not finite or is below zero")]
-    MinimumWindowSize {
-        size: Size,
-        #[source]
-        source: NumberError,
-    },
+    #[error(transparent)]
+    WindowSize(#[from] WindowSizeRefusal),
 }

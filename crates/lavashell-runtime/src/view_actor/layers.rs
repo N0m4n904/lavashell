@@ -8,9 +8,7 @@ impl<P: RenderedPlatform> ViewActor<P> {
     pub(super) fn update_layers(&mut self) -> Result<(), ViewError> {
         let LayerChanges { closed, opening } = self.layers.changes();
         for surface in closed {
-            if let Some(destroy) = self.surfaces.close(surface) {
-                self.execute_surface_request(destroy)?;
-            }
+            self.close_surface(surface)?;
         }
         for LayerOpening { slot, layer } in opening {
             let surface = self.open_layer(&layer, slot.output())?;

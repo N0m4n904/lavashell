@@ -6,6 +6,7 @@ use crate::controls_actor::PlatformControlsError;
 use crate::drag::Drags;
 use crate::hosted_views::HostedViews;
 use crate::input::InputFilter;
+use crate::keyed_windows::KeyedWindows;
 use crate::layer_surface::LayerSurface;
 use crate::layers::{Layer, LayersPerOutput};
 use crate::observers::Observers;
@@ -45,6 +46,7 @@ pub(crate) enum SurfaceSetup {
 pub(crate) struct RuntimeSetup {
     pub platform: PlatformFacts,
     pub surfaces: Vec<SurfaceSetup>,
+    pub keyed_windows: KeyedWindows,
     pub layers_per_output: Option<LayersPerOutput>,
     pub session_lock: Option<LockConfiguration>,
     pub renderer: RendererChoices,
@@ -87,7 +89,10 @@ impl RuntimeSetup {
     }
 
     pub fn has_surfaces(&self) -> bool {
-        !self.surfaces.is_empty() || self.layers_per_output.is_some() || self.session_lock.is_some()
+        !self.surfaces.is_empty()
+            || !self.keyed_windows.is_empty()
+            || self.layers_per_output.is_some()
+            || self.session_lock.is_some()
     }
 }
 

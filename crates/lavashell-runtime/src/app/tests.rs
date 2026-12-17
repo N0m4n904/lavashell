@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use crate::test_error::TestResult;
+use crate::window::WindowSizeRefusal;
 use lavashell_core::geometry::Size;
 use lavashell_core::units::{Dp, DpExt, NumberError};
 
@@ -18,18 +19,18 @@ fn a_window_size_must_be_finite_and_above_zero() {
     let flat = window("flat").size(100.dp(), Dp::ZERO);
     assert!(matches!(
         app.window(flat, |_| {}),
-        Err(SetupError::WindowSize {
+        Err(SetupError::WindowSize(WindowSizeRefusal::Size {
             size,
             source: NumberError::OutOfRange,
-        }) if size == Size::new(100.dp(), Dp::ZERO)
+        })) if size == Size::new(100.dp(), Dp::ZERO)
     ));
     let endless = window("endless").size(Dp::INFINITY, 100.dp());
     assert!(matches!(
         app.window(endless, |_| {}),
-        Err(SetupError::WindowSize {
+        Err(SetupError::WindowSize(WindowSizeRefusal::Size {
             source: NumberError::NotFinite,
             ..
-        })
+        }))
     ));
     assert!(!app.setup.has_surfaces());
 }
@@ -40,10 +41,10 @@ fn a_minimum_window_size_must_be_finite_and_at_least_zero() {
     let negative = window("negative").min_size(-1.dp(), 10.dp());
     assert!(matches!(
         app.window(negative, |_| {}),
-        Err(SetupError::MinimumWindowSize {
+        Err(SetupError::WindowSize(WindowSizeRefusal::MinimumSize {
             source: NumberError::Negative,
             ..
-        })
+        }))
     ));
     assert!(!app.setup.has_surfaces());
 }

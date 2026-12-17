@@ -3,6 +3,7 @@ use crate::clipboard::{Clipboard, ClipboardTransfers};
 use crate::drag::{DragGesture, DragRequest, Drags, DropEvent};
 use crate::frame_report::FrameReport;
 use crate::hosted_views::HostedViews;
+use crate::keyed_windows::KeyedWindows;
 use crate::layer_surface::LayerSurface;
 use crate::layers::{Layer, LayersPerOutput};
 use crate::observers::{HostKey, KeyboardFocus, Observers};
@@ -12,6 +13,7 @@ use crate::run::{RuntimeSetup, SurfaceSetup};
 use crate::run_end::RunEnd;
 use crate::session_lock::{LockConfiguration, SessionLock};
 use crate::view_actions::{ActionQueue, ViewActions};
+use crate::view_definition::ViewDefinition;
 use crate::view_messages::{MessageSender, ViewMessages};
 use crate::watches::Watches;
 use crate::window::Window;
@@ -33,6 +35,7 @@ use lavashell_renderer::{
     DamageMode, FontRegistrationError, Fonts, FrameTiming, PacketCaching, Shaders,
 };
 use lavashell_store::Store;
+use std::collections::BTreeSet;
 use std::time::Duration;
 
 mod error;
@@ -179,6 +182,7 @@ impl App {
         let setup = RuntimeSetup {
             platform: PlatformFacts::default(),
             surfaces: Vec::new(),
+            keyed_windows: KeyedWindows::default(),
             layers_per_output: None,
             session_lock: None,
             renderer,
@@ -305,21 +309,23 @@ impl App {
         window: Window,
         compose: impl FnMut(&mut Ui) + 'static,
     ) -> Result<(), SetupError> {
-        if let Some(size) = window.size
-            && let Err(source) = size.to_positive()
-        {
-            return Err(SetupError::WindowSize { size, source });
-        }
-        if let Some(size) = window.min_size
-            && let Err(source) = size.to_non_negative()
-        {
-            return Err(SetupError::MinimumWindowSize { size, source });
-        }
+        window.check_sizes()?;
         self.setup.surfaces.push(SurfaceSetup::Window(
             window,
             Box::new(View::new(self.setup.platform.clone(), compose)),
         ));
         Ok(())
+    }
+
+    pub fn windows_for<K: Ord + Clone + 'static, C: FnMut(&mut Ui) + 'static>(
+        &mut self,
+        keys: impl Fn() -> BTreeSet<K> + 'static,
+        mut window: impl FnMut(&K) -> (Window, C) + 'static,
+    ) {
+        self.setup.keyed_windows.add(keys, move |key| {
+            let (window, compose) = window(key);
+            (window, ViewDefinition::new(compose))
+        });
     }
 
     pub fn layer(&mut self, surface: LayerSurface, compose: impl FnMut(&mut Ui) + 'static) {

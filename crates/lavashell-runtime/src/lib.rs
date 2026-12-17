@@ -19,6 +19,7 @@ pub mod frame_report;
 mod frame_work_hints;
 mod hosted_views;
 mod input;
+mod keyed_windows;
 pub mod layer_surface;
 mod layers;
 mod lifecycle;

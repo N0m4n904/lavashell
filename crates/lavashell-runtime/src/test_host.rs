@@ -5,6 +5,7 @@ use crate::drag::Drags;
 use crate::drive::threads::drive;
 use crate::frame_report::FrameReport;
 use crate::hosted_views::HostedViews;
+use crate::keyed_windows::KeyedWindows;
 use crate::layer_surface::LayerSurface;
 use crate::layers::Layer;
 use crate::observers::Observers;
@@ -164,6 +165,7 @@ pub(crate) fn runtime_setup(surfaces: Vec<SurfaceSetup>) -> RuntimeSetup {
     RuntimeSetup {
         platform: lavashell_test_fixtures::facts(),
         surfaces,
+        keyed_windows: KeyedWindows::default(),
         layers_per_output: None,
         session_lock: None,
         renderer: RendererChoices::new(),

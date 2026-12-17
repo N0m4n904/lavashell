@@ -31,6 +31,22 @@ impl OpeningSize {
     }
 }
 
+#[derive(Debug, thiserror::Error)]
+pub enum WindowSizeRefusal {
+    #[error("the window size {size:?} is not finite or is not above zero")]
+    Size {
+        size: Size,
+        #[source]
+        source: NumberError,
+    },
+    #[error("the minimum window size {size:?} is not finite or is below zero")]
+    MinimumSize {
+        size: Size,
+        #[source]
+        source: NumberError,
+    },
+}
+
 #[derive(Clone)]
 pub struct Window {
     pub title: String,
@@ -132,6 +148,20 @@ impl Window {
     pub fn opening_size(mut self, width: PositiveDp, height: PositiveDp) -> Self {
         self.opening_size = OpeningSize { width, height };
         self
+    }
+
+    pub(crate) fn check_sizes(&self) -> Result<(), WindowSizeRefusal> {
+        if let Some(size) = self.size
+            && let Err(source) = size.to_positive()
+        {
+            return Err(WindowSizeRefusal::Size { size, source });
+        }
+        if let Some(size) = self.min_size
+            && let Err(source) = size.to_non_negative()
+        {
+            return Err(WindowSizeRefusal::MinimumSize { size, source });
+        }
+        Ok(())
     }
 
     pub(crate) fn spec(
