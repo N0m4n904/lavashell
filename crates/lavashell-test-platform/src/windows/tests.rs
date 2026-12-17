@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::*;
 use lavashell_core::FlagSet;
-use lavashell_core::window::Edges;
+use lavashell_core::window::{Edges, WindowActivation};
 use lavashell_platform::{OutputId, WindowRole};
 
 fn window(placement: WindowPlacement) -> Role {
@@ -26,6 +26,7 @@ fn an_opened_window_is_fullscreen_as_requested_and_offers_every_control() {
     let opened = placements.map(|placement| opened_window_state(&window(placement)));
     let expected = [true, true, false].map(|fullscreen| {
         Some(WindowState {
+            activation: WindowActivation::Inactive,
             maximized: false,
             fullscreen,
             tiled: Edges::default(),

@@ -159,8 +159,8 @@ pub mod prelude {
     };
     pub use lavashell_core::window::{
         Edge, Edges, ExportedIdentifierRefusal, ExportedWindowIdentifier, ResizeEdge, WINDOW,
-        WindowCapabilities, WindowControl, WindowHandle, WindowRegion, WindowRequest,
-        WindowRequestRefusal, WindowState,
+        WindowActivation, WindowCapabilities, WindowControl, WindowHandle, WindowRegion,
+        WindowRequest, WindowRequestRefusal, WindowState,
     };
     pub use lavashell_core::{FlagSet, constant, cubic_bezier, spring};
     pub use lavashell_ids::{IdsExhausted, UniqueId};

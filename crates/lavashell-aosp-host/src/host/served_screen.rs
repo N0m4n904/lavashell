@@ -21,7 +21,7 @@ use lavashell_core::input_method::TextSession;
 use lavashell_core::output::MonitorInfo;
 use lavashell_core::prelude::{PixelSize, Size};
 use lavashell_core::surface::SurfaceId;
-use lavashell_core::window::{Edges, WindowState};
+use lavashell_core::window::{Edges, WindowActivation, WindowState};
 use lavashell_platform::{
     AccessibilityRequest, CreateRefusal, DisplayFrameTiming, InputSerial, InputSerials,
     OutputEvent, OutputId, PlatformEvent, PointerDevice, Role, SurfaceAttachment, SurfaceEvent,
@@ -486,6 +486,7 @@ fn window_size<P: NativeApi>(window: &NativeWindow<P>) -> Result<PixelSize, Aosp
 
 fn display_filling_window(role: &Role) -> Option<WindowState> {
     matches!(role, Role::Window(_)).then(|| WindowState {
+        activation: WindowActivation::Active,
         tiled: Edges::all(),
         ..WindowState::default()
     })

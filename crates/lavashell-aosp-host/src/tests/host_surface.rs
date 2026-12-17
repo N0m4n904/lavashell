@@ -35,7 +35,7 @@ use lavashell_core::surface::SurfaceId;
 use lavashell_core::ui::{PointerKind, TouchId};
 use lavashell_core::units::{DpPerSecond, Positive};
 use lavashell_core::view::{Cursor, TouchSample};
-use lavashell_core::window::{Edges, WindowCapabilities, WindowState};
+use lavashell_core::window::{Edges, WindowActivation, WindowCapabilities, WindowState};
 use lavashell_ids::IdsExhausted;
 use lavashell_platform::{
     AccessibilityEvent, CreateRefusal, DeviceEvent, DisplayFrameTiming, InputRequest, OutputEvent,
@@ -540,6 +540,7 @@ fn served(
 
 fn configured(surface: SurfaceId, width: i32, height: i32) -> Sent {
     let display_filling = WindowState {
+        activation: WindowActivation::Active,
         maximized: false,
         fullscreen: false,
         tiled: Edges::all(),

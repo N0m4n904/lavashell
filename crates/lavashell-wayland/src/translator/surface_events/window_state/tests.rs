@@ -13,10 +13,11 @@ fn configure(state: XdgState, capabilities: WindowManagerCapabilities) -> Window
 #[test]
 fn a_maximized_configure_reads_into_its_state_and_offered_controls() {
     let maximized = configure(
-        XdgState::MAXIMIZED | XdgState::TILED_LEFT | XdgState::SUSPENDED,
+        XdgState::ACTIVATED | XdgState::MAXIMIZED | XdgState::TILED_LEFT | XdgState::SUSPENDED,
         WindowManagerCapabilities::MINIMIZE | WindowManagerCapabilities::WINDOW_MENU,
     );
     let expected = WindowState {
+        activation: WindowActivation::Active,
         maximized: true,
         fullscreen: false,
         tiled: Edges::new([Edge::Left]),
@@ -37,6 +38,7 @@ fn a_fullscreen_configure_reads_into_its_state_and_offered_controls() {
         WindowManagerCapabilities::MAXIMIZE | WindowManagerCapabilities::FULLSCREEN,
     );
     let expected = WindowState {
+        activation: WindowActivation::Inactive,
         maximized: false,
         fullscreen: true,
         tiled: Edges::new([Edge::Top, Edge::Right, Edge::Bottom]),

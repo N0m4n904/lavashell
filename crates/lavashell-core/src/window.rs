@@ -38,7 +38,15 @@ flag_set!(
 );
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum WindowActivation {
+    Active,
+    #[default]
+    Inactive,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct WindowState {
+    pub activation: WindowActivation,
     pub maximized: bool,
     pub fullscreen: bool,
     pub tiled: Edges,
