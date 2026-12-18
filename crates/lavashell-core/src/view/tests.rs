@@ -400,6 +400,8 @@ mod canvas_leaf_isolation;
 mod input_filter_masks;
 #[path = "tests/moved_leaving_shared.rs"]
 mod moved_leaving_shared;
+#[path = "tests/pixel_aligned_leaves.rs"]
+mod pixel_aligned_leaves;
 #[path = "tests/placed_roots.rs"]
 mod placed_roots;
 #[path = "tests/placed_shared.rs"]

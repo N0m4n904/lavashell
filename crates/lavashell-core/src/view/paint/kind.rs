@@ -1,13 +1,13 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use super::{Inherited, Source};
 use crate::geometry::{Point, Rect};
-use crate::scene::tree::{ImageLeaf, StreamLeaf};
-use crate::scene::{DrawCommand, Drawing, TextStyle, Transform};
+use crate::scene::tree::{ImageLeaf, Slot, StreamLeaf, TranslationAlignment};
+use crate::scene::{Affine, DrawCommand, Drawing, TextStyle, Transform};
 use crate::text_edit::FieldGeometry;
 use crate::ui::{NodeId, NodeImage, NodeKind};
 use crate::units::Dp;
 use crate::view::field::{FieldFocus, TextMove};
-use crate::view::output::{Painted, PaintedLeaf};
+use crate::view::output::{GroupId, Painted, PaintedLeaf};
 use crate::view::transition::TextBlend;
 use crate::view::{Hit, HitClip, PaintedHit, TextMeasurer, TextTarget, View};
 use std::rc::Rc;
@@ -57,12 +57,10 @@ impl View {
             NodeKind::Icon {
                 icon, color, style, ..
             } => {
-                icon.paint(
-                    rect,
-                    colored(*color),
-                    *style,
-                    self.painting.canvas.commands(),
-                );
+                let (icon, color, style) = (*icon, colored(*color), *style);
+                self.paint_on_pixels(index, rect, transform, |view, rect| {
+                    icon.paint(rect, color, style, view.painting.canvas.commands());
+                });
             }
             NodeKind::Canvas {
                 draw, draw_context, ..
@@ -91,17 +89,20 @@ impl View {
                 ..
             } => {
                 let owner = Some(self.nodes[index].id);
-                let leaf = match image {
-                    NodeImage::Decoded(image) => PaintedLeaf::Image {
-                        owner,
-                        leaf: ImageLeaf::fitted(image.clone(), rect, *fit, *viewport),
-                    },
-                    NodeImage::Stream(image) => PaintedLeaf::Stream {
-                        owner,
-                        leaf: StreamLeaf::fitted(image.clone(), rect, *fit, *viewport),
-                    },
-                };
-                self.painting.canvas.nest(Painted::Leaf(leaf));
+                let (image, fit, viewport) = (image.clone(), *fit, *viewport);
+                self.paint_on_pixels(index, rect, transform, |view, rect| {
+                    let leaf = match image {
+                        NodeImage::Decoded(image) => PaintedLeaf::Image {
+                            owner,
+                            leaf: ImageLeaf::fitted(image, rect, fit, viewport),
+                        },
+                        NodeImage::Stream(image) => PaintedLeaf::Stream {
+                            owner,
+                            leaf: StreamLeaf::fitted(image, rect, fit, viewport),
+                        },
+                    };
+                    view.painting.canvas.nest(Painted::Leaf(leaf));
+                });
             }
             NodeKind::Graft { namespace, .. } => {
                 self.paint_graft(index, *namespace, rect, transform, &inside);
@@ -111,6 +112,25 @@ impl View {
             }
             NodeKind::Container(_) | NodeKind::Spacer(_) => {}
         }
+    }
+
+    fn paint_on_pixels(
+        &mut self,
+        index: usize,
+        rect: Rect,
+        transform: Transform,
+        paint: impl FnOnce(&mut Self, Rect),
+    ) {
+        let origin = Point::new(rect.x, rect.y);
+        let open = self.open_aligned_group(
+            GroupId::Pixels(self.nodes[index].id),
+            Slot::Value(Affine::translate(origin)),
+            Slot::Value(1.0),
+            TranslationAlignment::Pixel,
+            transform,
+        );
+        paint(self, Rect::new(Dp::ZERO, Dp::ZERO, rect.width, rect.height));
+        self.close_group(open);
     }
 
     fn paint_text(

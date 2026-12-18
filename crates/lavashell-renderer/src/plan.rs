@@ -106,6 +106,13 @@ struct GroupState {
     visible: Option<VisibleArea>,
     in_filter: bool,
     skip_children: bool,
+    snapped_by: DeviceShift,
+}
+
+#[derive(Clone, Copy, Default)]
+struct DeviceShift {
+    x: f64,
+    y: f64,
 }
 
 struct Walk<'p, 'a> {
@@ -115,6 +122,7 @@ struct Walk<'p, 'a> {
     pixel: Dp,
     in_filter: bool,
     skip_children: bool,
+    snapped_by: DeviceShift,
     cache: SurfacePacketCache<'p>,
     steps: Vec<Planned<'a>>,
 }
@@ -137,6 +145,7 @@ pub(crate) fn plan<'a>(
         pixel,
         in_filter: false,
         skip_children: false,
+        snapped_by: DeviceShift::default(),
         cache: cache.surface(recorder.surface),
         steps: Vec::with_capacity(capacity),
     };
@@ -220,13 +229,15 @@ impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
             visible: self.visible,
             in_filter: self.in_filter,
             skip_children: self.skip_children,
+            snapped_by: self.snapped_by,
         };
         if self.skip_children {
             return saved;
         }
         let output = self.dp_to_output.then(group.world);
         if group.snaps_translation {
-            group.values.transform = snap_translation_to_pixels(group.values.transform, output);
+            (group.values.transform, self.snapped_by) =
+                snap_translation_to_pixels(group.values.transform, output, self.snapped_by);
         }
         let placement = LeafPlacement {
             pixels_per_dp: output.stretch(),
@@ -272,6 +283,7 @@ impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
             visible: self.visible,
             in_filter: self.in_filter,
             skip_children: self.skip_children,
+            snapped_by: self.snapped_by,
         }
     }
 
@@ -358,6 +370,7 @@ impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
         self.visible = saved.visible;
         self.in_filter = saved.in_filter;
         self.skip_children = saved.skip_children;
+        self.snapped_by = saved.snapped_by;
         if let Some(start) = saved.step {
             let children = self.steps.len() - start - 1;
             if children == 0
@@ -376,7 +389,11 @@ impl<'a> PaintVisitor<'a> for Walk<'_, 'a> {
     }
 }
 
-fn snap_translation_to_pixels(transform: Affine, output: Affine) -> Affine {
+fn snap_translation_to_pixels(
+    transform: Affine,
+    output: Affine,
+    snapped_by: DeviceShift,
+) -> (Affine, DeviceShift) {
     let unit = 1.0_f64.to_bits();
     let is_pure_translation = transform.xx.to_bits() == unit
         && transform.xy == 0.0
@@ -385,14 +402,26 @@ fn snap_translation_to_pixels(transform: Affine, output: Affine) -> Affine {
     let is_axis_aligned_output =
         output.xy == 0.0 && output.yx == 0.0 && output.xx != 0.0 && output.yy != 0.0;
     if !is_pure_translation || !is_axis_aligned_output {
-        return transform;
+        return (transform, snapped_by);
     }
-    let tx = (transform.translation.x.get() * output.xx).round() / output.xx;
-    let ty = (transform.translation.y.get() * output.yy).round() / output.yy;
+    let to_pixel = |origin: f64| origin.round() - origin;
+    let shift = DeviceShift {
+        x: to_pixel(output.translation.x.get() + snapped_by.x),
+        y: to_pixel(output.translation.y.get() + snapped_by.y),
+    };
+    let tx = transform.translation.x.get() + shift.x / output.xx;
+    let ty = transform.translation.y.get() + shift.y / output.yy;
     if tx.is_finite() && ty.is_finite() {
-        Affine::translate(Point::new(Dp::new(tx), Dp::new(ty)))
+        let snapped = DeviceShift {
+            x: snapped_by.x + shift.x,
+            y: snapped_by.y + shift.y,
+        };
+        (
+            Affine::translate(Point::new(Dp::new(tx), Dp::new(ty))),
+            snapped,
+        )
     } else {
-        transform
+        (transform, snapped_by)
     }
 }
 

@@ -17,11 +17,11 @@ fn painted(scene: &Scene) -> Vec<Painted> {
         .map(|leaf| match leaf.content {
             LeafContent::Packet(_) => Painted::Commands,
             LeafContent::Image(image) => Painted::Image {
-                destination: image.destination(),
+                destination: leaf.world.map_rect(image.destination()),
                 frame: image.frame(),
             },
             LeafContent::Stream(stream) => Painted::Stream {
-                destination: stream.destination(),
+                destination: leaf.world.map_rect(stream.destination()),
                 generation: stream.image().generation,
             },
         })

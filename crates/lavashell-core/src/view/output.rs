@@ -106,6 +106,7 @@ pub(super) enum GroupId {
     Content(NodeId),
     Above(NodeId),
     Flight(NodeId),
+    Pixels(NodeId),
 }
 
 pub(super) fn placed_at(position: Point) -> Group {
