@@ -4,6 +4,10 @@ use lavashell_core::surface::SurfaceId;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FocusGrabRequest {
     Acquire(SurfaceId),
+    Admit {
+        grabbing: SurfaceId,
+        admitted: SurfaceId,
+    },
     Release(SurfaceId),
 }
 

@@ -68,7 +68,12 @@ impl<P: RenderedPlatform> ViewActor<P> {
             composition_order: options.composition_order,
         };
         let id = self.open_surface(spec, view, opening)?;
-        self.surfaces.add_panel(id, panel, options.focus_grab)?;
+        (self.surfaces).add_panel(
+            id,
+            panel,
+            options.focus_grab,
+            options.admitted_to_focus_grab,
+        )?;
         Ok(id)
     }
 

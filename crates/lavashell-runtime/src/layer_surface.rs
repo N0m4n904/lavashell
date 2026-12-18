@@ -28,6 +28,7 @@ impl Visibility {
 pub struct LayerSurface {
     pub composition_order: i32,
     pub focus_grab: Option<FocusGrab>,
+    pub admitted_to_focus_grab: Option<FocusGrab>,
     pub shape: Option<WindowShape>,
     pub namespace: String,
     pub output: OutputRequest,
@@ -44,6 +45,7 @@ impl LayerSurface {
             composition_order: 0,
             namespace: namespace.into(),
             focus_grab: None,
+            admitted_to_focus_grab: None,
             shape: None,
             output: OutputRequest::default(),
             hdr_metadata: None,
@@ -63,6 +65,12 @@ impl LayerSurface {
     #[must_use]
     pub fn focus_grab(mut self, grab: FocusGrab) -> Self {
         self.focus_grab = Some(grab);
+        self
+    }
+
+    #[must_use]
+    pub fn admitted_to_focus_grab(mut self, grab: FocusGrab) -> Self {
+        self.admitted_to_focus_grab = Some(grab);
         self
     }
 

@@ -63,6 +63,13 @@ impl Grabs {
                 let wl = native(surface).ok_or(FocusGrabError::WithoutSurface(surface))?;
                 self.acquire(surface, wl, qh);
             }
+            FocusGrabRequest::Admit { grabbing, admitted } => {
+                let grab =
+                    (self.proxies.get(&grabbing)).ok_or(FocusGrabError::NotHeld(grabbing))?;
+                let wl = native(admitted).ok_or(FocusGrabError::WithoutSurface(admitted))?;
+                grab.add_surface(wl);
+                grab.commit();
+            }
             FocusGrabRequest::Release(surface) => self.release(surface),
         }
         Ok(())

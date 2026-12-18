@@ -52,6 +52,31 @@ fn an_acquired_grab_adds_the_surface_until_the_runtime_releases_it() -> Result<(
 }
 
 #[test]
+fn an_admitted_surface_joins_the_held_grab_only() -> Result<(), TestError> {
+    let (mut client, _layer) = layer_client()?;
+    let surface_id = client.surface_id;
+    let surface = client.surface.id().protocol_id();
+    let admit = FocusGrabRequest::Admit {
+        grabbing: surface_id,
+        admitted: surface_id,
+    };
+    assert!(client.execute(admit).is_err());
+    let grab = client.execute(FocusGrabRequest::Acquire(surface_id))?[0].arguments[0];
+    assert_eq!(
+        client.execute(admit)?,
+        vec![
+            WireMessage::new(
+                grab,
+                hyprland_focus_grab_v1::REQ_ADD_SURFACE_OPCODE,
+                &[surface]
+            ),
+            WireMessage::new(grab, hyprland_focus_grab_v1::REQ_COMMIT_OPCODE, &[]),
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn a_grab_cleared_by_the_compositor_is_destroyed_and_reported() -> Result<(), TestError> {
     let (mut client, _layer) = layer_client()?;
     let surface_id = client.surface_id;

@@ -46,13 +46,7 @@ impl Host {
         let surface = surfaces
             .open(view, surface_size(), Density::ONE, None)
             .map_err(ViewError::from)?;
-        let configure = SurfaceEvent::Configured {
-            width: None,
-            height: None,
-            token: None,
-            window: None,
-        };
-        assert_eq!(surfaces.handle(surface, &configure), None);
+        configure(&mut surfaces, surface);
         let mut panels = PanelRecords::default();
         panels.open(surface, panel);
         let mut grabs = FocusGrabs::new(&BTreeSet::from(Capability::ALL));
@@ -85,6 +79,24 @@ impl Host {
         self.grabs.handle(FocusGrabEvent::Cleared(self.surface));
     }
 
+    fn open_admitted(&mut self, grab: FocusGrab) -> TestResult<SurfaceId> {
+        let view = View::new(lavashell_test_fixtures::facts(), |ui| {
+            ui.spacer(500.dp(), 32.dp(), Modifier::new());
+        });
+        let admitted = (self.surfaces)
+            .open(view, surface_size(), Density::ONE, None)
+            .map_err(ViewError::from)?;
+        self.grabs.admit(admitted, grab);
+        Ok(admitted)
+    }
+
+    fn admit(&self, admitted: SurfaceId) -> FocusGrabRequest {
+        FocusGrabRequest::Admit {
+            grabbing: self.surface,
+            admitted,
+        }
+    }
+
     fn acquire(&self) -> FocusGrabRequest {
         FocusGrabRequest::Acquire(self.surface)
     }
@@ -92,6 +104,16 @@ impl Host {
     fn release(&self) -> FocusGrabRequest {
         FocusGrabRequest::Release(self.surface)
     }
+}
+
+fn configure(surfaces: &mut SurfaceRecords, surface: SurfaceId) {
+    let configure = SurfaceEvent::Configured {
+        width: None,
+        height: None,
+        token: None,
+        window: None,
+    };
+    assert_eq!(surfaces.handle(surface, &configure), None);
 }
 
 fn grab(active: &State<bool>) -> FocusGrab {
@@ -219,5 +241,53 @@ fn a_grab_does_not_open_on_a_platform_without_focus_grabs() -> TestResult {
     let mut grabs = FocusGrabs::new(&BTreeSet::new());
     let opened = grabs.open(surface, FocusGrab::new(|| true, || {}));
     assert!(matches!(opened, Err(Error::Unsupported(unsupported)) if unsupported == surface));
+    Ok(())
+}
+
+#[test]
+fn a_configured_admitted_surface_joins_every_start_of_its_grab() -> TestResult {
+    let active = State::new(true);
+    let grab = grab(&active);
+    let mut host = Host::new(grab.clone())?;
+    let admitted = host.open_admitted(grab)?;
+    assert_eq!(host.update(), []);
+    host.show(true, surface_size())?;
+    assert_eq!(host.update(), [host.acquire()]);
+    configure(&mut host.surfaces, admitted);
+    assert_eq!(host.update(), [host.admit(admitted)]);
+    assert_eq!(host.update(), []);
+    host.clear();
+    active.set(false);
+    assert_eq!(host.update(), []);
+    active.set(true);
+    assert_eq!(host.update(), [host.acquire(), host.admit(admitted)]);
+    Ok(())
+}
+
+#[test]
+fn a_surface_admitted_to_another_grab_stays_outside() -> TestResult {
+    let active = State::new(true);
+    let mut host = Host::new(grab(&active))?;
+    let outside = host.open_admitted(grab(&active))?;
+    configure(&mut host.surfaces, outside);
+    host.show(true, surface_size())?;
+    assert_eq!(host.update(), [host.acquire()]);
+    Ok(())
+}
+
+#[test]
+fn a_forgotten_admitted_surface_is_not_admitted_again() -> TestResult {
+    let active = State::new(true);
+    let grab = grab(&active);
+    let mut host = Host::new(grab.clone())?;
+    let admitted = host.open_admitted(grab)?;
+    configure(&mut host.surfaces, admitted);
+    host.show(true, surface_size())?;
+    assert_eq!(host.update(), [host.acquire(), host.admit(admitted)]);
+    assert_eq!(host.grabs.forget(admitted), None);
+    active.set(false);
+    assert_eq!(host.update(), [host.release()]);
+    active.set(true);
+    assert_eq!(host.update(), [host.acquire()]);
     Ok(())
 }

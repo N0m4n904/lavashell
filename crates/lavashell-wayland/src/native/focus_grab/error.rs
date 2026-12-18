@@ -12,13 +12,18 @@ pub enum FocusGrabError {
         "the runtime made a focus grab request for the surface {0:?}, which has no native surface"
     )]
     WithoutSurface(SurfaceId),
+    #[error(
+        "the runtime admitted a surface to the focus grab of the surface {0:?}, which holds no \
+         focus grab"
+    )]
+    NotHeld(SurfaceId),
 }
 
 impl NamesNextStep for FocusGrabError {
     fn next_step(&self) -> NextStep {
         match self {
             Self::NoFocusGrab => NextStep::UseSupportingPlatform,
-            Self::WithoutSurface(_) => NextStep::ReportTheFailure,
+            Self::WithoutSurface(_) | Self::NotHeld(_) => NextStep::ReportTheFailure,
         }
     }
 }

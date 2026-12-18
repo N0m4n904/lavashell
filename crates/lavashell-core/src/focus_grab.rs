@@ -24,3 +24,11 @@ impl FocusGrab {
         (self.cleared)();
     }
 }
+
+impl PartialEq for FocusGrab {
+    fn eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.active, &other.active)
+    }
+}
+
+impl Eq for FocusGrab {}

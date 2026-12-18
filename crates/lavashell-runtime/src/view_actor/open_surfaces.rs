@@ -84,8 +84,12 @@ impl OpenSurfaces {
         id: SurfaceId,
         panel: Panel,
         focus_grab: Option<FocusGrab>,
+        admitted_to_focus_grab: Option<FocusGrab>,
     ) -> Result<(), focus_grab::Error> {
         self.panels.open(id, panel);
+        if let Some(grab) = admitted_to_focus_grab {
+            self.focus_grabs.admit(id, grab);
+        }
         match focus_grab {
             Some(grab) => self.focus_grabs.open(id, grab),
             None => Ok(()),
