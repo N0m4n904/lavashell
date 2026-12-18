@@ -33,15 +33,32 @@ fn image_bilinear(header: u32, level: u32, at: vec2<f32>) -> vec4<f32> {
     return upper + (lower - upper) * across.y;
 }
 
+fn image_area(header: u32, level: u32, at: vec2<f32>, footprint: f32) -> vec4<f32> {
+    let base = image_level(header, 0u);
+    let place = image_level(header, level);
+    let readable = readable_in_level(header, level);
+    let scale = vec2<f32>(place.zw) / vec2<f32>(base.zw);
+    let half_side = clamp(footprint * scale, vec2<f32>(1.0), vec2<f32>(4.0)) * 0.5;
+    let low = at * scale - half_side;
+    let high = at * scale + half_side;
+    let first = floor(low);
+    var sum = vec4<f32>(0.0);
+    for (var row = 0; row < 5; row++) {
+        for (var column = 0; column < 5; column++) {
+            let texel = first + vec2<f32>(f32(column), f32(row));
+            let covered = max(min(high, texel + vec2<f32>(1.0)) - max(low, texel), vec2<f32>(0.0));
+            sum += image_texel(place, readable, texel) * (covered.x * covered.y);
+        }
+    }
+    let side = high - low;
+    return sum / (side.x * side.y);
+}
+
 fn image_mipmapped(header: u32, at: vec2<f32>) -> vec4<f32> {
     let codes = frame_word(header);
     let detail = bitcast<f32>(codes.z);
-    let coarsest = codes.y - 1u;
-    let finer = u32(clamp(floor(detail), 0.0, f32(coarsest)));
-    let between = clamp(detail - f32(finer), 0.0, 1.0);
-    let fine = image_bilinear(header, finer, at);
-    let coarse = image_bilinear(header, min(finer + 1u, coarsest), at);
-    return fine + (coarse - fine) * between;
+    let level = u32(clamp(floor(detail) - 1.0, 0.0, f32(codes.y - 1u)));
+    return image_area(header, level, at, exp2(detail));
 }
 
 fn image_source(fragment: IndexedFragment) -> vec4<f32> {

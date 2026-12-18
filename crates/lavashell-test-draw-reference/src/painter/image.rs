@@ -73,13 +73,11 @@ impl<'i> ImageSampler<'i> {
             }
             ImageSampling::Linear => self.bilinear(0, u, v)?,
             ImageSampling::Mipmapped => {
-                let (finer, number) = ((0..=self.halvings.len()).zip(0..))
+                let level = ((1..=self.halvings.len()).zip(2..))
                     .take_while(|&(_, number)| f64::from(number) <= self.level_of_detail)
                     .last()
-                    .unwrap_or((0, 0));
-                let coarser = (finer + 1).min(self.halvings.len());
-                let between = (self.level_of_detail - f64::from(number)).clamp(0.0, 1.0);
-                (self.bilinear(finer, u, v)?).lerp(self.bilinear(coarser, u, v)?, between)
+                    .map_or(0, |(level, _)| level);
+                self.area(level, u, v, libm::exp2(self.level_of_detail))?
             }
         })
     }
@@ -109,6 +107,52 @@ impl<'i> ImageSampler<'i> {
             .lerp(image.pixel(right, bottom), across);
         Ok(upper.lerp(lower, down))
     }
+
+    fn area(
+        &self,
+        level: usize,
+        u: f64,
+        v: f64,
+        footprint: f64,
+    ) -> Result<WorkingPixel, DrawError> {
+        let full = self.level(0).extent();
+        let image = self.level(level);
+        let extent = image.extent();
+        let readable = match level {
+            0 => self.readable.clone(),
+            _ => extent.pixel_range(),
+        };
+        let columns = covered_texels(u, footprint, extent.width(), full.width());
+        let rows = covered_texels(v, footprint, extent.height(), full.height());
+        let mut sum = WorkingPixel::TRANSPARENT;
+        for &(row, down) in &rows {
+            for &(column, across) in &columns {
+                let pixel = image.pixel(
+                    texel_at_or_below(column, &readable.columns)?,
+                    texel_at_or_below(row, &readable.rows)?,
+                );
+                sum += pixel * (across * down);
+            }
+        }
+        let side = |covered: &[(f64, f64)]| covered.iter().map(|&(_, part)| part).sum::<f64>();
+        Ok(sum * (side(&columns) * side(&rows)).recip())
+    }
+}
+
+fn covered_texels(
+    position: f64,
+    footprint: f64,
+    level_side: u32,
+    full_side: u32,
+) -> Vec<(f64, f64)> {
+    let scale = f64::from(level_side) / f64::from(full_side);
+    let half_side = (footprint * scale).clamp(1.0, 4.0) / 2.0;
+    let (low, high) = (position * scale - half_side, position * scale + half_side);
+    let first = low.floor();
+    (0..5)
+        .map(|step| first + f64::from(step))
+        .map(|texel| (texel, (high.min(texel + 1.0) - low.max(texel)).max(0.0)))
+        .collect()
 }
 
 fn texel_at_or_below(position: f64, readable: &Range<u32>) -> Result<u32, DrawError> {

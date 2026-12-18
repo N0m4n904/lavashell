@@ -127,6 +127,28 @@ fn mipmapped_sampling_averages_the_texels_a_shrunken_pixel_covers()
 }
 
 #[test]
+fn mipmapped_sampling_averages_exactly_the_texels_under_each_pixel_between_two_halvings()
+-> Result<(), SamplingTestFailure> {
+    let texels: Vec<_> = (0..16).map(|x| if x < 5 { WHITE } else { BLACK }).collect();
+    let brush = brush(
+        image(16, 1, &texels)?,
+        PixelRect::from_edges(0.0, 0.0, 6.0, 1.0)?,
+        ImageSampling::Mipmapped,
+    )?;
+    let centres = [0.5, 1.5, 2.5, 3.5, 4.5, 5.5].map(|x| (x, 0.5));
+    let mostly_white = [0.875, 0.875, 0.875, 1.0];
+    let expected = [WHITE, mostly_white, BLACK, BLACK, BLACK, BLACK];
+    for (sampled, expected) in sampled_at_centres(&brush, &centres)?.iter().zip(expected) {
+        let off = (sampled.iter().zip(expected)).map(|(got, wanted)| (got - wanted).abs());
+        assert!(
+            off.fold(0.0, f64::max) < 1e-9,
+            "{sampled:?} != {expected:?}"
+        );
+    }
+    Ok(())
+}
+
+#[test]
 fn a_crop_draws_the_pixels_of_that_part_of_the_buffer_alone() -> Result<(), SamplingTestFailure> {
     let buffer = ImageHandle::new(Arc::new(image(4, 1, &[BLACK, LEFT, RIGHT, WHITE])?))
         .ok_or(SamplingTestFailure::NoImageId)?;
