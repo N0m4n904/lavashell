@@ -123,6 +123,10 @@ pub enum DeviceEvent {
         keyboard: KeyboardDevice,
         modifiers: InputModifiers,
     },
+    CapsLock {
+        keyboard: KeyboardDevice,
+        engaged: bool,
+    },
     KeyboardFocus {
         keyboard: KeyboardDevice,
         surface: Option<SurfaceId>,

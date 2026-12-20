@@ -56,6 +56,7 @@ impl<P: RenderedPlatform> ViewActor<P> {
                 self.update_window_focus()
             }
             DeviceEvent::Modifiers { .. }
+            | DeviceEvent::CapsLock { .. }
             | DeviceEvent::TouchDown { .. }
             | DeviceEvent::TouchMotion(_)
             | DeviceEvent::TouchUp(_)

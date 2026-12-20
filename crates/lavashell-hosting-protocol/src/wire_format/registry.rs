@@ -260,6 +260,7 @@ wire_enums! {
         14 => Text,
         15 => Key,
         16 => Shortcut,
+        17 => CapsLock,
     }
     "Key" for lavashell_core::keyboard::Key {
         0 => Tab,

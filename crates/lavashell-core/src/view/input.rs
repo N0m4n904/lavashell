@@ -387,6 +387,7 @@ impl View {
             InputEvent::CancelPointer
             | InputEvent::TouchCancel(_)
             | InputEvent::WindowFocus(_)
+            | InputEvent::CapsLock(_)
             | InputEvent::KeyRelease(_)
             | InputEvent::Text(_)
             | InputEvent::Key { .. }
