@@ -36,6 +36,7 @@ pub enum KeyboardPolicy {
     Off,
     OnDemand,
     OnDemandWhen(Rc<dyn Fn() -> bool>),
+    Exclusive,
 }
 
 impl KeyboardPolicy {
@@ -44,6 +45,7 @@ impl KeyboardPolicy {
         match self {
             Self::OnDemand => KeyboardMode::OnDemand,
             Self::OnDemandWhen(active) if active() => KeyboardMode::OnDemand,
+            Self::Exclusive => KeyboardMode::Exclusive,
             Self::Off | Self::OnDemandWhen(_) => KeyboardMode::Off,
         }
     }
@@ -173,12 +175,12 @@ impl Panel {
 
     #[must_use]
     pub fn keyboard_allowed(&self) -> bool {
-        self.options.keyboard.mode() == KeyboardMode::OnDemand
+        self.options.keyboard.mode() != KeyboardMode::Off
     }
 
     #[must_use]
     pub fn keyboard_granted(&self) -> bool {
-        !self.pending() && self.keyboard_mode == KeyboardMode::OnDemand && self.keyboard_allowed()
+        !self.pending() && self.keyboard_mode != KeyboardMode::Off && self.keyboard_allowed()
     }
 
     #[must_use]

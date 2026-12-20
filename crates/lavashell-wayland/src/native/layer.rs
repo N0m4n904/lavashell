@@ -208,6 +208,6 @@ fn apply_keyboard(proxy: &ZwlrLayerSurfaceV1, keyboard: KeyboardMode) {
         KeyboardMode::OnDemand if proxy.version() >= ON_DEMAND_KEYBOARD_SINCE => {
             KeyboardInteractivity::OnDemand
         }
-        KeyboardMode::OnDemand => KeyboardInteractivity::Exclusive,
+        KeyboardMode::OnDemand | KeyboardMode::Exclusive => KeyboardInteractivity::Exclusive,
     });
 }

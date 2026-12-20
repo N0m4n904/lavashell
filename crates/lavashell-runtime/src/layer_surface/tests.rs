@@ -29,3 +29,12 @@ fn enabling_the_keyboard_keeps_a_condition_set_before_it() {
     assert_eq!(disabled.panel.keyboard.mode(), KeyboardMode::Off);
     assert_eq!(enabled.panel.keyboard.mode(), KeyboardMode::OnDemand);
 }
+
+#[test]
+fn enabling_the_keyboard_keeps_it_exclusive() {
+    let kept = LayerSurface::new("keyboard")
+        .exclusive_keyboard()
+        .keyboard(true);
+    assert_eq!(kept.panel.keyboard.mode(), KeyboardMode::Exclusive);
+    assert!(kept.keyboard_enabled());
+}

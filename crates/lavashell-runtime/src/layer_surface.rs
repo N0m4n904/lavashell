@@ -133,9 +133,15 @@ impl LayerSurface {
     pub fn keyboard(mut self, enabled: bool) -> Self {
         self.panel.keyboard = match (enabled, self.panel.keyboard) {
             (false, _) => KeyboardPolicy::Off,
-            (true, KeyboardPolicy::OnDemandWhen(active)) => KeyboardPolicy::OnDemandWhen(active),
-            (true, KeyboardPolicy::Off | KeyboardPolicy::OnDemand) => KeyboardPolicy::OnDemand,
+            (true, KeyboardPolicy::Off) => KeyboardPolicy::OnDemand,
+            (true, kept) => kept,
         };
+        self
+    }
+
+    #[must_use]
+    pub fn exclusive_keyboard(mut self) -> Self {
+        self.panel.keyboard = KeyboardPolicy::Exclusive;
         self
     }
 
@@ -147,7 +153,7 @@ impl LayerSurface {
 
     #[must_use]
     pub fn keyboard_enabled(&self) -> bool {
-        self.panel.keyboard.mode() == KeyboardMode::OnDemand
+        self.panel.keyboard.mode() != KeyboardMode::Off
     }
 }
 

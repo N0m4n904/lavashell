@@ -133,6 +133,11 @@ fn keyboard_modes_follow_the_protocol_version_and_replay_for_a_new_role() -> Res
         );
         apply_keyboard(&layer, KeyboardMode::OnDemand);
         assert_eq!(client.flush()?, vec![keyboard(on_demand)]);
+        apply_keyboard(&layer, KeyboardMode::Exclusive);
+        assert_eq!(
+            client.flush()?,
+            vec![keyboard(KeyboardInteractivity::Exclusive)]
+        );
         apply_keyboard(&layer, KeyboardMode::Off);
         assert_eq!(client.flush()?, vec![keyboard(KeyboardInteractivity::None)]);
         layer.destroy();

@@ -21,4 +21,5 @@ impl Merge for PanelRequest {
 pub enum KeyboardMode {
     Off,
     OnDemand,
+    Exclusive,
 }
