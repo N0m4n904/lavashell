@@ -232,6 +232,7 @@ impl ModifierElement {
             Self::AnimatedOffset(_) => matches!(earlier, Self::AnimatedOffset(_)),
             Self::AnimatedOpacity(_) => matches!(earlier, Self::AnimatedOpacity(_)),
             Self::AnimatedRotation(_) => matches!(earlier, Self::AnimatedRotation(_)),
+            Self::AnimatedShrink(_) => matches!(earlier, Self::AnimatedShrink(_)),
             Self::AnimatedBackground(_) => matches!(earlier, Self::AnimatedBackground(_)),
             Self::FollowScroll { .. } => matches!(earlier, Self::FollowScroll { .. }),
             Self::Invalid { .. } => false,

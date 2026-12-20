@@ -160,6 +160,10 @@ impl<'v> ModifierPainter<'_, 'v, '_> {
                 let animation = animation.clone();
                 self.animated_rotation(&animation, rect, step);
             }
+            ModifierElement::AnimatedShrink(animation) => {
+                let animation = animation.clone();
+                self.animated_shrink(&animation, rect, step);
+            }
             ModifierElement::Material(_) => self.material(rect, step),
             ModifierElement::MaterialGroup { material, spacing } => {
                 let material = (self.animated(|v| v.steps.present.group.map(|g| g.step), step))
@@ -266,6 +270,19 @@ impl<'v> ModifierPainter<'_, 'v, '_> {
             |angle| rotation_transform(pivot, *angle),
             |playing| TransformMotion::Rotate {
                 angle: playing.clone(),
+                pivot,
+            },
+        );
+        self.open_unapplied_group(step, slot, Slot::Value(1.0));
+    }
+
+    fn animated_shrink(&mut self, animation: &Animation<f64>, rect: Rect, step: usize) {
+        let pivot = rect.center();
+        let slot = Playback::InSlot.slot(
+            animation,
+            |factor| Affine::shrink_about(pivot, *factor),
+            |playing| TransformMotion::Shrink {
+                factor: playing.clone(),
                 pivot,
             },
         );

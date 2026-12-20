@@ -33,7 +33,8 @@ impl Sweep {
                 }
                 TransformMotion::Affine(_)
                 | TransformMotion::Presence { .. }
-                | TransformMotion::Rotate { .. } => None,
+                | TransformMotion::Rotate { .. }
+                | TransformMotion::Shrink { .. } => None,
             },
         }
     }

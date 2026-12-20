@@ -312,6 +312,7 @@ impl<'a, T: TextMeasurer> Measuring<'a, T> {
             | ModifierElement::AnimatedOffset(_)
             | ModifierElement::AnimatedOpacity(_)
             | ModifierElement::AnimatedRotation(_)
+            | ModifierElement::AnimatedShrink(_)
             | ModifierElement::AnimatedBackground(_)
             | ModifierElement::FollowScroll { .. }
             | ModifierElement::Invalid { .. } => self.measure(index, step + 1, c),
