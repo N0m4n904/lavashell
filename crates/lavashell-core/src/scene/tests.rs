@@ -41,6 +41,19 @@ fn affines_translate_scale_and_turn_clockwise_on_screen() {
 }
 
 #[test]
+fn shrinking_keeps_the_pivot_and_never_grows() {
+    let pivot = Point::new(50.dp(), 20.dp());
+    let shrunk = Affine::shrink_about(pivot, 0.96);
+    assert_eq!(shrunk.map_point(pivot), pivot);
+    let corner = shrunk.map_point(Point::new(100.dp(), 40.dp()));
+    assert!((corner.x - 98.dp()).abs() <= Dp::new(1e-12), "{corner:?}");
+    assert!((corner.y - 39.2.dp()).abs() <= Dp::new(1e-12), "{corner:?}");
+    assert_eq!(Affine::shrink_about(pivot, 1.3), Affine::IDENTITY);
+    let vanished = Affine::shrink_about(pivot, -0.5).map_point(Point::new(100.dp(), 40.dp()));
+    assert_eq!(vanished, pivot);
+}
+
+#[test]
 fn stretch_stays_within_two_ulps_across_rotations_at_fractional_scale() {
     for scale in [1.0, 1.25, 1.75, 2.625, 3.0] {
         let output = Affine::scale(scale, scale);

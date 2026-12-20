@@ -76,6 +76,7 @@ pub enum ModifierElement {
     AnimatedOffset(Animation<Point>),
     AnimatedOpacity(Animation<f64>),
     AnimatedRotation(Animation<Radians>),
+    AnimatedShrink(Animation<f64>),
     AnimatedBackground(Rc<dyn AnimatedColor>),
     FollowScroll {
         scroll: ScrollState,
@@ -329,6 +330,10 @@ impl Modifier {
         self.push(ModifierElement::AnimatedRotation(value))
     }
 
+    pub fn animated_shrink(self, value: Animation<f64>) -> Self {
+        self.push(ModifierElement::AnimatedShrink(value))
+    }
+
     pub fn follow_scroll(self, scroll: ScrollState, travel: Dp) -> Self {
         self.push(ModifierElement::FollowScroll { scroll, travel })
     }
@@ -410,7 +415,9 @@ impl ModifierElement {
     fn bind(&self, motion: &Motion) -> Result<(), BindError> {
         match self {
             Self::AnimatedOffset(animation) => motion.bind(animation)?,
-            Self::AnimatedOpacity(animation) => motion.bind(animation)?,
+            Self::AnimatedOpacity(animation) | Self::AnimatedShrink(animation) => {
+                motion.bind(animation)?;
+            }
             Self::AnimatedRotation(animation) => motion.bind(animation)?,
             Self::AnimatedBackground(color) => color.bind(motion)?,
             _ => {}

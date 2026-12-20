@@ -351,6 +351,14 @@ impl Affine {
     }
 
     #[must_use]
+    pub fn shrink_about(pivot: Point, factor: f64) -> Self {
+        let factor = factor.clamp(0.0, 1.0);
+        Self::translate(pivot)
+            .then(Self::scale(factor, factor))
+            .then(Self::translate(Point::new(-pivot.x, -pivot.y)))
+    }
+
+    #[must_use]
     pub fn translated(self, offset: Point) -> Self {
         Self {
             translation: self.translation.offset(offset.x, offset.y),

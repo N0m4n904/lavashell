@@ -256,6 +256,9 @@ impl BuiltLike for ModifierElement {
             Self::AnimatedRotation(angle) => {
                 matches!(earlier, Self::AnimatedRotation(earlier) if angle.is_built_like(earlier))
             }
+            Self::AnimatedShrink(factor) => {
+                matches!(earlier, Self::AnimatedShrink(earlier) if factor.is_built_like(earlier))
+            }
             Self::AnimatedBackground(color) => {
                 matches!(earlier, Self::AnimatedBackground(earlier) if color.is_built_like(earlier))
             }

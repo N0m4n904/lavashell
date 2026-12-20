@@ -117,6 +117,10 @@ pub enum TransformMotion {
         angle: Playing<Radians>,
         pivot: Point,
     },
+    Shrink {
+        factor: Playing<f64>,
+        pivot: Point,
+    },
 }
 
 impl SlotMotion<Affine> for TransformMotion {
@@ -129,6 +133,7 @@ impl SlotMotion<Affine> for TransformMotion {
                 map.transform(position, &presence).affine()
             }
             Self::Rotate { angle, pivot } => Affine::rotate_about(*pivot, angle.at(now)),
+            Self::Shrink { factor, pivot } => Affine::shrink_about(*pivot, factor.at(now)),
         }
     }
 
@@ -141,6 +146,7 @@ impl SlotMotion<Affine> for TransformMotion {
                 map.transform(*position, presence).affine()
             }
             Self::Rotate { angle, pivot } => Affine::rotate_about(*pivot, *angle.end()),
+            Self::Shrink { factor, pivot } => Affine::shrink_about(*pivot, *factor.end()),
         }
     }
 
@@ -150,6 +156,7 @@ impl SlotMotion<Affine> for TransformMotion {
             Self::Clamp { offset, .. } => offset.next_change(now),
             Self::Presence { presence, .. } => presence.next_change(now),
             Self::Rotate { angle, .. } => angle.next_change(now),
+            Self::Shrink { factor, .. } => factor.next_change(now),
         }
     }
 }
