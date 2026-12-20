@@ -506,6 +506,7 @@ wire_enums! {
         1 => Clamp,
         2 => Presence,
         3 => Rotate,
+        4 => Shrink,
     }
     "TranslationAlignment" for lavashell_core::scene::tree::TranslationAlignment {
         0 => Exact,
