@@ -233,3 +233,35 @@ fn multiline_default_enter_inserts_text_and_reports_natural_height() -> TestResu
     assert_eq!(measured.get().height, default_line_height(&view));
     Ok(())
 }
+
+#[test]
+fn backspace_and_delete_that_remove_nothing_reach_the_key_handler_of_the_field() -> TestResult {
+    let value = State::new("ab".to_string());
+    let state = value.clone();
+    let heard = State::new(Vec::new());
+    let hearing = heard.clone();
+    let mut scene = Scene::default();
+    let mut view = View::new(crate::platform::fixture::facts(), move |ui| {
+        let state = state.clone();
+        let hearing = hearing.clone();
+        let field = Modifier::new()
+            .on_key(move |shortcut| {
+                hearing.update(|heard: &mut Vec<Key>| heard.push(shortcut.key));
+                true
+            })
+            .size(100.dp(), 40.dp());
+        ui.text_input(state.get(), TextFieldOptions::default(), field, move |v| {
+            state.set(v);
+        });
+    });
+    let window = Viewport::new(Size::new(200.dp(), 100.dp()), Density::ONE);
+    advance_with(&mut scene, &mut view, window, &mut Metrics)?;
+    press_and_release_at(&mut view, Point::new(90.dp(), 20.dp()));
+    for key in [Key::Delete, Key::Backspace, Key::Home, Key::Backspace] {
+        view.input(InputEvent::Key { key, shift: false });
+        advance_with(&mut scene, &mut view, window, &mut Metrics)?;
+    }
+    assert_eq!(value.get(), "a");
+    assert_eq!(heard.get(), [Key::Delete, Key::Backspace]);
+    Ok(())
+}
