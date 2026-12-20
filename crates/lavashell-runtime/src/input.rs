@@ -194,6 +194,15 @@ impl InputRouter {
                     .into_iter()
                     .collect()
             }
+            DeviceEvent::CapsLock { keyboard, engaged } => {
+                let focus = self.keyboards.get(&keyboard).and_then(|state| state.focus);
+                (focus.and_then(|surface| {
+                    let input = self.filtered(surface, InputEvent::CapsLock(engaged))?;
+                    Some(input_without_pointer(surface, input))
+                }))
+                .into_iter()
+                .collect()
+            }
             DeviceEvent::KeyboardFocus { keyboard, surface } => {
                 self.focus_keyboard(keyboard, surface)
             }
@@ -351,15 +360,18 @@ impl InputRouter {
         }
         let input = match action.press_state() {
             PressState::Pressed => {
-                let input = InputEvent::from_key_press(stroke, modifiers)?;
-                match &mut self.filter {
-                    Some(filter) => filter(surface, input)?,
-                    None => input,
-                }
+                self.filtered(surface, InputEvent::from_key_press(stroke, modifiers)?)?
             }
             PressState::Released => InputEvent::from_key_release(&stroke)?,
         };
         Some(input_without_pointer(surface, input))
+    }
+
+    fn filtered(&mut self, surface: SurfaceId, input: InputEvent) -> Option<InputEvent> {
+        match &mut self.filter {
+            Some(filter) => filter(surface, input),
+            None => Some(input),
+        }
     }
 
     fn remove_pointer(&mut self, pointer: PointerDevice) -> Vec<RoutedInput> {

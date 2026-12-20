@@ -124,6 +124,7 @@ pub enum InputEvent {
     WindowFocus(bool),
     KeyRelease(Key),
     Modifiers(InputModifiers),
+    CapsLock(bool),
     Context(Point),
     Move(Point),
     Press(Point),

@@ -536,6 +536,41 @@ fn the_filter_receives_each_pressed_key_and_passes_on_what_it_returns() -> TestR
     Ok(())
 }
 
+fn caps_lock(engaged: bool) -> DeviceEvent {
+    DeviceEvent::CapsLock {
+        keyboard: KEYBOARD,
+        engaged,
+    }
+}
+
+#[test]
+fn caps_lock_reaches_the_focused_surface_through_the_filter() -> TestResult {
+    let window = issued_surface_id(0)?;
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let recorded = seen.clone();
+    let filter: InputFilter = Box::new(move |_, input| {
+        recorded.borrow_mut().push(input.clone());
+        (input != InputEvent::CapsLock(false)).then_some(input)
+    });
+    let mut router = InputRouter::new(Some(filter));
+    let unfocused = route_all(&mut router, [caps_lock(true)]);
+    assert_eq!(unfocused, []);
+    let received = route_all(
+        &mut router,
+        [focus(Some(window)), caps_lock(true), caps_lock(false)],
+    );
+    let expected = [
+        input_without_pointer(window, InputEvent::WindowFocus(true)),
+        input_without_pointer(window, InputEvent::CapsLock(true)),
+    ];
+    assert_eq!(received, expected);
+    assert_eq!(
+        *seen.borrow(),
+        [InputEvent::CapsLock(true), InputEvent::CapsLock(false)]
+    );
+    Ok(())
+}
+
 #[test]
 fn a_delivered_input_reaches_an_open_view_and_its_pointer_takes_the_cursor_of_the_view()
 -> Result<(), crate::surface_records::Error> {

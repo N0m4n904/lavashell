@@ -273,5 +273,9 @@ impl KeyboardHandler for Translator {
                 alt: modifiers.alt,
             },
         });
+        self.links.report(DeviceEvent::CapsLock {
+            keyboard: keyboard_device(keyboard),
+            engaged: modifiers.caps_lock,
+        });
     }
 }
