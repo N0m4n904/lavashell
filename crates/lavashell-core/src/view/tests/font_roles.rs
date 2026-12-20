@@ -145,3 +145,18 @@ fn a_span_in_the_font_of_a_role_takes_its_family_weight_and_features() -> TestRe
     );
     Ok(())
 }
+
+#[test]
+fn text_spans_set_by_a_modifier_reach_the_drawn_style() -> TestResult {
+    let mut view = View::new(crate::platform::fixture::facts(), |ui| {
+        let bold = vec![TextSpan::weighted(4..8, FontWeight::BOLD)];
+        ui.text("sum 1024", Modifier::new().text_spans(bold));
+    });
+    let mut scene = Scene::default();
+    advance_with(&mut scene, &mut view, WINDOW, &mut Metrics)?;
+    let spans: Vec<_> = (scene.drawn_texts().into_iter())
+        .flat_map(|(_, style)| style.spans)
+        .collect();
+    assert_eq!(spans, [TextSpan::weighted(4..8, FontWeight::BOLD)]);
+    Ok(())
+}

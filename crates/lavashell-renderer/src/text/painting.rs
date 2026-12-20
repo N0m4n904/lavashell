@@ -60,7 +60,7 @@ impl TextPainting {
         let mut shaper = self.shaper.borrow_mut();
         (shaper.surface(request.surface))
             .paragraph(text, style, request.rect.width)
-            .map(|paragraph| self.placed(&paragraph, Some(Arc::clone(&paragraph)), request))
+            .map(|paragraph| self.placed(&paragraph, Some(Arc::clone(&paragraph)), style, request))
             .transpose()
     }
 
@@ -74,7 +74,7 @@ impl TextPainting {
         let surface_text = shaper.surface(request.surface);
         text.expose(|value| {
             (surface_text.private_paragraph(value, style, request.rect.width))
-                .map(|paragraph| self.placed(&paragraph, None, request))
+                .map(|paragraph| self.placed(&paragraph, None, style, request))
                 .transpose()
         })
     }
@@ -83,16 +83,21 @@ impl TextPainting {
         &self,
         paragraph: &Paragraph,
         retained: Option<Arc<Paragraph>>,
+        style: &TextStyle<Dp>,
         request: RunRequest,
     ) -> Result<PlacedRun, TextError> {
         let rect = request.rect;
         let centring = ((rect.height - Dp::new(paragraph.height().get())) / 2.0).max(Dp::ZERO);
+        let ranges: Vec<_> = (style.colored_ranges.iter())
+            .map(|colored| colored.range.clone())
+            .collect();
         let glyphs = paragraph.layers().as_ref().try_map(|layer| {
-            layer.glyphs(
+            layer.glyphs_split_at(
                 &self.faces,
                 request.pixels_per_dp,
                 GlyphMaskKind::Grayscale,
                 self.configuration.positioning,
+                &ranges,
             )
         })?;
         Ok(PlacedRun {

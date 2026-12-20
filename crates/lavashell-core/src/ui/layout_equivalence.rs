@@ -106,6 +106,7 @@ fn text_style_has_same_layout(current: &TextStyle<Dp>, earlier: &TextStyle<Dp>) 
         alignment,
         layout_direction,
         spans,
+        colored_ranges: _colored_ranges_are_read_during_paint,
     } = current;
     *size == earlier.size
         && *family == earlier.family

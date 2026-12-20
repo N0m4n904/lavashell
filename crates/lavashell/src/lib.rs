@@ -119,9 +119,9 @@ pub mod prelude {
     pub use lavashell_core::protected_text::{ProtectedText, SecretText};
     pub use lavashell_core::reactive::{Derived, Selector, State};
     pub use lavashell_core::scene::{
-        Affine, Brush, Drawing, FeatureTag, FontFeature, FontFeatures, FontSize, FontWeight,
-        HorizontalAlignment, Icon, IconPath, LineHeight, Segment, TEXT_STYLE, TextAlignment,
-        TextSpan, TextStyle, UnprintableFeatureTag,
+        Affine, Brush, ColoredRange, Drawing, FeatureTag, FontFeature, FontFeatures, FontSize,
+        FontWeight, HorizontalAlignment, Icon, IconPath, LineHeight, Segment, TEXT_STYLE,
+        TextAlignment, TextSpan, TextStyle, UnprintableFeatureTag,
     };
     pub use lavashell_core::scroll::{
         ScrollError, ScrollLengths, ScrollLengthsHandle, ScrollMotionError, ScrollState,
