@@ -23,7 +23,7 @@ use lavashell_core::keyboard::{Key, KeyStroke};
 use lavashell_core::prelude::Modifier;
 use lavashell_core::reactive::State;
 use lavashell_core::surface::SurfaceId;
-use lavashell_core::ui::PointerButton;
+use lavashell_core::ui::{PointerButton, Ui};
 use lavashell_core::units::{Dp, DpExt};
 use lavashell_core::view::View;
 use lavashell_ids::IdsExhausted;
@@ -369,7 +369,7 @@ fn a_renderer_that_cannot_start_ends_the_run_once_the_started_actors_left_the_ev
 
 fn locking(handle: &SessionLock) -> RuntimeSetup {
     let mut setup = runtime_setup(Vec::new());
-    setup.session_lock = Some(LockConfiguration::new(handle.clone(), |_| {}));
+    setup.session_lock = Some(LockConfiguration::new(handle.clone(), |_| |_: &mut Ui| {}));
     setup
 }
 

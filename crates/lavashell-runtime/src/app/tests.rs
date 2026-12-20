@@ -63,10 +63,10 @@ fn a_window_below_one_dp_is_accepted() -> TestResult {
 #[test]
 fn an_app_has_at_most_one_session_lock_and_one_per_output_layer_factory() -> TestResult {
     let mut app = app();
-    app.session_lock(SessionLock::new(), |_| {})?;
+    app.session_lock(SessionLock::new(), |_| |_: &mut Ui| {})?;
     app.layers_per_output(|_| Vec::new())?;
     assert!(matches!(
-        app.session_lock(SessionLock::new(), |_| {}),
+        app.session_lock(SessionLock::new(), |_| |_: &mut Ui| {}),
         Err(SetupError::SessionLockConfigured)
     ));
     assert!(matches!(
@@ -99,7 +99,7 @@ fn the_setup_keeps_the_surfaces_in_order_and_the_renderer_settings() -> TestResu
 fn a_session_lock_alone_gives_the_setup_a_surface() -> TestResult {
     let mut app = app();
     assert!(!app.setup.has_surfaces());
-    app.session_lock(SessionLock::new(), |_| {})?;
+    app.session_lock(SessionLock::new(), |_| |_: &mut Ui| {})?;
     assert!(app.into_setup().has_surfaces());
     Ok(())
 }

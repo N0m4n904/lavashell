@@ -6,6 +6,7 @@ use crate::run::SurfaceSetup;
 use crate::session_lock::{LockConfiguration, SessionLock};
 use crate::test_host::{runtime_setup, window};
 use lavashell_core::focus_grab::FocusGrab;
+use lavashell_core::ui::Ui;
 
 fn offering(capabilities: impl IntoIterator<Item = Capability>) -> BTreeSet<Capability> {
     capabilities.into_iter().collect()
@@ -16,7 +17,9 @@ fn panel(surface: LayerSurface) -> SurfaceSetup {
 }
 
 fn locking(mut setup: RuntimeSetup) -> RuntimeSetup {
-    setup.session_lock = Some(LockConfiguration::new(SessionLock::new(), |_| {}));
+    setup.session_lock = Some(LockConfiguration::new(SessionLock::new(), |_| {
+        |_: &mut Ui| {}
+    }));
     setup
 }
 

@@ -63,15 +63,15 @@ impl App {
         self
     }
 
-    pub fn session_lock(
+    pub fn session_lock<C: FnMut(&mut Ui) + 'static>(
         &mut self,
         handle: SessionLock,
-        compose: impl FnMut(&mut Ui) + 'static,
+        per_output: impl FnMut(State<Option<MonitorInfo>>) -> C + 'static,
     ) -> Result<(), SetupError> {
         if self.setup.session_lock.is_some() {
             return Err(SetupError::SessionLockConfigured);
         }
-        self.setup.session_lock = Some(LockConfiguration::new(handle, compose));
+        self.setup.session_lock = Some(LockConfiguration::new(handle, per_output));
         Ok(())
     }
 
