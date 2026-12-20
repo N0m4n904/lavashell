@@ -2,7 +2,7 @@
 use super::{Inherited, Source};
 use crate::geometry::{Point, Rect};
 use crate::scene::tree::{ImageLeaf, Slot, StreamLeaf, TranslationAlignment};
-use crate::scene::{Affine, DrawCommand, Drawing, TextStyle, Transform};
+use crate::scene::{Affine, ColoredRange, DrawCommand, Drawing, TextStyle, Transform};
 use crate::text_edit::FieldGeometry;
 use crate::ui::{NodeId, NodeImage, NodeKind};
 use crate::units::Dp;
@@ -177,6 +177,12 @@ impl View {
         }
         let style = TextStyle {
             color: inside.content_colors.applied_to(style.color),
+            colored_ranges: (style.colored_ranges.iter())
+                .map(|colored| ColoredRange {
+                    color: inside.content_colors.applied_to(colored.color),
+                    ..colored.clone()
+                })
+                .collect(),
             ..style.clone()
         };
         self.painting.canvas.push(DrawCommand::Text {

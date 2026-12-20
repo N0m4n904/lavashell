@@ -76,6 +76,10 @@ pub(super) fn hash_commands(builder: FastHashBuilder, commands: &[DrawCommand]) 
                 text.hash(&mut state);
                 hash_rect(*rect, &mut state);
                 style.color.hash_components(&mut state);
+                for colored in &style.colored_ranges {
+                    colored.range.hash(&mut state);
+                    colored.color.hash_components(&mut state);
+                }
             }
         }
     }

@@ -17,6 +17,7 @@ use skrifa::GlyphId;
 use skrifa::font::Font;
 use skrifa::font::glyph::color::ColorGlyphs;
 use std::collections::BTreeMap;
+use std::ops::Range;
 use std::sync::Arc;
 
 #[derive(Clone)]
@@ -41,6 +42,7 @@ struct LaidOutFace {
 
 pub struct ParagraphGlyphs {
     pub run: Option<GlyphRun>,
+    pub range_runs: Vec<Option<GlyphRun>>,
     pub colored: Vec<ColorGlyphDrawing>,
     pub bitmaps: Vec<ImageBrush>,
     pub failed: Vec<TextError>,
@@ -54,6 +56,7 @@ struct LaidOutGlyph {
     face: FaceIndex,
     glyph: u32,
     at: VectorPoint,
+    text_offset: Option<usize>,
 }
 
 #[derive(Default)]
@@ -107,7 +110,12 @@ impl LayerGlyphs {
                 Direction::LeftToRight => left,
                 Direction::RightToLeft => right - advance_of(&grapheme.glyphs),
             };
-            self.place_run(styles, grapheme.face, &grapheme.glyphs, start, baseline)?;
+            let run = PlacedGlyphs {
+                key: grapheme.face,
+                glyphs: &grapheme.glyphs,
+                text_offset: Some(grapheme.range.start),
+            };
+            self.place_run(styles, &run, start, baseline)?;
         }
         Ok(())
     }
@@ -115,19 +123,19 @@ impl LayerGlyphs {
     pub fn place_run(
         &mut self,
         styles: &StyleTable<'_>,
-        key: FaceKey,
-        glyphs: &[ShapedGlyph],
+        run: &PlacedGlyphs<'_>,
         start: f64,
         baseline: f64,
     ) -> Result<(), TextError> {
-        let face = self.faces.index(styles, key)?;
+        let face = self.faces.index(styles, run.key)?;
         let mut pen = start;
-        for glyph in glyphs {
+        for glyph in run.glyphs {
             self.glyphs.push(LaidOutGlyph {
                 face,
                 glyph: glyph.glyph,
                 at: VectorPoint::new(pen + glyph.x_offset, baseline - glyph.y_offset)
                     .map_err(beyond_finite_range)?,
+                text_offset: run.text_offset,
             });
             pen += glyph.advance;
         }
@@ -150,6 +158,17 @@ impl GlyphLayer {
         kind: GlyphMaskKind,
         positioning: GlyphPositioning,
     ) -> Result<ParagraphGlyphs, TextError> {
+        self.glyphs_split_at(faces, scale, kind, positioning, &[])
+    }
+
+    pub fn glyphs_split_at(
+        &self,
+        faces: &GlyphFaces,
+        scale: PositiveScalar,
+        kind: GlyphMaskKind,
+        positioning: GlyphPositioning,
+        ranges: &[Range<usize>],
+    ) -> Result<ParagraphGlyphs, TextError> {
         let scale = scale.get();
         let face_keys = (self.faces.iter())
             .map(|laid_out| FaceGlyphs::of(faces, laid_out, scale))
@@ -166,6 +185,7 @@ impl GlyphLayer {
                 .collect()
         });
         let mut positioned = Vec::with_capacity(placed.len());
+        let mut in_ranges: Vec<Vec<PositionedGlyph>> = ranges.iter().map(|_| Vec::new()).collect();
         let mut colored = Vec::new();
         let mut bitmaps = Vec::new();
         let mut failed = Vec::new();
@@ -205,7 +225,10 @@ impl GlyphLayer {
                 at.y() + ink.max_y() * scale,
             )
             .map_err(beyond_geometry)?;
-            positioned.push(PositionedGlyph {
+            let range = (glyph.text_offset)
+                .and_then(|offset| ranges.iter().position(|range| range.contains(&offset)));
+            let run = range.and_then(|index| in_ranges.get_mut(index));
+            run.unwrap_or(&mut positioned).push(PositionedGlyph {
                 glyph: RunGlyph {
                     face: *face.id,
                     glyph: glyph.glyph,
@@ -219,13 +242,26 @@ impl GlyphLayer {
             .map(|face| (Arc::clone(&face.id), face.laid_out.font.clone()))
             .collect();
         let masks: Arc<dyn GlyphMasks> = Arc::new(RunFonts::new(fonts));
+        let run_of = |glyphs| {
+            GlyphRun::new(glyphs, positioning, kind, Arc::clone(&masks)).map_err(beyond_geometry)
+        };
         Ok(ParagraphGlyphs {
-            run: GlyphRun::new(positioned, positioning, kind, masks).map_err(beyond_geometry)?,
+            range_runs: in_ranges
+                .into_iter()
+                .map(run_of)
+                .collect::<Result<_, _>>()?,
+            run: run_of(positioned)?,
             colored,
             bitmaps,
             failed,
         })
     }
+}
+
+pub(super) struct PlacedGlyphs<'g> {
+    pub key: FaceKey,
+    pub glyphs: &'g [ShapedGlyph],
+    pub text_offset: Option<usize>,
 }
 
 struct FaceGlyphs<'a> {
@@ -253,6 +289,7 @@ struct PlacedGlyph<'f, 'a> {
     glyph: u32,
     at: VectorPoint,
     placement: GlyphPlacement,
+    text_offset: Option<usize>,
 }
 
 impl<'f, 'a> PlacedGlyph<'f, 'a> {
@@ -272,6 +309,7 @@ impl<'f, 'a> PlacedGlyph<'f, 'a> {
             face,
             glyph: glyph.glyph,
             at: VectorPoint::new(x, y).map_err(beyond_geometry)?,
+            text_offset: glyph.text_offset,
             placement: GlyphPlacement {
                 pixels_per_em: face.size.get(),
                 units_per_em: f64::from(face.laid_out.font.units_per_em()),

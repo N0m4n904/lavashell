@@ -2,6 +2,7 @@
 use super::*;
 use crate::test_font::{probe_style_at, static_test_faces, test_font};
 use crate::text::Shaper;
+use lavashell_core::prelude::ColoredRange;
 use lavashell_draw::{GlyphFaceId, PrimitiveShape};
 use lavashell_test_fixtures::private_text;
 use std::collections::BTreeSet;
@@ -57,6 +58,35 @@ fn a_text_paints_its_glyphs_in_its_colour_inside_the_box_it_measures() -> Result
     assert!(painted_pixels(&screen).all(inside(measured_box)));
     let fully_covered = premultiplied(style.color, 1.0)?;
     assert!((screen.pixels().iter()).any(|&pixel| within_binary16_rounding(pixel, fully_covered)));
+    Ok(())
+}
+
+#[test]
+fn a_coloured_range_paints_its_glyphs_in_its_own_colour() -> Result<(), TestError> {
+    let fonts = test_font()?;
+    let red = Color::rgb(0x00ff_0000);
+    let style = TextStyle {
+        color: Color::WHITE,
+        colored_ranges: vec![ColoredRange {
+            range: 1..2,
+            color: red,
+        }],
+        ..probe_style_at(Sp::new(32.0))
+    };
+    let mut screen = Screen::showing_text(&fonts, 80, 60)?;
+    let line = text(rect(4.0, 6.0, 70.0, 48.0), &style);
+    screen.paint_all(&tree([leaf(1, None, vec![line])?])?)?;
+    let columns_in = |color: Color| -> Result<Vec<u32>, TestError> {
+        let covered = premultiplied(color, 1.0)?;
+        Ok(painted_pixels(&screen)
+            .filter(|&(x, y)| within_binary16_rounding(screen.pixel(x, y), covered))
+            .map(|(x, _)| x)
+            .collect())
+    };
+    let (in_white, in_red) = (columns_in(Color::WHITE)?, columns_in(red)?);
+    assert_ne!(in_white, []);
+    assert_ne!(in_red, []);
+    assert!(in_white.iter().max() < in_red.iter().min());
     Ok(())
 }
 

@@ -135,6 +135,18 @@ pub struct TextStyle<S: FontSize = Sp> {
         serde(deserialize_with = "crate::encoding::sequence")
     )]
     pub spans: Vec<TextSpan>,
+    #[cfg_attr(
+        feature = "serde",
+        serde(deserialize_with = "crate::encoding::sequence")
+    )]
+    pub colored_ranges: Vec<ColoredRange>,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct ColoredRange {
+    pub range: std::ops::Range<usize>,
+    pub color: Color,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -179,6 +191,7 @@ impl TextStyle {
             alignment: TextAlignment::Start,
             layout_direction: LayoutDirection::default(),
             spans: Vec::new(),
+            colored_ranges: Vec::new(),
         }
     }
 
@@ -252,6 +265,7 @@ impl TextStyle {
             alignment: self.alignment,
             layout_direction: self.layout_direction,
             spans: self.spans,
+            colored_ranges: self.colored_ranges,
         }
     }
 

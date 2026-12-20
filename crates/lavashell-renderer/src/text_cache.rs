@@ -131,6 +131,7 @@ impl<'a> ParagraphKeyRef<'a> {
             alignment,
             layout_direction,
             spans,
+            colored_ranges: _colored_ranges_leave_the_layout_unchanged,
         } = style;
         Self {
             text,

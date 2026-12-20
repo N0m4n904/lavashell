@@ -8,8 +8,8 @@ use crate::placement::{PlacedLine, place_line};
 use crate::segments::{self, Grapheme};
 use crate::shaping::{self, ShapedGlyph, ShapingInput};
 use crate::style::{Direction, ParagraphStyle};
-use glyphs::LayerGlyphs;
 pub use glyphs::{GlyphLayer, ParagraphGlyphs};
+use glyphs::{LayerGlyphs, PlacedGlyphs};
 use lavashell_draw::{DrawError, FiniteScalar, NonNegativeScalar, PositiveScalar, UnitInterval};
 use lavashell_draw_fonts::{FontSet, FontSourceError, Lookup};
 use std::ops::Range;
@@ -424,13 +424,12 @@ fn place_line_glyphs(
     if let (Some(ellipses), Some(left)) = (ellipses, placed.ellipsis_left) {
         let layered = (layers.into_iter()).zip(glyphs).zip(ellipses.as_ref());
         for ((layer, glyphs), ellipsis) in layered {
-            glyphs.place_run(
-                &layer.styles,
-                ellipsis.face,
-                &ellipsis.glyphs,
-                left,
-                baseline,
-            )?;
+            let run = PlacedGlyphs {
+                key: ellipsis.face,
+                glyphs: &ellipsis.glyphs,
+                text_offset: None,
+            };
+            glyphs.place_run(&layer.styles, &run, left, baseline)?;
         }
     }
     Ok(())

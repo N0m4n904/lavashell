@@ -6,6 +6,7 @@ use lavashell_draw::{
     AffineTransform, BlendMode, Group, LeafDraft, Paint, PositiveScalar, UnitInterval,
 };
 use lavashell_draw_text::{ParagraphGlyphs, TextError, TextLayers};
+use std::iter;
 use std::sync::Arc;
 
 pub(super) fn record(
@@ -45,11 +46,12 @@ pub(super) fn record_run(
     let device_pixel = 1.0 / pixels_per_dp.get();
     let to_dp = AffineTransform::translation(x.get(), y.get())?
         .concat(AffineTransform::scale(device_pixel, device_pixel)?)?;
+    let colors = GlyphColors::of(style);
     match glyphs {
-        TextLayers::Single(glyphs) => draw(recording, glyphs, to_dp, style.color, leaf),
+        TextLayers::Single(glyphs) => draw(recording, glyphs, to_dp, &colors, leaf),
         TextLayers::Crossfade { from, to, progress } => {
             let shown = Group::with_opacity(UnitInterval::new(style.color.alpha())?);
-            let opaque = style.color.with_alpha(1.0);
+            let opaque = colors.opaque();
             let shares = [
                 (
                     from,
@@ -67,7 +69,7 @@ pub(super) fn record_run(
                         ..Group::with_opacity(share)
                     };
                     text.grouped(share, |layer| {
-                        drawn = draw(recording, glyphs, to_dp, opaque, layer);
+                        drawn = draw(recording, glyphs, to_dp, &opaque, layer);
                     });
                     drawn
                 });
@@ -87,15 +89,41 @@ fn run_request(recording: &Recording<'_>, rect: Rect) -> Result<Option<RunReques
     }))
 }
 
+struct GlyphColors {
+    base: Color,
+    ranges: Vec<Color>,
+}
+
+impl GlyphColors {
+    fn of(style: &TextStyle<Dp>) -> Self {
+        Self {
+            base: style.color,
+            ranges: (style.colored_ranges.iter())
+                .map(|colored| colored.color)
+                .collect(),
+        }
+    }
+
+    fn opaque(&self) -> Self {
+        Self {
+            base: self.base.with_alpha(1.0),
+            ranges: (self.ranges.iter())
+                .map(|color| color.with_alpha(1.0))
+                .collect(),
+        }
+    }
+}
+
 fn draw(
     recording: &Recording<'_>,
     glyphs: ParagraphGlyphs,
     to_dp: AffineTransform,
-    color: Color,
+    colors: &GlyphColors,
     leaf: &mut LeafDraft,
 ) -> Result<(), BridgeError> {
     let ParagraphGlyphs {
         run,
+        range_runs,
         colored,
         bitmaps,
         failed,
@@ -103,11 +131,19 @@ fn draw(
     for failure in failed {
         recording.leave_out(&BridgeError::Text(failure));
     }
-    let color = working_color(color)?;
+    let color = working_color(colors.base)?;
+    let range_colors = (colors.ranges.iter())
+        .map(|color| working_color(*color))
+        .collect::<Result<Vec<_>, _>>()?;
+    let runs = iter::once(run)
+        .chain(range_runs)
+        .zip(iter::once(color).chain(range_colors));
     let mut recorded = Ok(());
     leaf.transformed(to_dp, |placed| {
-        if let Some(run) = run {
-            placed.draw_glyphs(Arc::new(run), Paint::solid(color));
+        for (run, color) in runs {
+            if let Some(run) = run {
+                placed.draw_glyphs(Arc::new(run), Paint::solid(color));
+            }
         }
         for brush in bitmaps {
             placed.draw_image(brush);

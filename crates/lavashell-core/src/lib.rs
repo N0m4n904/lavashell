@@ -97,9 +97,9 @@ pub mod prelude {
     pub use crate::protected_text::{ProtectedText, SecretText};
     pub use crate::reactive::{Derived, Phase, Scope, Selector, State};
     pub use crate::scene::{
-        Affine, Brush, DrawCommand, DrawContext, Drawing, FeatureTag, FontFeature, FontFeatures,
-        FontSize, FontWeight, HorizontalAlignment, Icon, IconPath, LineHeight, PathSegments,
-        SceneBuilder, Segment, TEXT_STYLE, TextAlignment, TextSpan, TextStyle,
+        Affine, Brush, ColoredRange, DrawCommand, DrawContext, Drawing, FeatureTag, FontFeature,
+        FontFeatures, FontSize, FontWeight, HorizontalAlignment, Icon, IconPath, LineHeight,
+        PathSegments, SceneBuilder, Segment, TEXT_STYLE, TextAlignment, TextSpan, TextStyle,
         tree::{DamageTracker, Presented, SceneSnapshot, SceneTree},
     };
     pub use crate::scroll::{

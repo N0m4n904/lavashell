@@ -13,7 +13,7 @@ use crate::geometry::{Axis, Color, Size};
 use crate::keyboard::Shortcut;
 use crate::preferences::TEXT_SCALING;
 use crate::reactive::State;
-use crate::scene::{DrawContext, FontWeight, TextStyle};
+use crate::scene::{ColoredRange, DrawContext, FontWeight, TextStyle};
 use crate::shape::Corners;
 use crate::style::{BorderStyle, InteractionState, StateStyles};
 use crate::units::{Dp, NonNegativeDp, NumberError, Positive, Sp};
@@ -61,6 +61,7 @@ pub(super) enum NodeSetting {
     FontWeight(FontWeight),
     MaxLines(usize),
     Color(Color),
+    ColoredRanges(Vec<ColoredRange>),
     Gap(Dp),
     Align(Align),
 }
@@ -135,6 +136,9 @@ impl NodeSetting {
                 NodeKind::Icon { color: icon, .. } => *icon = *color,
                 _ => change_text(node, |style| style.color = *color)?,
             },
+            Self::ColoredRanges(ranges) => {
+                change_text(node, |style| style.colored_ranges.clone_from(ranges))?;
+            }
             Self::Gap(gap) => node.gap = *gap,
             Self::Align(align) => node.align = *align,
         }
@@ -336,5 +340,9 @@ impl Modifier {
 
     pub fn color(self, color: Color) -> Self {
         self.set(NodeSetting::Color(color))
+    }
+
+    pub fn colored_ranges(self, ranges: Vec<ColoredRange>) -> Self {
+        self.set(NodeSetting::ColoredRanges(ranges))
     }
 }
