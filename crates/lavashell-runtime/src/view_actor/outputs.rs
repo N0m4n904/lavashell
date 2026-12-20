@@ -82,8 +82,19 @@ impl Outputs {
         Ok(self.host.outputs.clone())
     }
 
-    pub(super) fn lock_view_for(&self, output: OutputId, platform: &PlatformFacts) -> Option<View> {
-        (self.session_lock.as_ref()).and_then(|lock| lock.view_for(output, platform))
+    pub(super) fn lock_view_for(
+        &mut self,
+        output: OutputId,
+        platform: &PlatformFacts,
+    ) -> Option<View> {
+        let monitor = self.records.info(output).cloned();
+        (self.session_lock.as_mut()).and_then(|lock| lock.view_for(output, monitor, platform))
+    }
+
+    pub(super) fn update_lock_monitor(&self, output: OutputId) {
+        if let (Some(lock), Some(monitor)) = (&self.session_lock, self.records.info(output)) {
+            lock.update_monitor(output, monitor.clone());
+        }
     }
 
     pub(super) fn lock_surface_opened(&mut self, output: OutputId, surface: SurfaceId) {

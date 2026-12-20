@@ -5,6 +5,7 @@ use crate::layers::{Layer, LayersPerOutput};
 use crate::run::RunError;
 use crate::session_lock::{self, LockConfiguration, SessionLock};
 use lavashell_core::output::MonitorInfo;
+use lavashell_core::ui::Ui;
 use lavashell_platform::{OutputEvent, OutputId, SessionLockEvent};
 
 const FIRST: OutputId = OutputId(1);
@@ -38,7 +39,7 @@ fn bars_on_every_output() -> RuntimeSetup {
 
 fn locking(handle: &SessionLock) -> RuntimeSetup {
     let mut setup = runtime_setup(Vec::new());
-    setup.session_lock = Some(LockConfiguration::new(handle.clone(), |_| {}));
+    setup.session_lock = Some(LockConfiguration::new(handle.clone(), |_| |_: &mut Ui| {}));
     setup
 }
 
@@ -148,6 +149,24 @@ fn an_output_that_appears_while_the_session_is_locked_gets_a_lock_surface() -> T
     assert_eq!(lock_outputs(&known), []);
     let added = views.step([output(OutputEvent::Added(THIRD))])?;
     assert_eq!(lock_outputs(&added), [(surface_1()?, THIRD)]);
+    Ok(())
+}
+
+#[test]
+fn a_lock_view_learns_the_monitor_its_output_reports() -> TestResult {
+    let seen = Rc::new(RefCell::new(Vec::new()));
+    let recorded = seen.clone();
+    let mut setup = runtime_setup(Vec::new());
+    setup.session_lock = Some(LockConfiguration::new(SessionLock::new(), move |monitor| {
+        recorded.borrow_mut().push(monitor);
+        |_: &mut Ui| {}
+    }));
+    let mut views = Views::start(setup, Capability::ALL, host([FIRST]))?;
+    let _started = views.step([])?;
+    let shown = seen.borrow().first().cloned();
+    assert!(shown.as_ref().is_some_and(|shown| shown.peek().is_none()));
+    let _reported = views.step([output(OutputEvent::Updated(FIRST, monitor(1920)))])?;
+    assert_eq!(shown.and_then(|shown| shown.peek()), Some(monitor(1920)));
     Ok(())
 }
 

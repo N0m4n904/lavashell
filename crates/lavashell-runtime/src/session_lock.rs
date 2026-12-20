@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-only
 use crate::registry::Subsystem;
 use crate::view_definition::ViewDefinition;
+use lavashell_core::output::MonitorInfo;
 use lavashell_core::platform::PlatformFacts;
+use lavashell_core::reactive::State;
 use lavashell_core::surface::SurfaceId;
 use lavashell_core::ui::Ui;
 use lavashell_core::view::View;
@@ -60,17 +62,22 @@ impl SessionLock {
     }
 }
 
+type LockViews = Box<dyn FnMut(State<Option<MonitorInfo>>) -> ViewDefinition>;
+
 pub struct LockConfiguration {
     handle: SessionLock,
-    views: ViewDefinition,
+    views: LockViews,
 }
 
 impl LockConfiguration {
     #[must_use]
-    pub fn new(handle: SessionLock, compose: impl FnMut(&mut Ui) + 'static) -> Self {
+    pub fn new<C: FnMut(&mut Ui) + 'static>(
+        handle: SessionLock,
+        mut per_output: impl FnMut(State<Option<MonitorInfo>>) -> C + 'static,
+    ) -> Self {
         Self {
             handle,
-            views: ViewDefinition::new(compose),
+            views: Box::new(move |monitor| ViewDefinition::new(per_output(monitor))),
         }
     }
 }
@@ -94,8 +101,9 @@ pub(crate) enum LockStep {
 pub(crate) struct ActiveLock {
     session_lock: SessionLock,
     phase: LockPhase,
-    views: ViewDefinition,
+    views: LockViews,
     surfaces: BTreeMap<OutputId, SurfaceId>,
+    monitors: BTreeMap<OutputId, State<Option<MonitorInfo>>>,
 }
 
 impl ActiveLock {
@@ -109,13 +117,31 @@ impl ActiveLock {
             phase: LockPhase::Requested,
             views: configuration.views,
             surfaces: BTreeMap::new(),
+            monitors: BTreeMap::new(),
         })
     }
 
     #[must_use]
-    pub fn view_for(&self, output: OutputId, platform: &PlatformFacts) -> Option<View> {
+    pub fn view_for(
+        &mut self,
+        output: OutputId,
+        monitor: Option<MonitorInfo>,
+        platform: &PlatformFacts,
+    ) -> Option<View> {
         let opening = matches!(self.phase, LockPhase::Requested | LockPhase::Locked);
-        (opening && !self.surfaces.contains_key(&output)).then(|| self.views.view(platform.clone()))
+        if !opening || self.surfaces.contains_key(&output) {
+            return None;
+        }
+        let monitor = State::new(monitor);
+        let view = (self.views)(monitor.clone()).view(platform.clone());
+        let _monitor_of_an_earlier_view_is_superseded = self.monitors.insert(output, monitor);
+        Some(view)
+    }
+
+    pub fn update_monitor(&self, output: OutputId, monitor: MonitorInfo) {
+        if let Some(shown) = self.monitors.get(&output) {
+            shown.set(Some(monitor));
+        }
     }
 
     pub fn opened(&mut self, output: OutputId, surface: SurfaceId) {
@@ -123,6 +149,7 @@ impl ActiveLock {
     }
 
     pub fn remove_output(&mut self, output: OutputId) -> Option<SurfaceId> {
+        let _monitor_of_the_removed_output = self.monitors.remove(&output);
         self.surfaces.remove(&output)
     }
 

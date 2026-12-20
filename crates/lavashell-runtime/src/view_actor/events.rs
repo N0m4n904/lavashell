@@ -58,6 +58,7 @@ impl<P: RenderedPlatform> ViewActor<P> {
             }
             OutputEvent::Updated(output, _) => {
                 self.outputs.handle(event);
+                self.outputs.update_lock_monitor(output);
                 let info = self.outputs.info(output);
                 self.layers.output_updated(output, info);
             }
