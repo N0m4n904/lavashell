@@ -161,6 +161,17 @@ pub struct TextSpan {
 
 impl TextSpan {
     #[must_use]
+    pub fn weighted(range: std::ops::Range<usize>, weight: FontWeight) -> Self {
+        Self {
+            range,
+            weight: Some(weight),
+            italic: false,
+            family: None,
+            features: None,
+        }
+    }
+
+    #[must_use]
     pub fn in_font(range: std::ops::Range<usize>, font: &RoleFont) -> Self {
         Self {
             range,
