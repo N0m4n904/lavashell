@@ -21,6 +21,7 @@ use crate::ui::{
     NodeKind, PointerId,
 };
 use event::KeyboardKind;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 #[derive(Default)]
@@ -232,13 +233,16 @@ impl View {
                 ) || focused.takes_line_breaks && matches!(key, Key::Up | Key::Down) =>
             {
                 let id = self.nodes[focused.index].id;
+                let before = self.text_value(focused.index).map(Cow::into_owned);
                 let geometry = (self.editing.positions.get(&id))
-                    .filter(|p| self.text_value(focused.index).as_deref() == Some(p.value.as_str()))
+                    .filter(|p| before.as_deref() == Some(p.value.as_str()))
                     .map(|p| p.geometry.clone());
                 self.edit(|edit, value| match &geometry {
                     Some(geometry) => edit.shaped_key(value, *key, *shift, geometry),
                     None => edit.key(value, *key, *shift),
                 });
+                let removed = self.text_value(focused.index).as_deref() != before.as_deref();
+                return removed || !matches!(key, Key::Backspace | Key::Delete);
             }
             InputEvent::Key {
                 key: Key::Enter,
